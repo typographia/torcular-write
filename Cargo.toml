@@ -1,0 +1,12 @@
+[package]
+name = "torcular-write"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+torcular-syntax = { path = "../torcular-syntax" }
+
+[lints]
+workspace = true
