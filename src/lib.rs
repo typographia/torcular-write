@@ -1019,6 +1019,79 @@ mod tests {
         bytes
     }
 
+    fn sample_type0_pdf() -> Vec<u8> {
+        let cmap = b"/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n2 beginbfchar\n<0001> <0041>\n<0002> <0042>\nendbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n";
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let cmap_id = document.add_object(Stream::new(dictionary! {}, cmap.to_vec()));
+        let descendant_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "CIDFontType2",
+            "BaseFont" => "TestType0",
+            "CIDSystemInfo" => dictionary! {
+                "Registry" => Object::string_literal(b"Adobe".to_vec()),
+                "Ordering" => Object::string_literal(b"Identity".to_vec()),
+                "Supplement" => 0,
+            },
+            "DW" => 500,
+        });
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "BaseFont" => "TestType0",
+            "Encoding" => "Identity-H",
+            "DescendantFonts" => vec![Object::Reference(descendant_id)],
+            "ToUnicode" => cmap_id,
+        });
+        let resources_id = document.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 100 200 Td <00010002> Tj ET".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        };
+        document.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn in_place_replacement_reencodes_a_composite_font() {
+        let input = PdfFile::from_bytes(sample_type0_pdf());
+        let output = PdfWriter::replace_text_in_place(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "AB".to_string(),
+                target: "BA".to_string(),
+            }],
+        )
+        .unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let content = document.get_page_content(page_id);
+        let text = String::from_utf8_lossy(&content);
+        assert!(text.contains("<0002><0001>"));
+    }
+
     #[test]
     fn in_place_replacement_rewrites_the_content_stream() {
         let input = PdfFile::from_bytes(sample_text_pdf());
