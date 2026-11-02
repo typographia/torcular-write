@@ -8,6 +8,7 @@ rust-version.workspace = true
 [dependencies]
 torcular-syntax = { path = "../torcular-syntax" }
 skrifa = "0.45"
+subsetter = "0.2"
 
 [lints]
 workspace = true

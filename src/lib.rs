@@ -208,7 +208,7 @@ impl PdfWriter {
         let mut document = input
             .document()
             .map_err(|error| WriteError::Parse(error.to_string()))?;
-        let font_id = create_cjk_font(&mut document, font_data, items, &font)?;
+        let (font_id, remapper) = create_cjk_font(&mut document, font_data, items, &font)?;
         let pages = document.get_pages();
 
         for item in items {
@@ -216,7 +216,7 @@ impl PdfWriter {
                 .get(&item.page)
                 .ok_or_else(|| WriteError::Edit(format!("page {} not found", item.page)))?;
             add_font_resource(&mut document, page_id, font_id)?;
-            let content = overlay_content_cjk(item, &font)?;
+            let content = overlay_content_cjk(item, &font, &remapper)?;
             let stream = document.add_object(Stream::new(dictionary! {}, content));
             append_page_content(&mut document, page_id, stream)?;
         }
@@ -240,7 +240,7 @@ fn create_cjk_font(
     font_data: &[u8],
     items: &[OverlayText],
     font: &FontRef<'_>,
-) -> Result<ObjectId, WriteError> {
+) -> Result<(ObjectId, subsetter::GlyphRemapper), WriteError> {
     let mut glyphs = std::collections::BTreeMap::<u16, char>::new();
     for item in items {
         for ch in item.text.chars() {
@@ -251,21 +251,33 @@ fn create_cjk_font(
     }
 
     let metrics = font.glyph_metrics(Size::new(1000.0), LocationRef::default());
-    let mut widths = Vec::new();
+    let mut remapper = subsetter::GlyphRemapper::new();
     for gid in glyphs.keys() {
+        remapper.remap(*gid);
+    }
+    let subset_data = subsetter::subset(font_data, 0, &remapper)
+        .map_err(|error| WriteError::Edit(format!("font subset failed: {error}")))?;
+
+    let mut widths = Vec::new();
+    let mut remapped_glyphs = std::collections::BTreeMap::new();
+    for (old_gid, ch) in &glyphs {
+        let Some(new_gid) = remapper.get(*old_gid) else {
+            continue;
+        };
         let width = metrics
-            .advance_width(skrifa::GlyphId::new(u32::from(*gid)))
+            .advance_width(skrifa::GlyphId::new(u32::from(*old_gid)))
             .unwrap_or(1000.0)
             .round();
-        widths.push(Object::Integer(i64::from(*gid)));
+        widths.push(Object::Integer(i64::from(new_gid)));
         widths.push(Object::Array(vec![Object::Real(width)]));
+        remapped_glyphs.insert(new_gid, *ch);
     }
 
     let font_file_id = document.add_object(Stream::new(
         dictionary! {
-            "Length1" => font_data.len() as i64,
+            "Length1" => subset_data.len() as i64,
         },
-        font_data.to_vec(),
+        subset_data,
     ));
     let descriptor_id = document.add_object(dictionary! {
         "Type" => "FontDescriptor",
@@ -299,7 +311,7 @@ fn create_cjk_font(
         "CIDToGIDMap" => "Identity",
     });
 
-    let cmap = to_unicode_cmap(&glyphs);
+    let cmap = to_unicode_cmap(&remapped_glyphs);
     let cmap_id = document.add_object(Stream::new(dictionary! {}, cmap));
     let type0_id = document.add_object(dictionary! {
         "Type" => "Font",
@@ -309,7 +321,7 @@ fn create_cjk_font(
         "DescendantFonts" => vec![Object::Reference(cid_font_id)],
         "ToUnicode" => cmap_id,
     });
-    Ok(type0_id)
+    Ok((type0_id, remapper))
 }
 
 fn to_unicode_cmap(glyphs: &std::collections::BTreeMap<u16, char>) -> Vec<u8> {
@@ -329,11 +341,16 @@ fn to_unicode_cmap(glyphs: &std::collections::BTreeMap<u16, char>) -> Vec<u8> {
     text.into_bytes()
 }
 
-fn overlay_content_cjk(item: &OverlayText, font: &FontRef<'_>) -> Result<Vec<u8>, WriteError> {
+fn overlay_content_cjk(
+    item: &OverlayText,
+    font: &FontRef<'_>,
+    remapper: &subsetter::GlyphRemapper,
+) -> Result<Vec<u8>, WriteError> {
     let mut bytes = Vec::new();
     for ch in item.text.chars() {
-        let gid = font.charmap().map(ch).unwrap_or(skrifa::GlyphId::NOTDEF);
-        bytes.extend_from_slice(&(gid.to_u32() as u16).to_be_bytes());
+        let old_gid = font.charmap().map(ch).unwrap_or(skrifa::GlyphId::NOTDEF);
+        let gid = remapper.get(old_gid.to_u32() as u16).unwrap_or(0);
+        bytes.extend_from_slice(&gid.to_be_bytes());
     }
     let mut operations = cover_operations(item.cover);
     operations.extend([
