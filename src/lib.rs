@@ -68,6 +68,19 @@ impl std::fmt::Display for WriteError {
 
 impl std::error::Error for WriteError {}
 
+/// Measures a string with a TrueType font at `size` points, in points.
+/// Returns `None` when the font or a glyph cannot be resolved.
+pub fn measure_text_width(font_data: &[u8], text: &str, size: f64) -> Option<f64> {
+    let font = FontRef::new(font_data).ok()?;
+    let metrics = font.glyph_metrics(Size::new(1000.0), LocationRef::default());
+    let mut width = 0.0;
+    for ch in text.chars() {
+        let gid = font.charmap().map(ch)?;
+        width += f64::from(metrics.advance_width(gid)?) * size / 1000.0;
+    }
+    Some(width)
+}
+
 /// One translated string to draw over an existing page.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OverlayText {
@@ -77,6 +90,8 @@ pub struct OverlayText {
     pub y: f32,
     pub size: f32,
     pub text: String,
+    /// Optional opaque background `[x, y, width, height]` in PDF points.
+    pub cover: Option<[f32; 4]>,
 }
 
 /// The writer facade.  The object graph and edit API are the next slice; this
@@ -320,7 +335,8 @@ fn overlay_content_cjk(item: &OverlayText, font: &FontRef<'_>) -> Result<Vec<u8>
         let gid = font.charmap().map(ch).unwrap_or(skrifa::GlyphId::NOTDEF);
         bytes.extend_from_slice(&(gid.to_u32() as u16).to_be_bytes());
     }
-    let operations = vec![
+    let mut operations = cover_operations(item.cover);
+    operations.extend([
         Operation::new("q", vec![]),
         Operation::new("BT", vec![]),
         Operation::new(
@@ -344,14 +360,39 @@ fn overlay_content_cjk(item: &OverlayText, font: &FontRef<'_>) -> Result<Vec<u8>
         Operation::new("Tj", vec![Object::String(bytes, StringFormat::Hexadecimal)]),
         Operation::new("ET", vec![]),
         Operation::new("Q", vec![]),
-    ];
+    ]);
     Content { operations }
         .encode()
         .map_err(|error| WriteError::Edit(error.to_string()))
 }
 
+fn cover_operations(cover: Option<[f32; 4]>) -> Vec<Operation> {
+    let Some([x, y, width, height]) = cover else {
+        return Vec::new();
+    };
+    vec![
+        Operation::new("q", vec![]),
+        Operation::new(
+            "rg",
+            vec![Object::Real(1.0), Object::Real(1.0), Object::Real(1.0)],
+        ),
+        Operation::new(
+            "re",
+            vec![
+                Object::Real(x),
+                Object::Real(y),
+                Object::Real(width.max(0.0)),
+                Object::Real(height.max(0.0)),
+            ],
+        ),
+        Operation::new("f", vec![]),
+        Operation::new("Q", vec![]),
+    ]
+}
+
 fn overlay_content(item: &OverlayText) -> Result<Vec<u8>, WriteError> {
-    let operations = vec![
+    let mut operations = cover_operations(item.cover);
+    operations.extend([
         Operation::new("q", vec![]),
         Operation::new("BT", vec![]),
         Operation::new(
@@ -375,7 +416,7 @@ fn overlay_content(item: &OverlayText) -> Result<Vec<u8>, WriteError> {
         Operation::new("Tj", vec![Object::string_literal(item.text.as_bytes())]),
         Operation::new("ET", vec![]),
         Operation::new("Q", vec![]),
-    ];
+    ]);
     Content { operations }
         .encode()
         .map_err(|error| WriteError::Edit(error.to_string()))
@@ -595,6 +636,7 @@ mod tests {
                 y: 200.0,
                 size: 12.0,
                 text: "Hello".to_string(),
+                cover: None,
             }],
         )
         .unwrap();
