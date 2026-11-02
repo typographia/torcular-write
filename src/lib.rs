@@ -4,8 +4,10 @@
 //! not consume the renderer's display list: incremental updates, signatures,
 //! annotations and metadata all need the original object structure.
 
+use skrifa::instance::{LocationRef, Size};
+use skrifa::{FontRef, MetadataProvider};
 use torcular_syntax::lopdf::content::{Content, Operation};
-use torcular_syntax::lopdf::{dictionary, Dictionary, ObjectId, Stream};
+use torcular_syntax::lopdf::{dictionary, Dictionary, ObjectId, Stream, StringFormat};
 use torcular_syntax::{Document, IncrementalDocument, Object, PdfFile, PdfVersion, SaveOptions};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -164,11 +166,188 @@ impl PdfWriter {
         Ok(output)
     }
 
+    /// Appends a text overlay using an embedded TrueType font.  This is the
+    /// CJK-capable path: the font is embedded as a Type0/CIDFontType2 with an
+    /// Identity-H encoding and a generated ToUnicode map.
+    pub fn append_text_overlay_with_font(
+        input: &PdfFile,
+        items: &[OverlayText],
+        font_data: &[u8],
+    ) -> Result<Vec<u8>, WriteError> {
+        if input.version.is_none() {
+            return Err(WriteError::NotPdf);
+        }
+        let font = FontRef::new(font_data)
+            .map_err(|error| WriteError::Edit(format!("font parse failed: {error}")))?;
+        let missing: Vec<char> = items
+            .iter()
+            .flat_map(|item| item.text.chars())
+            .filter(|ch| !ch.is_whitespace() && font.charmap().map(*ch).is_none())
+            .collect();
+        if !missing.is_empty() {
+            return Err(WriteError::Edit(format!(
+                "font does not cover: {}",
+                missing.into_iter().collect::<String>()
+            )));
+        }
+        let mut document = input
+            .document()
+            .map_err(|error| WriteError::Parse(error.to_string()))?;
+        let font_id = create_cjk_font(&mut document, font_data, items, &font)?;
+        let pages = document.get_pages();
+
+        for item in items {
+            let page_id = *pages
+                .get(&item.page)
+                .ok_or_else(|| WriteError::Edit(format!("page {} not found", item.page)))?;
+            add_font_resource(&mut document, page_id, font_id)?;
+            let content = overlay_content_cjk(item, &font)?;
+            let stream = document.add_object(Stream::new(dictionary! {}, content));
+            append_page_content(&mut document, page_id, stream)?;
+        }
+
+        let mut output = Vec::new();
+        document
+            .save_to(&mut output)
+            .map_err(|error| WriteError::Serialize(error.to_string()))?;
+        Ok(output)
+    }
+
     /// The header a fresh file would use.  Kept here so the writer owns the
     /// version contract.
     pub fn header(version: PdfVersion) -> String {
         format!("%PDF-{}.{}\n", version.major, version.minor)
     }
+}
+
+fn create_cjk_font(
+    document: &mut Document,
+    font_data: &[u8],
+    items: &[OverlayText],
+    font: &FontRef<'_>,
+) -> Result<ObjectId, WriteError> {
+    let mut glyphs = std::collections::BTreeMap::<u16, char>::new();
+    for item in items {
+        for ch in item.text.chars() {
+            if let Some(gid) = font.charmap().map(ch) {
+                glyphs.entry(gid.to_u32() as u16).or_insert(ch);
+            }
+        }
+    }
+
+    let metrics = font.glyph_metrics(Size::new(1000.0), LocationRef::default());
+    let mut widths = Vec::new();
+    for gid in glyphs.keys() {
+        let width = metrics
+            .advance_width(skrifa::GlyphId::new(u32::from(*gid)))
+            .unwrap_or(1000.0)
+            .round();
+        widths.push(Object::Integer(i64::from(*gid)));
+        widths.push(Object::Array(vec![Object::Real(width)]));
+    }
+
+    let font_file_id = document.add_object(Stream::new(
+        dictionary! {
+            "Length1" => font_data.len() as i64,
+        },
+        font_data.to_vec(),
+    ));
+    let descriptor_id = document.add_object(dictionary! {
+        "Type" => "FontDescriptor",
+        "FontName" => "CJKOverlay",
+        "Flags" => 4,
+        "FontBBox" => vec![
+            Object::Integer(-1000),
+            Object::Integer(-1000),
+            Object::Integer(3000),
+            Object::Integer(3000),
+        ],
+        "ItalicAngle" => 0,
+        "Ascent" => 1000,
+        "Descent" => -300,
+        "CapHeight" => 700,
+        "StemV" => 80,
+        "FontFile2" => font_file_id,
+    });
+    let cid_font_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "CIDFontType2",
+        "BaseFont" => "CJKOverlay",
+        "CIDSystemInfo" => dictionary! {
+            "Registry" => Object::string_literal(b"Adobe".to_vec()),
+            "Ordering" => Object::string_literal(b"Identity".to_vec()),
+            "Supplement" => 0,
+        },
+        "FontDescriptor" => descriptor_id,
+        "DW" => 1000,
+        "W" => Object::Array(widths),
+        "CIDToGIDMap" => "Identity",
+    });
+
+    let cmap = to_unicode_cmap(&glyphs);
+    let cmap_id = document.add_object(Stream::new(dictionary! {}, cmap));
+    let type0_id = document.add_object(dictionary! {
+        "Type" => "Font",
+        "Subtype" => "Type0",
+        "BaseFont" => "CJKOverlay",
+        "Encoding" => "Identity-H",
+        "DescendantFonts" => vec![Object::Reference(cid_font_id)],
+        "ToUnicode" => cmap_id,
+    });
+    Ok(type0_id)
+}
+
+fn to_unicode_cmap(glyphs: &std::collections::BTreeMap<u16, char>) -> Vec<u8> {
+    let mut text = String::from(
+        "/CIDInit /ProcSet findresource begin\n         12 dict begin\n         begincmap\n         /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n         /CMapName /Adobe-Identity-UCS def\n         /CMapType 2 def\n         1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
+    );
+    for chunk in glyphs.iter().collect::<Vec<_>>().chunks(100) {
+        text.push_str(&format!("{} beginbfchar\n", chunk.len()));
+        for (gid, ch) in chunk {
+            let units: Vec<u16> = ch.to_string().encode_utf16().collect();
+            let hex: String = units.iter().map(|unit| format!("{unit:04X}")).collect();
+            text.push_str(&format!("<{gid:04X}> <{hex}>\n"));
+        }
+        text.push_str("endbfchar\n");
+    }
+    text.push_str("endcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n");
+    text.into_bytes()
+}
+
+fn overlay_content_cjk(item: &OverlayText, font: &FontRef<'_>) -> Result<Vec<u8>, WriteError> {
+    let mut bytes = Vec::new();
+    for ch in item.text.chars() {
+        let gid = font.charmap().map(ch).unwrap_or(skrifa::GlyphId::NOTDEF);
+        bytes.extend_from_slice(&(gid.to_u32() as u16).to_be_bytes());
+    }
+    let operations = vec![
+        Operation::new("q", vec![]),
+        Operation::new("BT", vec![]),
+        Operation::new(
+            "Tf",
+            vec![
+                Object::Name(b"FOverlay".to_vec()),
+                Object::Real(item.size.max(0.1)),
+            ],
+        ),
+        Operation::new(
+            "Tm",
+            vec![
+                Object::Real(1.0),
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(1.0),
+                Object::Real(item.x),
+                Object::Real(item.y),
+            ],
+        ),
+        Operation::new("Tj", vec![Object::String(bytes, StringFormat::Hexadecimal)]),
+        Operation::new("ET", vec![]),
+        Operation::new("Q", vec![]),
+    ];
+    Content { operations }
+        .encode()
+        .map_err(|error| WriteError::Edit(error.to_string()))
 }
 
 fn overlay_content(item: &OverlayText) -> Result<Vec<u8>, WriteError> {
@@ -209,7 +388,15 @@ fn ensure_overlay_font(document: &mut Document, page_id: ObjectId) -> Result<Obj
         "BaseFont" => "Helvetica",
         "Encoding" => "WinAnsiEncoding",
     });
+    add_font_resource(document, page_id, font_id)?;
+    Ok(font_id)
+}
 
+fn add_font_resource(
+    document: &mut Document,
+    page_id: ObjectId,
+    font_id: ObjectId,
+) -> Result<(), WriteError> {
     let resources_id = document
         .get_dictionary(page_id)
         .ok()
@@ -238,7 +425,7 @@ fn ensure_overlay_font(document: &mut Document, page_id: ObjectId) -> Result<Obj
                 .map_err(|error| WriteError::Edit(error.to_string()))?
                 .set(b"FOverlay", font_id);
         }
-        return Ok(font_id);
+        return Ok(());
     }
 
     let font_ref = document
@@ -252,7 +439,7 @@ fn ensure_overlay_font(document: &mut Document, page_id: ObjectId) -> Result<Obj
             .get_dictionary_mut(font_ref)
             .map_err(|error| WriteError::Edit(error.to_string()))?
             .set(b"FOverlay", font_id);
-        return Ok(font_id);
+        return Ok(());
     }
 
     let page = document
@@ -273,7 +460,7 @@ fn ensure_overlay_font(document: &mut Document, page_id: ObjectId) -> Result<Obj
         .and_then(Object::as_dict_mut)
         .map_err(|error| WriteError::Edit(error.to_string()))?
         .set(b"FOverlay", font_id);
-    Ok(font_id)
+    Ok(())
 }
 
 fn append_page_content(
