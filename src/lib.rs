@@ -6,6 +6,8 @@
 
 use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, MetadataProvider};
+use std::collections::{BTreeMap, BTreeSet};
+use torcular_content::{page_fonts, Font};
 use torcular_syntax::lopdf::content::{Content, Operation};
 use torcular_syntax::lopdf::{dictionary, Dictionary, ObjectId, Stream, StringFormat};
 use torcular_syntax::{Document, IncrementalDocument, Object, PdfFile, PdfVersion, SaveOptions};
@@ -92,6 +94,40 @@ pub struct OverlayText {
     pub text: String,
     /// Optional opaque background `[x, y, width, height]` in PDF points.
     pub cover: Option<[f32; 4]>,
+}
+
+/// One source string to replace in a page content stream.  Unlike
+/// [`OverlayText`], this edits the original text operators instead of painting
+/// a cover and a new run on top.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextReplacement {
+    /// 1-based page number.
+    pub page: u32,
+    pub source: String,
+    pub target: String,
+}
+
+#[derive(Clone, Debug)]
+struct EditTextState {
+    font: Option<Font>,
+    font_name: Option<Vec<u8>>,
+    size: f64,
+    h_scale: f64,
+    char_spacing: f64,
+    word_spacing: f64,
+}
+
+impl Default for EditTextState {
+    fn default() -> Self {
+        Self {
+            font: None,
+            font_name: None,
+            size: 0.0,
+            h_scale: 1.0,
+            char_spacing: 0.0,
+            word_spacing: 0.0,
+        }
+    }
 }
 
 /// The writer facade.  The object graph and edit API are the next slice; this
@@ -228,11 +264,375 @@ impl PdfWriter {
         Ok(output)
     }
 
+    /// Replaces text inside the existing page content streams.
+    ///
+    /// This is a true in-place edit: matching `Tj`/`TJ` operators are rewritten
+    /// with the same font resource, and the page's `/Contents` is replaced by
+    /// the edited stream.  Text that the font cannot encode, or a source line
+    /// that is split across operators, is an error rather than a silent visual
+    /// overlay.
+    pub fn replace_text_in_place(
+        input: &PdfFile,
+        replacements: &[TextReplacement],
+    ) -> Result<Vec<u8>, WriteError> {
+        if input.version.is_none() {
+            return Err(WriteError::NotPdf);
+        }
+        if replacements.is_empty() {
+            return Err(WriteError::Edit("no replacements supplied".to_string()));
+        }
+        let mut document = input
+            .document()
+            .map_err(|error| WriteError::Parse(error.to_string()))?;
+        let pages = document.get_pages();
+        let mut by_page: BTreeMap<u32, BTreeMap<String, String>> = BTreeMap::new();
+        for replacement in replacements {
+            if !pages.contains_key(&replacement.page) {
+                return Err(WriteError::Edit(format!(
+                    "page {} not found",
+                    replacement.page
+                )));
+            }
+            by_page
+                .entry(replacement.page)
+                .or_default()
+                .insert(replacement.source.clone(), replacement.target.clone());
+        }
+        for (page_number, mapping) in by_page {
+            let page_id = *pages
+                .get(&page_number)
+                .ok_or_else(|| WriteError::Edit(format!("page {page_number} not found")))?;
+            replace_page_text(&mut document, page_id, &mapping)?;
+        }
+        let mut output = Vec::new();
+        document
+            .save_to(&mut output)
+            .map_err(|error| WriteError::Serialize(error.to_string()))?;
+        Ok(output)
+    }
+
     /// The header a fresh file would use.  Kept here so the writer owns the
     /// version contract.
     pub fn header(version: PdfVersion) -> String {
         format!("%PDF-{}.{}\n", version.major, version.minor)
     }
+}
+
+fn replace_page_text(
+    document: &mut Document,
+    page_id: ObjectId,
+    mapping: &BTreeMap<String, String>,
+) -> Result<(), WriteError> {
+    let fonts = page_fonts(document, page_id);
+    let content_ids = document.get_page_contents(page_id);
+    if content_ids.is_empty() {
+        return Err(WriteError::Edit("page has no content stream".to_string()));
+    }
+
+    let mut operations = Vec::new();
+    for content_id in content_ids {
+        let stream = document
+            .get_object(content_id)
+            .and_then(Object::as_stream)
+            .map_err(|error| WriteError::Edit(error.to_string()))?;
+        let data = stream
+            .get_plain_content()
+            .map_err(|error| WriteError::Edit(error.to_string()))?;
+        let content =
+            Content::decode(&data).map_err(|error| WriteError::Edit(error.to_string()))?;
+        operations.extend(content.operations);
+    }
+
+    let mut state = EditTextState::default();
+    let mut stack: Vec<EditTextState> = Vec::new();
+    let mut matched = BTreeSet::new();
+    let mut replaced = 0usize;
+
+    let mut output = Vec::with_capacity(operations.len());
+    for mut operation in operations {
+        match operation.operator.as_str() {
+            "q" => {
+                stack.push(state.clone());
+                output.push(operation);
+            }
+            "Q" => {
+                if let Some(saved) = stack.pop() {
+                    state = saved;
+                }
+                output.push(operation);
+            }
+            "Tf" => {
+                state.size = operation
+                    .operands
+                    .get(1)
+                    .and_then(|object| object.as_float().ok())
+                    .map(f64::from)
+                    .unwrap_or(0.0);
+                state.font_name = operation
+                    .operands
+                    .first()
+                    .and_then(|object| object.as_name().ok())
+                    .map(<[u8]>::to_vec);
+                state.font = match state.font_name.as_ref() {
+                    Some(name) => Some(fonts.get(name).cloned().unwrap_or_else(Font::helvetica)),
+                    // A malformed `Tf` with only a size falls back to
+                    // Helvetica in the content interpreter as well.
+                    None => Some(Font::helvetica()),
+                };
+                output.push(operation);
+            }
+            "Tz" => {
+                state.h_scale = operation
+                    .operands
+                    .first()
+                    .and_then(|object| object.as_float().ok())
+                    .map(|value| f64::from(value) / 100.0)
+                    .unwrap_or(1.0);
+                output.push(operation);
+            }
+            "Tc" => {
+                state.char_spacing = operation
+                    .operands
+                    .first()
+                    .and_then(|object| object.as_float().ok())
+                    .map(f64::from)
+                    .unwrap_or(0.0);
+                output.push(operation);
+            }
+            "Tw" => {
+                state.word_spacing = operation
+                    .operands
+                    .first()
+                    .and_then(|object| object.as_float().ok())
+                    .map(f64::from)
+                    .unwrap_or(0.0);
+                output.push(operation);
+            }
+            "Tj" | "TJ" => {
+                let Some(font) = state.font.clone() else {
+                    output.push(operation);
+                    continue;
+                };
+                let Some(shown) = show_text(&operation, &font) else {
+                    output.push(operation);
+                    continue;
+                };
+                let source = shown.trim();
+                let Some(target) = mapping.get(source) else {
+                    output.push(operation);
+                    continue;
+                };
+                let original_width = show_width(&operation, &font, &state)
+                    .ok_or_else(|| WriteError::Edit("unsupported text operator".to_string()))?;
+                let encoded = font.encode_text(target).ok_or_else(|| {
+                    WriteError::Edit(format!(
+                        "font {:?} cannot encode {:?}",
+                        font.base_name, target
+                    ))
+                })?;
+                let target_width = bytes_width(&font, &encoded, &state);
+                let mut display = state.clone();
+                let needs_fit = original_width > 0.0 && target_width > original_width * 1.01;
+                if needs_fit {
+                    let fit_size = state.size * original_width / target_width;
+                    if fit_size < 4.0 {
+                        return Err(WriteError::Edit(format!(
+                            "replacement for {:?} needs {:.1} pt; use overlay or reflow",
+                            source, fit_size
+                        )));
+                    }
+                    let name = state.font_name.clone().ok_or_else(|| {
+                        WriteError::Edit("text operator has no font resource".to_string())
+                    })?;
+                    output.push(Operation::new(
+                        "Tf",
+                        vec![Object::Name(name), Object::Real(fit_size as f32)],
+                    ));
+                    display.size = fit_size;
+                }
+                replace_operation(&mut operation, &font, &display, target, original_width)?;
+                output.push(operation);
+                if needs_fit {
+                    let name = state.font_name.clone().ok_or_else(|| {
+                        WriteError::Edit("text operator has no font resource".to_string())
+                    })?;
+                    output.push(Operation::new(
+                        "Tf",
+                        vec![Object::Name(name), Object::Real(state.size as f32)],
+                    ));
+                }
+                matched.insert(source.to_string());
+                replaced += 1;
+            }
+            _ => output.push(operation),
+        }
+    }
+
+    if replaced == 0 {
+        return Err(WriteError::Edit(
+            "no matching text operators were found".to_string(),
+        ));
+    }
+    if matched.len() != mapping.len() {
+        let missing = mapping
+            .keys()
+            .filter(|source| !matched.contains(*source))
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(WriteError::Edit(format!(
+            "text not found in the page content stream: {missing}"
+        )));
+    }
+
+    let content = Content { operations: output }
+        .encode()
+        .map_err(|error| WriteError::Edit(error.to_string()))?;
+    let stream_id = document.add_object(Stream::new(dictionary! {}, content));
+    let page = document
+        .get_dictionary_mut(page_id)
+        .map_err(|error| WriteError::Edit(error.to_string()))?;
+    page.set(b"Contents", Object::Reference(stream_id));
+    Ok(())
+}
+
+fn decode_with_font(font: &Font, bytes: &[u8]) -> String {
+    let code_len = usize::from(font.code_len.max(1));
+    let mut text = String::new();
+    for chunk in bytes.chunks(code_len) {
+        let code = chunk
+            .iter()
+            .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
+        text.push_str(&font.decode(code, chunk.len() as u8));
+    }
+    text
+}
+
+fn show_text(operation: &Operation, font: &Font) -> Option<String> {
+    match operation.operator.as_str() {
+        "Tj" => operation
+            .operands
+            .last()
+            .and_then(|object| object.as_str().ok())
+            .map(|bytes| decode_with_font(font, bytes)),
+        "TJ" => {
+            let array = operation.operands.first()?.as_array().ok()?;
+            let mut text = String::new();
+            for object in array {
+                if let Ok(bytes) = object.as_str() {
+                    text.push_str(&decode_with_font(font, bytes));
+                }
+            }
+            Some(text)
+        }
+        _ => None,
+    }
+}
+
+fn glyph_advance(font: &Font, code: u32, state: &EditTextState) -> f64 {
+    let width = font.width(code) * font.font_matrix_a;
+    let word_space = !font.composite && code == 32;
+    width * state.size * state.h_scale
+        + state.char_spacing
+        + if word_space { state.word_spacing } else { 0.0 }
+}
+
+fn bytes_width(font: &Font, bytes: &[u8], state: &EditTextState) -> f64 {
+    let code_len = usize::from(font.code_len.max(1));
+    bytes
+        .chunks(code_len)
+        .map(|chunk| {
+            let code = chunk
+                .iter()
+                .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
+            glyph_advance(font, code, state)
+        })
+        .sum()
+}
+
+fn show_width(operation: &Operation, font: &Font, state: &EditTextState) -> Option<f64> {
+    match operation.operator.as_str() {
+        "Tj" => operation
+            .operands
+            .last()
+            .and_then(|object| object.as_str().ok())
+            .map(|bytes| bytes_width(font, bytes, state)),
+        "TJ" => {
+            let array = operation.operands.first()?.as_array().ok()?;
+            let mut width = 0.0;
+            for object in array {
+                if let Ok(bytes) = object.as_str() {
+                    width += bytes_width(font, bytes, state);
+                } else if let Ok(value) = object.as_float() {
+                    width -= f64::from(value) / 1000.0 * state.size * state.h_scale;
+                }
+            }
+            Some(width)
+        }
+        _ => None,
+    }
+}
+
+fn replace_operation(
+    operation: &mut Operation,
+    font: &Font,
+    state: &EditTextState,
+    target: &str,
+    original_width: f64,
+) -> Result<(), WriteError> {
+    if font.vertical {
+        return Err(WriteError::NotImplemented(
+            "vertical in-place text replacement",
+        ));
+    }
+    let encoded = font.encode_text(target).ok_or_else(|| {
+        WriteError::Edit(format!(
+            "font {:?} cannot encode {:?}",
+            font.base_name, target
+        ))
+    })?;
+    if encoded.is_empty() {
+        return Err(WriteError::Edit("replacement text is empty".to_string()));
+    }
+    let target_width = bytes_width(font, &encoded, state);
+    let scale = state.size * state.h_scale;
+    // Only condense when the replacement is still wider after the optional
+    // font-size fit.  Never stretch a short translation across the old line:
+    // that produces large gaps and is not what the overlay mode does either.
+    let adjustment = if scale.abs() > 1e-9 && target_width > original_width * 1.0001 {
+        (target_width - original_width) * 1000.0 / scale
+    } else {
+        0.0
+    };
+    if !adjustment.is_finite() {
+        return Err(WriteError::Edit(
+            "text adjustment is not finite".to_string(),
+        ));
+    }
+
+    let code_len = usize::from(font.code_len.max(1));
+    let chunks = encoded.chunks(code_len).collect::<Vec<_>>();
+    let mut items = Vec::new();
+    if chunks.len() > 1 {
+        let per_gap = adjustment / (chunks.len() - 1) as f64;
+        for (index, chunk) in chunks.iter().enumerate() {
+            items.push(Object::String(chunk.to_vec(), StringFormat::Hexadecimal));
+            if index + 1 < chunks.len() && per_gap.abs() > 1e-4 {
+                items.push(Object::Real(per_gap as f32));
+            }
+        }
+    } else {
+        items.push(Object::String(
+            chunks[0].to_vec(),
+            StringFormat::Hexadecimal,
+        ));
+        if adjustment.abs() > 1e-4 {
+            items.push(Object::Real(adjustment as f32));
+        }
+    }
+    operation.operator = "TJ".to_string();
+    operation.operands = vec![Object::Array(items)];
+    Ok(())
 }
 
 fn create_cjk_font(
@@ -576,6 +976,126 @@ mod tests {
         let mut bytes = Vec::new();
         document.save_to(&mut bytes).unwrap();
         bytes
+    }
+
+    fn sample_text_pdf() -> Vec<u8> {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+        });
+        let resources_id = document.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 12 Tf 100 200 Td (Hello) Tj ET".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![torcular_syntax::Object::Reference(page_id)],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        };
+        document
+            .objects
+            .insert(pages_id, torcular_syntax::Object::Dictionary(pages));
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn in_place_replacement_rewrites_the_content_stream() {
+        let input = PdfFile::from_bytes(sample_text_pdf());
+        let output = PdfWriter::replace_text_in_place(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "Hello".to_string(),
+                target: "Hallo".to_string(),
+            }],
+        )
+        .unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let content = document.get_page_content(page_id);
+        let text = String::from_utf8_lossy(&content);
+        assert!(text.contains("<48><61><6C><6C><6F>"));
+        assert!(!text.contains("Hello"));
+        let parsed = Content::decode(&content).unwrap();
+        assert!(parsed.operations.iter().any(|op| op.operator == "TJ"));
+    }
+
+    #[test]
+    fn in_place_replacement_shrinks_a_longer_target() {
+        let input = PdfFile::from_bytes(sample_text_pdf());
+        let output = PdfWriter::replace_text_in_place(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "Hello".to_string(),
+                target: "HelloHello".to_string(),
+            }],
+        )
+        .unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let content = document.get_page_content(page_id);
+        let parsed = Content::decode(&content).unwrap();
+        let sizes = parsed
+            .operations
+            .iter()
+            .filter(|op| op.operator == "Tf")
+            .filter_map(|op| op.operands.get(1))
+            .filter_map(|object| object.as_float().ok())
+            .collect::<Vec<_>>();
+        assert!(sizes.iter().any(|size| *size < 12.0 && *size > 4.0));
+        assert!(sizes.iter().any(|size| (*size - 12.0).abs() < 1e-4));
+    }
+
+    #[test]
+    fn in_place_replacement_rejects_unencodable_text() {
+        let input = PdfFile::from_bytes(sample_text_pdf());
+        let err = PdfWriter::replace_text_in_place(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "Hello".to_string(),
+                target: "日本語".to_string(),
+            }],
+        )
+        .unwrap_err();
+        assert!(matches!(err, WriteError::Edit(_)));
+    }
+
+    #[test]
+    fn in_place_replacement_reports_a_missing_source() {
+        let input = PdfFile::from_bytes(sample_text_pdf());
+        let err = PdfWriter::replace_text_in_place(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "Nope".to_string(),
+                target: "Yes".to_string(),
+            }],
+        )
+        .unwrap_err();
+        assert!(matches!(err, WriteError::Edit(_)));
     }
 
     #[test]
