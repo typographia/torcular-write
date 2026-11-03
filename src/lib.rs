@@ -7,7 +7,7 @@
 use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, MetadataProvider};
 use std::collections::{BTreeMap, BTreeSet};
-use torcular_content::{page_fonts, Font};
+use torcular_content::{page_fonts_with_search, Font, FontSearch};
 use torcular_syntax::lopdf::content::{Content, Operation};
 use torcular_syntax::lopdf::{dictionary, Dictionary, ObjectId, Stream, StringFormat};
 use torcular_syntax::{Document, IncrementalDocument, Object, PdfFile, PdfVersion, SaveOptions};
@@ -275,6 +275,16 @@ impl PdfWriter {
         input: &PdfFile,
         replacements: &[TextReplacement],
     ) -> Result<Vec<u8>, WriteError> {
+        Self::replace_text_in_place_with_search(input, replacements, &FontSearch::default())
+    }
+
+    /// Like [`PdfWriter::replace_text_in_place`], but resolves non-embedded
+    /// font metrics with an explicit substitute-font search.
+    pub fn replace_text_in_place_with_search(
+        input: &PdfFile,
+        replacements: &[TextReplacement],
+        search: &FontSearch,
+    ) -> Result<Vec<u8>, WriteError> {
         if input.version.is_none() {
             return Err(WriteError::NotPdf);
         }
@@ -302,7 +312,7 @@ impl PdfWriter {
             let page_id = *pages
                 .get(&page_number)
                 .ok_or_else(|| WriteError::Edit(format!("page {page_number} not found")))?;
-            replace_page_text(&mut document, page_id, &mapping)?;
+            replace_page_text(&mut document, page_id, &mapping, search)?;
         }
         let mut output = Vec::new();
         document
@@ -322,8 +332,9 @@ fn replace_page_text(
     document: &mut Document,
     page_id: ObjectId,
     mapping: &BTreeMap<String, String>,
+    search: &FontSearch,
 ) -> Result<(), WriteError> {
-    let fonts = page_fonts(document, page_id);
+    let fonts = page_fonts_with_search(document, page_id, search);
     let content_ids = document.get_page_contents(page_id);
     if content_ids.is_empty() {
         return Err(WriteError::Edit("page has no content stream".to_string()));
