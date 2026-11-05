@@ -360,7 +360,9 @@ fn replace_page_text(
     let mut replaced = 0usize;
 
     let mut output = Vec::with_capacity(operations.len());
-    for mut operation in operations {
+    let mut index = 0usize;
+    while index < operations.len() {
+        let mut operation = operations[index].clone();
         match operation.operator.as_str() {
             "q" => {
                 stack.push(state.clone());
@@ -422,61 +424,65 @@ fn replace_page_text(
             "Tj" | "TJ" => {
                 let Some(font) = state.font.clone() else {
                     output.push(operation);
+                    index += 1;
                     continue;
                 };
+                // A line is often emitted as several consecutive show
+                // operators inside one text object.  Treat the maximal run as
+                // one line before falling back to a per-operator match: a
+                // translation map built from `layout dump` is keyed by line
+                // text, not by the producer's arbitrary operator split.
+                let mut end = index;
+                while end < operations.len()
+                    && matches!(operations[end].operator.as_str(), "Tj" | "TJ")
+                {
+                    end += 1;
+                }
+                if end - index > 1 {
+                    if let Some((source, target, original_width)) =
+                        match_show_group(&operations[index..end], &font, &state, mapping)?
+                    {
+                        append_replacement(
+                            &mut output,
+                            &mut operation,
+                            &font,
+                            &state,
+                            &target,
+                            original_width,
+                        )?;
+                        matched.insert(source);
+                        replaced += 1;
+                        index = end;
+                        continue;
+                    }
+                }
                 let Some(shown) = show_text(&operation, &font) else {
                     output.push(operation);
+                    index += 1;
                     continue;
                 };
                 let source = shown.trim();
                 let Some(target) = mapping.get(source) else {
                     output.push(operation);
+                    index += 1;
                     continue;
                 };
                 let original_width = show_width(&operation, &font, &state)
                     .ok_or_else(|| WriteError::Edit("unsupported text operator".to_string()))?;
-                let encoded = font.encode_text(target).ok_or_else(|| {
-                    WriteError::Edit(format!(
-                        "font {:?} cannot encode {:?}",
-                        font.base_name, target
-                    ))
-                })?;
-                let target_width = bytes_width(&font, &encoded, &state);
-                let mut display = state.clone();
-                let needs_fit = original_width > 0.0 && target_width > original_width * 1.01;
-                if needs_fit {
-                    let fit_size = state.size * original_width / target_width;
-                    if fit_size < 4.0 {
-                        return Err(WriteError::Edit(format!(
-                            "replacement for {:?} needs {:.1} pt; use overlay or reflow",
-                            source, fit_size
-                        )));
-                    }
-                    let name = state.font_name.clone().ok_or_else(|| {
-                        WriteError::Edit("text operator has no font resource".to_string())
-                    })?;
-                    output.push(Operation::new(
-                        "Tf",
-                        vec![Object::Name(name), Object::Real(fit_size as f32)],
-                    ));
-                    display.size = fit_size;
-                }
-                replace_operation(&mut operation, &font, &display, target, original_width)?;
-                output.push(operation);
-                if needs_fit {
-                    let name = state.font_name.clone().ok_or_else(|| {
-                        WriteError::Edit("text operator has no font resource".to_string())
-                    })?;
-                    output.push(Operation::new(
-                        "Tf",
-                        vec![Object::Name(name), Object::Real(state.size as f32)],
-                    ));
-                }
+                append_replacement(
+                    &mut output,
+                    &mut operation,
+                    &font,
+                    &state,
+                    target,
+                    original_width,
+                )?;
                 matched.insert(source.to_string());
                 replaced += 1;
             }
             _ => output.push(operation),
         }
+        index += 1;
     }
 
     if replaced == 0 {
@@ -504,6 +510,114 @@ fn replace_page_text(
         .get_dictionary_mut(page_id)
         .map_err(|error| WriteError::Edit(error.to_string()))?;
     page.set(b"Contents", Object::Reference(stream_id));
+    Ok(())
+}
+
+/// Matches a run of consecutive show operators against one line-level map
+/// entry.  Both the raw concatenation and the same texts joined with one space
+/// are considered, because producers split a line either inside a word or at a
+/// word boundary.  If any individual fragment is itself a map key, the caller's
+/// per-operator path wins; that keeps existing per-fragment maps working.
+fn match_show_group(
+    group: &[Operation],
+    font: &Font,
+    state: &EditTextState,
+    mapping: &BTreeMap<String, String>,
+) -> Result<Option<(String, String, f64)>, WriteError> {
+    let mut fragments = Vec::with_capacity(group.len());
+    let mut width = 0.0;
+    for operation in group {
+        let Some(text) = show_text(operation, font) else {
+            return Ok(None);
+        };
+        if text.is_empty() {
+            return Ok(None);
+        }
+        width += show_width(operation, font, state)
+            .ok_or_else(|| WriteError::Edit("unsupported text operator".to_string()))?;
+        fragments.push(text);
+    }
+    if fragments
+        .iter()
+        .any(|fragment| mapping.contains_key(fragment.trim()))
+    {
+        return Ok(None);
+    }
+
+    let raw = fragments.concat();
+    let mut candidates = vec![raw.clone()];
+    let mut spaced = String::new();
+    for fragment in &fragments {
+        let fragment = fragment.trim();
+        if fragment.is_empty() {
+            continue;
+        }
+        if !spaced.is_empty() && !spaced.chars().last().is_some_and(char::is_whitespace) {
+            spaced.push(' ');
+        }
+        spaced.push_str(fragment);
+    }
+    if spaced != raw {
+        candidates.push(spaced);
+    }
+    for candidate in candidates {
+        let candidate = candidate.trim();
+        if let Some(target) = mapping.get(candidate) {
+            return Ok(Some((candidate.to_string(), target.clone(), width)));
+        }
+    }
+    Ok(None)
+}
+
+/// Rewrites one show operator with `target`, optionally shrinking the font size
+/// so a longer translation stays inside the source line's advance.
+fn append_replacement(
+    output: &mut Vec<Operation>,
+    operation: &mut Operation,
+    font: &Font,
+    state: &EditTextState,
+    target: &str,
+    original_width: f64,
+) -> Result<(), WriteError> {
+    let encoded = font.encode_text(target).ok_or_else(|| {
+        WriteError::Edit(format!(
+            "font {:?} cannot encode {:?}",
+            font.base_name, target
+        ))
+    })?;
+    let target_width = bytes_width(font, &encoded, state);
+    let mut display = state.clone();
+    let needs_fit = original_width > 0.0 && target_width > original_width * 1.01;
+    if needs_fit {
+        let fit_size = state.size * original_width / target_width;
+        if fit_size < 4.0 {
+            return Err(WriteError::Edit(format!(
+                "replacement for {:?} needs {:.1} pt; use overlay or reflow",
+                target, fit_size
+            )));
+        }
+        let name = state
+            .font_name
+            .clone()
+            .ok_or_else(|| WriteError::Edit("text operator has no font resource".to_string()))?;
+        output.push(Operation::new(
+            "Tf",
+            vec![Object::Name(name), Object::Real(fit_size as f32)],
+        ));
+        display.size = fit_size;
+    }
+    replace_operation(operation, font, &display, target, original_width)?;
+    output.push(operation.clone());
+    if needs_fit {
+        let name = state
+            .font_name
+            .clone()
+            .ok_or_else(|| WriteError::Edit("text operator has no font resource".to_string()))?;
+        output.push(Operation::new(
+            "Tf",
+            vec![Object::Name(name), Object::Real(state.size as f32)],
+        ));
+    }
     Ok(())
 }
 
@@ -990,6 +1104,10 @@ mod tests {
     }
 
     fn sample_text_pdf() -> Vec<u8> {
+        sample_text_pdf_with_content(b"BT /F1 12 Tf 100 200 Td (Hello) Tj ET")
+    }
+
+    fn sample_text_pdf_with_content(content: &[u8]) -> Vec<u8> {
         let mut document = Document::new();
         let pages_id = document.new_object_id();
         let font_id = document.add_object(dictionary! {
@@ -1001,10 +1119,7 @@ mod tests {
         let resources_id = document.add_object(dictionary! {
             "Font" => dictionary! { "F1" => font_id },
         });
-        let content_id = document.add_object(Stream::new(
-            dictionary! {},
-            b"BT /F1 12 Tf 100 200 Td (Hello) Tj ET".to_vec(),
-        ));
+        let content_id = document.add_object(Stream::new(dictionary! {}, content.to_vec()));
         let page_id = document.add_object(dictionary! {
             "Type" => "Page",
             "Parent" => pages_id,
@@ -1123,6 +1238,69 @@ mod tests {
         assert!(!text.contains("Hello"));
         let parsed = Content::decode(&content).unwrap();
         assert!(parsed.operations.iter().any(|op| op.operator == "TJ"));
+    }
+
+    #[test]
+    fn in_place_replacement_joins_a_line_split_across_show_operators() {
+        // A producer split "Hello world" into two adjacent `Tj` operators.
+        // The map is keyed by the line text from `layout dump`, so the writer
+        // must match the whole run and drop the now-redundant second operator.
+        let input = PdfFile::from_bytes(sample_text_pdf_with_content(
+            b"BT /F1 12 Tf 100 200 Td (Hello) Tj ( world) Tj ET",
+        ));
+        let output = PdfWriter::replace_text_in_place(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "Hello world".to_string(),
+                target: "Hallo Welt".to_string(),
+            }],
+        )
+        .unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let content = document.get_page_content(page_id);
+        let text = String::from_utf8_lossy(&content);
+        assert!(text.contains("<48><61><6C><6C><6F>"));
+        assert!(!text.contains("Hello"));
+        let parsed = Content::decode(&content).unwrap();
+        let shows = parsed
+            .operations
+            .iter()
+            .filter(|op| matches!(op.operator.as_str(), "Tj" | "TJ"))
+            .count();
+        assert_eq!(shows, 1, "the dropped operator must not paint an empty run");
+    }
+
+    #[test]
+    fn in_place_replacement_still_accepts_operator_level_maps() {
+        // Both fragments are keys: the per-operator path must win over
+        // joining, so existing fragment maps keep working unchanged.
+        let input = PdfFile::from_bytes(sample_text_pdf_with_content(
+            b"BT /F1 12 Tf 100 200 Td (Hello) Tj ( world) Tj ET",
+        ));
+        let output = PdfWriter::replace_text_in_place(
+            &input,
+            &[
+                TextReplacement {
+                    page: 1,
+                    source: "Hello".to_string(),
+                    target: "Hallo".to_string(),
+                },
+                TextReplacement {
+                    page: 1,
+                    source: "world".to_string(),
+                    target: "Welt".to_string(),
+                },
+            ],
+        )
+        .unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let content = document.get_page_content(page_id);
+        let text = String::from_utf8_lossy(&content);
+        assert!(text.contains("<48><61><6C><6C><6F>"));
+        assert!(text.contains("<57><65><6C><74>"));
     }
 
     #[test]
