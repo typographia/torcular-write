@@ -107,6 +107,11 @@ pub struct TextReplacement {
     pub target: String,
 }
 
+/// A PDF text matrix in row-vector order `[a b c d e f]`.
+type TextMatrix = [f64; 6];
+
+const IDENTITY_MATRIX: TextMatrix = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+
 #[derive(Clone, Debug)]
 struct EditTextState {
     font: Option<Font>,
@@ -115,6 +120,10 @@ struct EditTextState {
     h_scale: f64,
     char_spacing: f64,
     word_spacing: f64,
+    /// Current text line matrix (`Tlm`).  Text-showing operators advance `Tm`
+    /// but never `Tlm`, so `Tlm` is what the next `Td`/`T*` is relative to.
+    line_matrix: TextMatrix,
+    leading: f64,
 }
 
 impl Default for EditTextState {
@@ -126,8 +135,88 @@ impl Default for EditTextState {
             h_scale: 1.0,
             char_spacing: 0.0,
             word_spacing: 0.0,
+            line_matrix: IDENTITY_MATRIX,
+            leading: 0.0,
         }
     }
+}
+
+fn matrix_operand(operation: &Operation, index: usize) -> Option<f64> {
+    operation
+        .operands
+        .get(index)
+        .and_then(|object| object.as_float().ok())
+        .map(f64::from)
+        .filter(|value| value.is_finite())
+}
+
+fn translate_line_matrix(matrix: TextMatrix, tx: f64, ty: f64) -> TextMatrix {
+    [
+        matrix[0],
+        matrix[1],
+        matrix[2],
+        matrix[3],
+        matrix[0] * tx + matrix[2] * ty + matrix[4],
+        matrix[1] * tx + matrix[3] * ty + matrix[5],
+    ]
+}
+
+/// Applies a text-positioning operator to `state`.  Returns `true` when the
+/// operator positions text and therefore may appear between two fragments of
+/// the same line.
+fn apply_text_positioning(operation: &Operation, state: &mut EditTextState) -> bool {
+    match operation.operator.as_str() {
+        "BT" => {
+            state.line_matrix = IDENTITY_MATRIX;
+            true
+        }
+        "Tm" => {
+            let mut matrix = IDENTITY_MATRIX;
+            for (index, slot) in matrix.iter_mut().enumerate() {
+                let Some(value) = matrix_operand(operation, index) else {
+                    return true;
+                };
+                *slot = value;
+            }
+            state.line_matrix = matrix;
+            true
+        }
+        "Td" | "TD" => {
+            let tx = matrix_operand(operation, 0).unwrap_or(0.0);
+            let ty = matrix_operand(operation, 1).unwrap_or(0.0);
+            if operation.operator == "TD" {
+                state.leading = -ty;
+            }
+            state.line_matrix = translate_line_matrix(state.line_matrix, tx, ty);
+            true
+        }
+        "T*" => {
+            state.line_matrix = translate_line_matrix(state.line_matrix, 0.0, -state.leading);
+            true
+        }
+        "TL" => {
+            state.leading = matrix_operand(operation, 0).unwrap_or(0.0);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Two text placements share a baseline when their text-space linear part
+/// agrees and the offset between them is parallel to the text x-axis.  The
+/// cross product, rather than `f == f`, keeps rotated text on one line when a
+/// `Td` moves along its own baseline.
+fn same_baseline(left: TextMatrix, right: TextMatrix) -> bool {
+    const LINEAR_EPSILON: f64 = 1e-4;
+    const OFFSET_EPSILON: f64 = 0.01;
+    if (0..4).any(|index| (left[index] - right[index]).abs() > LINEAR_EPSILON) {
+        return false;
+    }
+    let dx = left[4] - right[4];
+    let dy = left[5] - right[5];
+    let cross = dx * left[1] - dy * left[0];
+    let scale = (left[0] * left[0] + left[1] * left[1]).sqrt().max(1.0);
+    cross.abs() <= OFFSET_EPSILON * scale
 }
 
 /// The writer facade.  The object graph and edit API are the next slice; this
@@ -421,26 +510,24 @@ fn replace_page_text(
                     .unwrap_or(0.0);
                 output.push(operation);
             }
+            "BT" | "Tm" | "Td" | "TD" | "T*" | "TL" => {
+                apply_text_positioning(&operation, &mut state);
+                output.push(operation);
+            }
             "Tj" | "TJ" => {
                 let Some(font) = state.font.clone() else {
                     output.push(operation);
                     index += 1;
                     continue;
                 };
-                // A line is often emitted as several consecutive show
-                // operators inside one text object.  Treat the maximal run as
-                // one line before falling back to a per-operator match: a
+                // A line is often emitted as several show operators, with
+                // `Td`/`Tm` moves between them.  Find the run that stays on
+                // one baseline before falling back to a per-operator match: a
                 // translation map built from `layout dump` is keyed by line
                 // text, not by the producer's arbitrary operator split.
-                let mut end = index;
-                while end < operations.len()
-                    && matches!(operations[end].operator.as_str(), "Tj" | "TJ")
-                {
-                    end += 1;
-                }
-                if end - index > 1 {
+                if let Some(group) = scan_show_group(&operations, index, &state, &font)? {
                     if let Some((source, target, original_width)) =
-                        match_show_group(&operations[index..end], &font, &state, mapping)?
+                        match_show_group(&group, mapping)
                     {
                         append_replacement(
                             &mut output,
@@ -450,9 +537,15 @@ fn replace_page_text(
                             &target,
                             original_width,
                         )?;
+                        for (offset, other) in operations[index + 1..group.end].iter().enumerate() {
+                            if !group.show_indices.contains(&(index + 1 + offset)) {
+                                output.push(other.clone());
+                            }
+                        }
                         matched.insert(source);
                         replaced += 1;
-                        index = end;
+                        state = group.state_after;
+                        index = group.end;
                         continue;
                     }
                 }
@@ -513,41 +606,105 @@ fn replace_page_text(
     Ok(())
 }
 
-/// Matches a run of consecutive show operators against one line-level map
-/// entry.  Both the raw concatenation and the same texts joined with one space
-/// are considered, because producers split a line either inside a word or at a
-/// word boundary.  If any individual fragment is itself a map key, the caller's
-/// per-operator path wins; that keeps existing per-fragment maps working.
-fn match_show_group(
-    group: &[Operation],
-    font: &Font,
+/// A run of show operators that share one baseline, possibly separated by
+/// `Td`, `TD`, `T*` or `Tm` moves.  `end` is the operator index just after the
+/// last show operator, so trailing positioning stays for the main loop.
+struct ScannedShowGroup {
+    show_indices: Vec<usize>,
+    end: usize,
+    fragments: Vec<String>,
+    width: f64,
+    state_after: EditTextState,
+}
+
+/// Scans forward from a show operator and collects every later show that remains
+/// on the same baseline, allowing text-positioning operators between fragments.
+/// Any other operator ends the line, so fonts, spacing, paths and graphics
+/// state are never merged across.
+fn scan_show_group(
+    operations: &[Operation],
+    start: usize,
     state: &EditTextState,
-    mapping: &BTreeMap<String, String>,
-) -> Result<Option<(String, String, f64)>, WriteError> {
-    let mut fragments = Vec::with_capacity(group.len());
-    let mut width = 0.0;
-    for operation in group {
-        let Some(text) = show_text(operation, font) else {
-            return Ok(None);
-        };
-        if text.is_empty() {
-            return Ok(None);
-        }
-        width += show_width(operation, font, state)
-            .ok_or_else(|| WriteError::Edit("unsupported text operator".to_string()))?;
-        fragments.push(text);
-    }
-    if fragments
-        .iter()
-        .any(|fragment| mapping.contains_key(fragment.trim()))
-    {
+    font: &Font,
+) -> Result<Option<ScannedShowGroup>, WriteError> {
+    let Some(first_text) = show_text(&operations[start], font) else {
+        return Ok(None);
+    };
+    if first_text.is_empty() {
         return Ok(None);
     }
 
-    let raw = fragments.concat();
+    let baseline = state.line_matrix;
+    let mut simulated = state.clone();
+    let mut show_indices = vec![start];
+    let mut fragments = vec![first_text];
+    let mut width = show_width(&operations[start], font, state)
+        .ok_or_else(|| WriteError::Edit("unsupported text operator".to_string()))?;
+    let mut state_after = simulated.clone();
+    let mut end = start + 1;
+    let mut index = start + 1;
+
+    while index < operations.len() {
+        match operations[index].operator.as_str() {
+            "Tj" | "TJ" => {
+                if !same_baseline(simulated.line_matrix, baseline) {
+                    break;
+                }
+                let Some(text) = show_text(&operations[index], font) else {
+                    break;
+                };
+                if text.is_empty() {
+                    break;
+                }
+                width += show_width(&operations[index], font, &simulated)
+                    .ok_or_else(|| WriteError::Edit("unsupported text operator".to_string()))?;
+                fragments.push(text);
+                show_indices.push(index);
+                state_after = simulated.clone();
+                end = index + 1;
+                index += 1;
+            }
+            "Tm" | "Td" | "TD" | "T*" | "TL" => {
+                apply_text_positioning(&operations[index], &mut simulated);
+                index += 1;
+            }
+            _ => break,
+        }
+    }
+
+    if show_indices.len() < 2 {
+        return Ok(None);
+    }
+    Ok(Some(ScannedShowGroup {
+        show_indices,
+        end,
+        fragments,
+        width,
+        state_after,
+    }))
+}
+
+/// Matches a scanned line against one map entry.  Both the raw concatenation
+/// and the same texts joined with one space are considered, because producers
+/// split a line either inside a word or at a word boundary.  If any individual
+/// fragment is itself a map key, the caller's per-operator path wins; that keeps
+/// existing per-fragment maps working.
+fn match_show_group(
+    group: &ScannedShowGroup,
+    mapping: &BTreeMap<String, String>,
+) -> Option<(String, String, f64)> {
+    if group
+        .fragments
+        .iter()
+        .any(|fragment| mapping.contains_key(fragment.trim()))
+    {
+        return None;
+    }
+
+    let raw = group.fragments.concat();
     let mut candidates = vec![raw.clone()];
     let mut spaced = String::new();
-    for fragment in &fragments {
+    for fragment in &group.fragments {
         let fragment = fragment.trim();
         if fragment.is_empty() {
             continue;
@@ -563,10 +720,10 @@ fn match_show_group(
     for candidate in candidates {
         let candidate = candidate.trim();
         if let Some(target) = mapping.get(candidate) {
-            return Ok(Some((candidate.to_string(), target.clone(), width)));
+            return Some((candidate.to_string(), target.clone(), group.width));
         }
     }
-    Ok(None)
+    None
 }
 
 /// Rewrites one show operator with `target`, optionally shrinking the font size
@@ -1270,6 +1427,103 @@ mod tests {
             .filter(|op| matches!(op.operator.as_str(), "Tj" | "TJ"))
             .count();
         assert_eq!(shows, 1, "the dropped operator must not paint an empty run");
+    }
+
+    #[test]
+    fn in_place_replacement_joins_a_line_across_td_moves() {
+        // Some producers position each fragment with `Td` instead of letting
+        // the text matrix advance.  The fragments still share one baseline.
+        let input = PdfFile::from_bytes(sample_text_pdf_with_content(
+            b"BT /F1 12 Tf 100 200 Td (Hello) Tj 10 0 Td ( world) Tj ET",
+        ));
+        let output = PdfWriter::replace_text_in_place(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "Hello world".to_string(),
+                target: "Hallo Welt".to_string(),
+            }],
+        )
+        .unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let content = document.get_page_content(page_id);
+        let text = String::from_utf8_lossy(&content);
+        assert!(text.contains("<48><61><6C><6C><6F>"));
+        assert!(!text.contains("world"));
+        let parsed = Content::decode(&content).unwrap();
+        let shows = parsed
+            .operations
+            .iter()
+            .filter(|op| matches!(op.operator.as_str(), "Tj" | "TJ"))
+            .count();
+        assert_eq!(shows, 1);
+        // The positioning operator stays, so a following `Td` is still
+        // relative to the same line matrix as before the edit.
+        assert!(parsed
+            .operations
+            .iter()
+            .any(|op| op.operator == "Td" && op.operands.len() == 2));
+    }
+
+    #[test]
+    fn in_place_replacement_joins_rotated_text_along_its_baseline() {
+        // `Td 10 0` moves along the rotated baseline; it must not be mistaken
+        // for a new line just because the text-space `f` coordinate changes.
+        let input = PdfFile::from_bytes(sample_text_pdf_with_content(
+            b"BT /F1 12 Tf 0 1 -1 0 100 100 Tm (Hello) Tj 10 0 Td ( world) Tj ET",
+        ));
+        let output = PdfWriter::replace_text_in_place(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "Hello world".to_string(),
+                target: "Hallo Welt".to_string(),
+            }],
+        )
+        .unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let content = document.get_page_content(page_id);
+        assert!(String::from_utf8_lossy(&content).contains("<48><61><6C><6C><6F>"));
+    }
+
+    #[test]
+    fn in_place_replacement_joins_a_line_across_tm_moves() {
+        let input = PdfFile::from_bytes(sample_text_pdf_with_content(
+            b"BT /F1 12 Tf 100 200 Td (Hello) Tj 1 0 0 1 110 200 Tm ( world) Tj ET",
+        ));
+        let output = PdfWriter::replace_text_in_place(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "Hello world".to_string(),
+                target: "Hallo Welt".to_string(),
+            }],
+        )
+        .unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let content = document.get_page_content(page_id);
+        assert!(String::from_utf8_lossy(&content).contains("<48><61><6C><6C><6F>"));
+    }
+
+    #[test]
+    fn in_place_replacement_does_not_join_across_a_new_baseline() {
+        // `Td 0 -14` starts a new line; merging it would corrupt the paragraph.
+        let input = PdfFile::from_bytes(sample_text_pdf_with_content(
+            b"BT /F1 12 Tf 100 200 Td (Hello) Tj 0 -14 Td ( world) Tj ET",
+        ));
+        let err = PdfWriter::replace_text_in_place(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "Hello world".to_string(),
+                target: "Hallo Welt".to_string(),
+            }],
+        )
+        .unwrap_err();
+        assert!(matches!(err, WriteError::Edit(_)));
     }
 
     #[test]
