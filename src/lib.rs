@@ -333,7 +333,13 @@ impl PdfWriter {
         let mut document = input
             .document()
             .map_err(|error| WriteError::Parse(error.to_string()))?;
-        let (font_id, remapper) = create_cjk_font(&mut document, font_data, items, &font)?;
+        let (font_id, remapper) = create_subset_font(
+            &mut document,
+            font_data,
+            items.iter().map(|item| item.text.as_str()),
+            &font,
+            "CJKOverlay",
+        )?;
         let pages = document.get_pages();
 
         for item in items {
@@ -357,14 +363,14 @@ impl PdfWriter {
     ///
     /// This is a true in-place edit: matching `Tj`/`TJ` operators are rewritten
     /// with the same font resource, and the page's `/Contents` is replaced by
-    /// the edited stream.  Text that the font cannot encode, or a source line
-    /// that is split across operators, is an error rather than a silent visual
-    /// overlay.
+    /// the edited stream.  A glyph the source font cannot encode is an error
+    /// unless a fallback font is supplied through
+    /// [`PdfWriter::replace_text_in_place_with_font`].
     pub fn replace_text_in_place(
         input: &PdfFile,
         replacements: &[TextReplacement],
     ) -> Result<Vec<u8>, WriteError> {
-        Self::replace_text_in_place_with_search(input, replacements, &FontSearch::default())
+        Self::replace_text_in_place_impl(input, replacements, &FontSearch::default(), None)
     }
 
     /// Like [`PdfWriter::replace_text_in_place`], but resolves non-embedded
@@ -373,6 +379,42 @@ impl PdfWriter {
         input: &PdfFile,
         replacements: &[TextReplacement],
         search: &FontSearch,
+    ) -> Result<Vec<u8>, WriteError> {
+        Self::replace_text_in_place_impl(input, replacements, search, None)
+    }
+
+    /// In-place replacement with an embedded fallback font for targets the
+    /// page's own font cannot encode.  The fallback is subset to the translated
+    /// characters and becomes a new `/Font` resource on the affected page.
+    pub fn replace_text_in_place_with_font(
+        input: &PdfFile,
+        replacements: &[TextReplacement],
+        font_data: &[u8],
+    ) -> Result<Vec<u8>, WriteError> {
+        Self::replace_text_in_place_impl(
+            input,
+            replacements,
+            &FontSearch::default(),
+            Some(font_data),
+        )
+    }
+
+    /// [`PdfWriter::replace_text_in_place_with_font`] plus an explicit
+    /// substitute-font search for the source fonts.
+    pub fn replace_text_in_place_with_search_and_font(
+        input: &PdfFile,
+        replacements: &[TextReplacement],
+        search: &FontSearch,
+        font_data: &[u8],
+    ) -> Result<Vec<u8>, WriteError> {
+        Self::replace_text_in_place_impl(input, replacements, search, Some(font_data))
+    }
+
+    fn replace_text_in_place_impl(
+        input: &PdfFile,
+        replacements: &[TextReplacement],
+        search: &FontSearch,
+        font_data: Option<&[u8]>,
     ) -> Result<Vec<u8>, WriteError> {
         if input.version.is_none() {
             return Err(WriteError::NotPdf);
@@ -401,7 +443,7 @@ impl PdfWriter {
             let page_id = *pages
                 .get(&page_number)
                 .ok_or_else(|| WriteError::Edit(format!("page {page_number} not found")))?;
-            replace_page_text(&mut document, page_id, &mapping, search)?;
+            replace_page_text(&mut document, page_id, &mapping, search, font_data)?;
         }
         let mut output = Vec::new();
         document
@@ -422,8 +464,24 @@ fn replace_page_text(
     page_id: ObjectId,
     mapping: &BTreeMap<String, String>,
     search: &FontSearch,
+    font_data: Option<&[u8]>,
 ) -> Result<(), WriteError> {
     let fonts = page_fonts_with_search(document, page_id, search);
+    let mut fallback = match font_data {
+        Some(data) => {
+            let font = FontRef::new(data)
+                .map_err(|error| WriteError::Edit(format!("font parse failed: {error}")))?;
+            let name = fallback_resource_name(&fonts);
+            Some(InPlaceFallback {
+                font,
+                font_data: data,
+                name,
+                texts: mapping.values().cloned().collect(),
+                built: None,
+            })
+        }
+        None => None,
+    };
     let content_ids = document.get_page_contents(page_id);
     if content_ids.is_empty() {
         return Err(WriteError::Edit("page has no content stream".to_string()));
@@ -529,13 +587,21 @@ fn replace_page_text(
                     if let Some((source, target, original_width)) =
                         match_show_group(&group, mapping)
                     {
-                        append_replacement(
-                            &mut output,
-                            &mut operation,
+                        let prepared = prepare_replacement(
                             &font,
                             &state,
                             &target,
+                            fallback.as_mut(),
+                            document,
+                            page_id,
+                        )?;
+                        append_replacement(
+                            &mut output,
+                            &mut operation,
+                            &state,
+                            &target,
                             original_width,
+                            &prepared,
                         )?;
                         for (offset, other) in operations[index + 1..group.end].iter().enumerate() {
                             if !group.show_indices.contains(&(index + 1 + offset)) {
@@ -562,13 +628,21 @@ fn replace_page_text(
                 };
                 let original_width = show_width(&operation, &font, &state)
                     .ok_or_else(|| WriteError::Edit("unsupported text operator".to_string()))?;
-                append_replacement(
-                    &mut output,
-                    &mut operation,
+                let prepared = prepare_replacement(
                     &font,
                     &state,
                     target,
+                    fallback.as_mut(),
+                    document,
+                    page_id,
+                )?;
+                append_replacement(
+                    &mut output,
+                    &mut operation,
+                    &state,
+                    target,
                     original_width,
+                    &prepared,
                 )?;
                 matched.insert(source.to_string());
                 replaced += 1;
@@ -726,53 +800,146 @@ fn match_show_group(
     None
 }
 
-/// Rewrites one show operator with `target`, optionally shrinking the font size
-/// so a longer translation stays inside the source line's advance.
-fn append_replacement(
-    output: &mut Vec<Operation>,
-    operation: &mut Operation,
+/// One encoded replacement run, independent of whether it came from the source
+/// font or from the embedded fallback.
+struct EncodedRun {
+    bytes: Vec<u8>,
+    code_len: usize,
+    vertical: bool,
+    /// Advance in text space at the state's current size and horizontal scale.
+    width: f64,
+}
+
+fn encode_source_run(
     font: &Font,
     state: &EditTextState,
     target: &str,
-    original_width: f64,
-) -> Result<(), WriteError> {
-    let encoded = font.encode_text(target).ok_or_else(|| {
+) -> Result<EncodedRun, WriteError> {
+    if font.vertical {
+        return Err(WriteError::NotImplemented(
+            "vertical in-place text replacement",
+        ));
+    }
+    let bytes = font.encode_text(target).ok_or_else(|| {
         WriteError::Edit(format!(
             "font {:?} cannot encode {:?}",
             font.base_name, target
         ))
     })?;
-    let target_width = bytes_width(font, &encoded, state);
-    let mut display = state.clone();
-    let needs_fit = original_width > 0.0 && target_width > original_width * 1.01;
-    if needs_fit {
-        let fit_size = state.size * original_width / target_width;
-        if fit_size < 4.0 {
-            return Err(WriteError::Edit(format!(
-                "replacement for {:?} needs {:.1} pt; use overlay or reflow",
-                target, fit_size
-            )));
-        }
-        let name = state
-            .font_name
-            .clone()
-            .ok_or_else(|| WriteError::Edit("text operator has no font resource".to_string()))?;
-        output.push(Operation::new(
-            "Tf",
-            vec![Object::Name(name), Object::Real(fit_size as f32)],
-        ));
-        display.size = fit_size;
+    if bytes.is_empty() {
+        return Err(WriteError::Edit("replacement text is empty".to_string()));
     }
-    replace_operation(operation, font, &display, target, original_width)?;
-    output.push(operation.clone());
-    if needs_fit {
-        let name = state
-            .font_name
-            .clone()
-            .ok_or_else(|| WriteError::Edit("text operator has no font resource".to_string()))?;
+    let width = bytes_width(font, &bytes, state);
+    Ok(EncodedRun {
+        bytes,
+        code_len: usize::from(font.code_len.max(1)),
+        vertical: false,
+        width,
+    })
+}
+
+fn encode_subset_run(
+    font: &FontRef<'_>,
+    remapper: &subsetter::GlyphRemapper,
+    state: &EditTextState,
+    target: &str,
+) -> Result<EncodedRun, WriteError> {
+    let metrics = font.glyph_metrics(Size::new(1000.0), LocationRef::default());
+    let mut bytes = Vec::with_capacity(target.len() * 2);
+    let mut width = 0.0;
+    for ch in target.chars() {
+        let gid = font
+            .charmap()
+            .map(ch)
+            .ok_or_else(|| WriteError::Edit(format!("fallback font does not cover {ch:?}")))?;
+        let new_gid = remapper.get(gid.to_u32() as u16).ok_or_else(|| {
+            WriteError::Edit(format!("fallback font has no subset glyph for {ch:?}"))
+        })?;
+        bytes.extend_from_slice(&new_gid.to_be_bytes());
+        let advance = metrics
+            .advance_width(gid)
+            .ok_or_else(|| WriteError::Edit(format!("fallback font has no advance for {ch:?}")))?;
+        width += f64::from(advance) * state.size * state.h_scale / 1000.0 + state.char_spacing;
+    }
+    if bytes.is_empty() {
+        return Err(WriteError::Edit("replacement text is empty".to_string()));
+    }
+    Ok(EncodedRun {
+        bytes,
+        code_len: 2,
+        vertical: false,
+        width,
+    })
+}
+
+/// Rewrites one show operator with `run`, optionally switching to another font
+/// resource and shrinking the size so a longer translation stays inside the
+/// source line's advance.  `show_name` and `restore_name` differ when the
+/// replacement uses the embedded fallback.
+fn append_replacement(
+    output: &mut Vec<Operation>,
+    operation: &mut Operation,
+    state: &EditTextState,
+    target: &str,
+    original_width: f64,
+    prepared: &PreparedReplacement,
+) -> Result<(), WriteError> {
+    let run = &prepared.run;
+    let show_name = prepared.show_name.as_deref();
+    let restore_name = prepared.restore_name.as_deref();
+    let needs_fit = original_width > 0.0 && run.width > original_width * 1.01;
+    let fit_size = if needs_fit {
+        state.size * original_width / run.width
+    } else {
+        state.size
+    };
+    if needs_fit && fit_size < 4.0 {
+        return Err(WriteError::Edit(format!(
+            "replacement for {:?} needs {:.1} pt; use overlay or reflow",
+            target, fit_size
+        )));
+    }
+    let switching = needs_fit || show_name != restore_name;
+    if switching && (show_name.is_none() || restore_name.is_none()) {
+        return Err(WriteError::Edit(
+            "text operator has no font resource".to_string(),
+        ));
+    }
+    let display_size = if needs_fit { fit_size } else { state.size };
+    if switching {
         output.push(Operation::new(
             "Tf",
-            vec![Object::Name(name), Object::Real(state.size as f32)],
+            vec![
+                Object::Name(show_name.expect("checked above").to_vec()),
+                Object::Real(display_size as f32),
+            ],
+        ));
+    }
+    let target_width = if state.size.abs() > 1e-9 {
+        run.width * display_size / state.size
+    } else {
+        run.width
+    };
+    replace_operation_with_bytes(
+        operation,
+        &run.bytes,
+        BytePlacement {
+            code_len: run.code_len,
+            vertical: run.vertical,
+            target_width,
+            original_width,
+            h_scale: state.h_scale,
+            size: display_size,
+        },
+    )?;
+    output.push(operation.clone());
+    if switching {
+        output.push(Operation::new(
+            "Tf",
+            vec![
+                Object::Name(restore_name.expect("checked above").to_vec()),
+                Object::Real(state.size as f32),
+            ],
         ));
     }
     Ok(())
@@ -855,29 +1022,122 @@ fn show_width(operation: &Operation, font: &Font, state: &EditTextState) -> Opti
     }
 }
 
-fn replace_operation(
-    operation: &mut Operation,
+/// An embedded font added for targets the source font cannot encode.  The
+/// subset and resource are created once per page; the resource entry is added
+/// lazily so a page whose translation is entirely encodable does not grow.
+struct InPlaceFallback<'a> {
+    font: FontRef<'a>,
+    font_data: &'a [u8],
+    name: Vec<u8>,
+    /// Every target in the page map; the subset is built from all of them so a
+    /// later line can reuse glyphs without rebuilding the font.
+    texts: Vec<String>,
+    /// Subset font id, remapper and whether the `/Font` entry was added.
+    built: Option<(ObjectId, subsetter::GlyphRemapper, bool)>,
+}
+
+fn fallback_resource_name(fonts: &BTreeMap<Vec<u8>, Font>) -> Vec<u8> {
+    let mut name = b"FTrans".to_vec();
+    let mut suffix = 1;
+    while fonts.contains_key(&name) {
+        name = format!("FTrans{suffix}").into_bytes();
+        suffix += 1;
+    }
+    name
+}
+
+struct PreparedReplacement {
+    run: EncodedRun,
+    show_name: Option<Vec<u8>>,
+    restore_name: Option<Vec<u8>>,
+}
+
+fn prepare_replacement(
     font: &Font,
     state: &EditTextState,
     target: &str,
+    fallback: Option<&mut InPlaceFallback<'_>>,
+    document: &mut Document,
+    page_id: ObjectId,
+) -> Result<PreparedReplacement, WriteError> {
+    match encode_source_run(font, state, target) {
+        Ok(run) => {
+            let name = state.font_name.clone();
+            Ok(PreparedReplacement {
+                run,
+                show_name: name.clone(),
+                restore_name: name,
+            })
+        }
+        Err(error) => {
+            if font.vertical {
+                return Err(error);
+            }
+            let Some(fallback) = fallback else {
+                return Err(error);
+            };
+            if fallback.built.is_none() {
+                let (font_id, remapper) = create_subset_font(
+                    document,
+                    fallback.font_data,
+                    fallback.texts.iter().map(String::as_str),
+                    &fallback.font,
+                    "TorcularFallback",
+                )?;
+                fallback.built = Some((font_id, remapper, false));
+            }
+            let built = fallback
+                .built
+                .as_mut()
+                .ok_or_else(|| WriteError::Edit("fallback font was not built".to_string()))?;
+            if !built.2 {
+                add_named_font_resource(document, page_id, &fallback.name, built.0)?;
+                built.2 = true;
+            }
+            let run = encode_subset_run(&fallback.font, &built.1, state, target)?;
+            let restore = state.font_name.clone().ok_or_else(|| {
+                WriteError::Edit("text operator has no font resource".to_string())
+            })?;
+            Ok(PreparedReplacement {
+                run,
+                show_name: Some(fallback.name.clone()),
+                restore_name: Some(restore),
+            })
+        }
+    }
+}
+
+struct BytePlacement {
+    code_len: usize,
+    vertical: bool,
+    target_width: f64,
     original_width: f64,
+    h_scale: f64,
+    size: f64,
+}
+
+fn replace_operation_with_bytes(
+    operation: &mut Operation,
+    encoded: &[u8],
+    placement: BytePlacement,
 ) -> Result<(), WriteError> {
-    if font.vertical {
+    let BytePlacement {
+        code_len,
+        vertical,
+        target_width,
+        original_width,
+        h_scale,
+        size,
+    } = placement;
+    if vertical {
         return Err(WriteError::NotImplemented(
             "vertical in-place text replacement",
         ));
     }
-    let encoded = font.encode_text(target).ok_or_else(|| {
-        WriteError::Edit(format!(
-            "font {:?} cannot encode {:?}",
-            font.base_name, target
-        ))
-    })?;
     if encoded.is_empty() {
         return Err(WriteError::Edit("replacement text is empty".to_string()));
     }
-    let target_width = bytes_width(font, &encoded, state);
-    let scale = state.size * state.h_scale;
+    let scale = size * h_scale;
     // Only condense when the replacement is still wider after the optional
     // font-size fit.  Never stretch a short translation across the old line:
     // that produces large gaps and is not what the overlay mode does either.
@@ -892,8 +1152,7 @@ fn replace_operation(
         ));
     }
 
-    let code_len = usize::from(font.code_len.max(1));
-    let chunks = encoded.chunks(code_len).collect::<Vec<_>>();
+    let chunks = encoded.chunks(code_len.max(1)).collect::<Vec<_>>();
     let mut items = Vec::new();
     if chunks.len() > 1 {
         let per_gap = adjustment / (chunks.len() - 1) as f64;
@@ -917,15 +1176,16 @@ fn replace_operation(
     Ok(())
 }
 
-fn create_cjk_font(
+fn create_subset_font<'a>(
     document: &mut Document,
     font_data: &[u8],
-    items: &[OverlayText],
+    texts: impl IntoIterator<Item = &'a str>,
     font: &FontRef<'_>,
+    base_name: &str,
 ) -> Result<(ObjectId, subsetter::GlyphRemapper), WriteError> {
     let mut glyphs = std::collections::BTreeMap::<u16, char>::new();
-    for item in items {
-        for ch in item.text.chars() {
+    for text in texts {
+        for ch in text.chars() {
             if let Some(gid) = font.charmap().map(ch) {
                 glyphs.entry(gid.to_u32() as u16).or_insert(ch);
             }
@@ -963,7 +1223,7 @@ fn create_cjk_font(
     ));
     let descriptor_id = document.add_object(dictionary! {
         "Type" => "FontDescriptor",
-        "FontName" => "CJKOverlay",
+        "FontName" => base_name.to_string(),
         "Flags" => 4,
         "FontBBox" => vec![
             Object::Integer(-1000),
@@ -981,7 +1241,7 @@ fn create_cjk_font(
     let cid_font_id = document.add_object(dictionary! {
         "Type" => "Font",
         "Subtype" => "CIDFontType2",
-        "BaseFont" => "CJKOverlay",
+        "BaseFont" => base_name.to_string(),
         "CIDSystemInfo" => dictionary! {
             "Registry" => Object::string_literal(b"Adobe".to_vec()),
             "Ordering" => Object::string_literal(b"Identity".to_vec()),
@@ -998,7 +1258,7 @@ fn create_cjk_font(
     let type0_id = document.add_object(dictionary! {
         "Type" => "Font",
         "Subtype" => "Type0",
-        "BaseFont" => "CJKOverlay",
+        "BaseFont" => base_name.to_string(),
         "Encoding" => "Identity-H",
         "DescendantFonts" => vec![Object::Reference(cid_font_id)],
         "ToUnicode" => cmap_id,
@@ -1137,6 +1397,15 @@ fn add_font_resource(
     page_id: ObjectId,
     font_id: ObjectId,
 ) -> Result<(), WriteError> {
+    add_named_font_resource(document, page_id, b"FOverlay", font_id)
+}
+
+fn add_named_font_resource(
+    document: &mut Document,
+    page_id: ObjectId,
+    name: &[u8],
+    font_id: ObjectId,
+) -> Result<(), WriteError> {
     let resources_id = document
         .get_dictionary(page_id)
         .ok()
@@ -1151,7 +1420,7 @@ fn add_font_resource(
             document
                 .get_dictionary_mut(font_ref)
                 .map_err(|error| WriteError::Edit(error.to_string()))?
-                .set(b"FOverlay", font_id);
+                .set(name.to_vec(), font_id);
         } else {
             let resources = document
                 .get_dictionary_mut(resources_id)
@@ -1163,7 +1432,7 @@ fn add_font_resource(
                 .get_mut(b"Font")
                 .and_then(Object::as_dict_mut)
                 .map_err(|error| WriteError::Edit(error.to_string()))?
-                .set(b"FOverlay", font_id);
+                .set(name.to_vec(), font_id);
         }
         return Ok(());
     }
@@ -1178,7 +1447,7 @@ fn add_font_resource(
         document
             .get_dictionary_mut(font_ref)
             .map_err(|error| WriteError::Edit(error.to_string()))?
-            .set(b"FOverlay", font_id);
+            .set(name.to_vec(), font_id);
         return Ok(());
     }
 
@@ -1199,7 +1468,7 @@ fn add_font_resource(
         .get_mut(b"Font")
         .and_then(Object::as_dict_mut)
         .map_err(|error| WriteError::Edit(error.to_string()))?
-        .set(b"FOverlay", font_id);
+        .set(name.to_vec(), font_id);
     Ok(())
 }
 
@@ -1582,6 +1851,71 @@ mod tests {
             .collect::<Vec<_>>();
         assert!(sizes.iter().any(|size| *size < 12.0 && *size > 4.0));
         assert!(sizes.iter().any(|size| (*size - 12.0).abs() < 1e-4));
+    }
+
+    fn bundled_fallback_font() -> &'static [u8] {
+        include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf")
+    }
+
+    #[test]
+    fn in_place_replacement_embeds_a_fallback_for_a_missing_glyph() {
+        // WinAnsi Helvetica has no Greek Omega; the supplied TrueType does.
+        let input = PdfFile::from_bytes(sample_text_pdf());
+        let output = PdfWriter::replace_text_in_place_with_font(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "Hello".to_string(),
+                target: "Ωmega".to_string(),
+            }],
+            bundled_fallback_font(),
+        )
+        .unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let content = document.get_page_content(page_id);
+        let text = String::from_utf8_lossy(&content);
+        assert!(text.contains("FTrans"));
+        // The fallback is a two-byte Identity-H font, and the original font is
+        // restored after the run.
+        assert!(text.contains("F1"));
+        let parsed = Content::decode(&content).unwrap();
+        assert!(parsed.operations.iter().any(|op| op.operator == "TJ"));
+    }
+
+    #[test]
+    fn in_place_replacement_keeps_the_source_font_when_it_can_encode() {
+        let input = PdfFile::from_bytes(sample_text_pdf());
+        let output = PdfWriter::replace_text_in_place_with_font(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "Hello".to_string(),
+                target: "Hallo".to_string(),
+            }],
+            bundled_fallback_font(),
+        )
+        .unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let content = document.get_page_content(page_id);
+        assert!(!String::from_utf8_lossy(&content).contains("FTrans"));
+    }
+
+    #[test]
+    fn in_place_fallback_rejects_a_glyph_the_fallback_lacks() {
+        let input = PdfFile::from_bytes(sample_text_pdf());
+        let err = PdfWriter::replace_text_in_place_with_font(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "Hello".to_string(),
+                target: "日本語".to_string(),
+            }],
+            bundled_fallback_font(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, WriteError::Edit(_)));
     }
 
     #[test]
