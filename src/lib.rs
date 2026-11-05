@@ -206,7 +206,7 @@ fn apply_text_positioning(operation: &Operation, state: &mut EditTextState) -> b
 /// agrees and the offset between them is parallel to the text x-axis.  The
 /// cross product, rather than `f == f`, keeps rotated text on one line when a
 /// `Td` moves along its own baseline.
-fn same_baseline(left: TextMatrix, right: TextMatrix) -> bool {
+fn same_baseline(left: TextMatrix, right: TextMatrix, vertical: bool) -> bool {
     const LINEAR_EPSILON: f64 = 1e-4;
     const OFFSET_EPSILON: f64 = 0.01;
     if (0..4).any(|index| (left[index] - right[index]).abs() > LINEAR_EPSILON) {
@@ -214,8 +214,15 @@ fn same_baseline(left: TextMatrix, right: TextMatrix) -> bool {
     }
     let dx = left[4] - right[4];
     let dy = left[5] - right[5];
-    let cross = dx * left[1] - dy * left[0];
-    let scale = (left[0] * left[0] + left[1] * left[1]).sqrt().max(1.0);
+    // Horizontal text advances along the text x-axis; vertical text advances
+    // down the text y-axis.  The offset must be parallel to that axis.
+    let (axis_x, axis_y) = if vertical {
+        (left[2], left[3])
+    } else {
+        (left[0], left[1])
+    };
+    let cross = dx * axis_y - dy * axis_x;
+    let scale = (axis_x * axis_x + axis_y * axis_y).sqrt().max(1.0);
     cross.abs() <= OFFSET_EPSILON * scale
 }
 
@@ -439,11 +446,30 @@ impl PdfWriter {
                 .or_default()
                 .insert(replacement.source.clone(), replacement.target.clone());
         }
+        // One subset serves every page.  It is still built lazily, on the
+        // first glyph the source fonts cannot encode.
+        let mut fallback = match font_data {
+            Some(data) => {
+                let font = FontRef::new(data)
+                    .map_err(|error| WriteError::Edit(format!("font parse failed: {error}")))?;
+                Some(InPlaceFallback {
+                    font,
+                    font_data: data,
+                    texts: replacements
+                        .iter()
+                        .map(|replacement| replacement.target.clone())
+                        .collect(),
+                    built: None,
+                    added_pages: BTreeSet::new(),
+                })
+            }
+            None => None,
+        };
         for (page_number, mapping) in by_page {
             let page_id = *pages
                 .get(&page_number)
                 .ok_or_else(|| WriteError::Edit(format!("page {page_number} not found")))?;
-            replace_page_text(&mut document, page_id, &mapping, search, font_data)?;
+            replace_page_text(&mut document, page_id, &mapping, search, fallback.as_mut())?;
         }
         let mut output = Vec::new();
         document
@@ -464,24 +490,10 @@ fn replace_page_text(
     page_id: ObjectId,
     mapping: &BTreeMap<String, String>,
     search: &FontSearch,
-    font_data: Option<&[u8]>,
+    mut fallback: Option<&mut InPlaceFallback<'_>>,
 ) -> Result<(), WriteError> {
     let fonts = page_fonts_with_search(document, page_id, search);
-    let mut fallback = match font_data {
-        Some(data) => {
-            let font = FontRef::new(data)
-                .map_err(|error| WriteError::Edit(format!("font parse failed: {error}")))?;
-            let name = fallback_resource_name(&fonts);
-            Some(InPlaceFallback {
-                font,
-                font_data: data,
-                name,
-                texts: mapping.values().cloned().collect(),
-                built: None,
-            })
-        }
-        None => None,
-    };
+    let fallback_name = fallback.as_ref().map(|_| fallback_resource_name(&fonts));
     let content_ids = document.get_page_contents(page_id);
     if content_ids.is_empty() {
         return Err(WriteError::Edit("page has no content stream".to_string()));
@@ -572,7 +584,31 @@ fn replace_page_text(
                 apply_text_positioning(&operation, &mut state);
                 output.push(operation);
             }
-            "Tj" | "TJ" => {
+            "Tj" | "TJ" | "'" | "\"" => {
+                let line_break = matches!(operation.operator.as_str(), "'" | "\"");
+                let from_quote = operation.operator == "\"";
+                let mut line_move = Vec::new();
+                if from_quote {
+                    // `aw ac string "` = Tw aw, Tc ac, T*, string Tj.  The
+                    // spacing applies before the show, so update the state used
+                    // to measure the source and target.
+                    let word_spacing = matrix_operand(&operation, 0).unwrap_or(0.0);
+                    let char_spacing = matrix_operand(&operation, 1).unwrap_or(0.0);
+                    state.word_spacing = word_spacing;
+                    state.char_spacing = char_spacing;
+                    line_move.push(Operation::new(
+                        "Tw",
+                        vec![Object::Real(word_spacing as f32)],
+                    ));
+                    line_move.push(Operation::new(
+                        "Tc",
+                        vec![Object::Real(char_spacing as f32)],
+                    ));
+                }
+                if line_break {
+                    line_move.push(Operation::new("T*", vec![]));
+                }
+
                 let Some(font) = state.font.clone() else {
                     output.push(operation);
                     index += 1;
@@ -583,36 +619,41 @@ fn replace_page_text(
                 // one baseline before falling back to a per-operator match: a
                 // translation map built from `layout dump` is keyed by line
                 // text, not by the producer's arbitrary operator split.
-                if let Some(group) = scan_show_group(&operations, index, &state, &font)? {
-                    if let Some((source, target, original_width)) =
-                        match_show_group(&group, mapping)
-                    {
-                        let prepared = prepare_replacement(
-                            &font,
-                            &state,
-                            &target,
-                            fallback.as_mut(),
-                            document,
-                            page_id,
-                        )?;
-                        append_replacement(
-                            &mut output,
-                            &mut operation,
-                            &state,
-                            &target,
-                            original_width,
-                            &prepared,
-                        )?;
-                        for (offset, other) in operations[index + 1..group.end].iter().enumerate() {
-                            if !group.show_indices.contains(&(index + 1 + offset)) {
-                                output.push(other.clone());
+                if matches!(operation.operator.as_str(), "Tj" | "TJ") {
+                    if let Some(group) = scan_show_group(&operations, index, &state, &font)? {
+                        if let Some((source, target, original_width)) =
+                            match_show_group(&group, mapping)
+                        {
+                            let prepared = prepare_replacement(
+                                &font,
+                                &state,
+                                &target,
+                                fallback.as_deref_mut(),
+                                fallback_name.as_deref(),
+                                document,
+                                page_id,
+                            )?;
+                            append_replacement(
+                                &mut output,
+                                &mut operation,
+                                &state,
+                                &target,
+                                original_width,
+                                &prepared,
+                            )?;
+                            for (offset, other) in
+                                operations[index + 1..group.end].iter().enumerate()
+                            {
+                                if !group.show_indices.contains(&(index + 1 + offset)) {
+                                    output.push(other.clone());
+                                }
                             }
+                            matched.insert(source);
+                            replaced += 1;
+                            state = group.state_after;
+                            index = group.end;
+                            continue;
                         }
-                        matched.insert(source);
-                        replaced += 1;
-                        state = group.state_after;
-                        index = group.end;
-                        continue;
                     }
                 }
                 let Some(shown) = show_text(&operation, &font) else {
@@ -632,10 +673,12 @@ fn replace_page_text(
                     &font,
                     &state,
                     target,
-                    fallback.as_mut(),
+                    fallback.as_deref_mut(),
+                    fallback_name.as_deref(),
                     document,
                     page_id,
                 )?;
+                output.append(&mut line_move);
                 append_replacement(
                     &mut output,
                     &mut operation,
@@ -644,6 +687,10 @@ fn replace_page_text(
                     original_width,
                     &prepared,
                 )?;
+                if line_break {
+                    state.line_matrix =
+                        translate_line_matrix(state.line_matrix, 0.0, -state.leading);
+                }
                 matched.insert(source.to_string());
                 replaced += 1;
             }
@@ -721,7 +768,7 @@ fn scan_show_group(
     while index < operations.len() {
         match operations[index].operator.as_str() {
             "Tj" | "TJ" => {
-                if !same_baseline(simulated.line_matrix, baseline) {
+                if !same_baseline(simulated.line_matrix, baseline, font.vertical) {
                     break;
                 }
                 let Some(text) = show_text(&operations[index], font) else {
@@ -815,11 +862,6 @@ fn encode_source_run(
     state: &EditTextState,
     target: &str,
 ) -> Result<EncodedRun, WriteError> {
-    if font.vertical {
-        return Err(WriteError::NotImplemented(
-            "vertical in-place text replacement",
-        ));
-    }
     let bytes = font.encode_text(target).ok_or_else(|| {
         WriteError::Edit(format!(
             "font {:?} cannot encode {:?}",
@@ -829,11 +871,15 @@ fn encode_source_run(
     if bytes.is_empty() {
         return Err(WriteError::Edit("replacement text is empty".to_string()));
     }
-    let width = bytes_width(font, &bytes, state);
+    let width = if font.vertical {
+        bytes_vertical_width(font, &bytes, state)
+    } else {
+        bytes_width(font, &bytes, state)
+    };
     Ok(EncodedRun {
         bytes,
         code_len: usize::from(font.code_len.max(1)),
-        vertical: false,
+        vertical: font.vertical,
         width,
     })
 }
@@ -959,17 +1005,37 @@ fn decode_with_font(font: &Font, bytes: &[u8]) -> String {
 
 fn show_text(operation: &Operation, font: &Font) -> Option<String> {
     match operation.operator.as_str() {
-        "Tj" => operation
+        "Tj" | "'" => operation
             .operands
             .last()
+            .and_then(|object| object.as_str().ok())
+            .map(|bytes| decode_with_font(font, bytes)),
+        "\"" => operation
+            .operands
+            .get(2)
             .and_then(|object| object.as_str().ok())
             .map(|bytes| decode_with_font(font, bytes)),
         "TJ" => {
             let array = operation.operands.first()?.as_array().ok()?;
             let mut text = String::new();
+            let mut pending_space = false;
             for object in array {
                 if let Ok(bytes) = object.as_str() {
-                    text.push_str(&decode_with_font(font, bytes));
+                    let piece = decode_with_font(font, bytes);
+                    if pending_space
+                        && !text.chars().last().is_some_and(char::is_whitespace)
+                        && !piece.chars().next().is_some_and(char::is_whitespace)
+                    {
+                        // A negative TJ number moves the next glyph right.
+                        // Large enough gaps are word breaks in the text layer.
+                        text.push(' ');
+                    }
+                    pending_space = false;
+                    text.push_str(&piece);
+                } else if let Ok(value) = object.as_float() {
+                    if f64::from(value) < -150.0 {
+                        pending_space = true;
+                    }
                 }
             }
             Some(text)
@@ -999,21 +1065,56 @@ fn bytes_width(font: &Font, bytes: &[u8], state: &EditTextState) -> f64 {
         .sum()
 }
 
+/// Magnitude of a vertical-writing advance, in text space.  `W2` widths are
+/// negative, so the sign is flipped to keep fit comparisons positive.
+fn bytes_vertical_width(font: &Font, bytes: &[u8], state: &EditTextState) -> f64 {
+    let code_len = usize::from(font.code_len.max(1));
+    bytes
+        .chunks(code_len)
+        .map(|chunk| {
+            let code = chunk
+                .iter()
+                .fold(0u32, |value, byte| (value << 8) | u32::from(*byte));
+            let w_text = font.vertical_width(code) * font.font_matrix_a;
+            let word_space = !font.composite && code == 32;
+            -(w_text * state.size
+                + state.char_spacing
+                + if word_space { state.word_spacing } else { 0.0 })
+        })
+        .sum()
+}
+
 fn show_width(operation: &Operation, font: &Font, state: &EditTextState) -> Option<f64> {
+    let width_of = |bytes: &[u8]| {
+        if font.vertical {
+            bytes_vertical_width(font, bytes, state)
+        } else {
+            bytes_width(font, bytes, state)
+        }
+    };
     match operation.operator.as_str() {
-        "Tj" => operation
+        "Tj" | "'" => operation
             .operands
             .last()
             .and_then(|object| object.as_str().ok())
-            .map(|bytes| bytes_width(font, bytes, state)),
+            .map(width_of),
+        "\"" => operation
+            .operands
+            .get(2)
+            .and_then(|object| object.as_str().ok())
+            .map(width_of),
         "TJ" => {
             let array = operation.operands.first()?.as_array().ok()?;
             let mut width = 0.0;
             for object in array {
                 if let Ok(bytes) = object.as_str() {
-                    width += bytes_width(font, bytes, state);
+                    width += width_of(bytes);
                 } else if let Ok(value) = object.as_float() {
-                    width -= f64::from(value) / 1000.0 * state.size * state.h_scale;
+                    if font.vertical {
+                        width += f64::from(value) / 1000.0 * state.size;
+                    } else {
+                        width -= f64::from(value) / 1000.0 * state.size * state.h_scale;
+                    }
                 }
             }
             Some(width)
@@ -1028,12 +1129,13 @@ fn show_width(operation: &Operation, font: &Font, state: &EditTextState) -> Opti
 struct InPlaceFallback<'a> {
     font: FontRef<'a>,
     font_data: &'a [u8],
-    name: Vec<u8>,
-    /// Every target in the page map; the subset is built from all of them so a
-    /// later line can reuse glyphs without rebuilding the font.
+    /// Every target in the document; the subset is built from all of them so a
+    /// later page can reuse glyphs without rebuilding the font.
     texts: Vec<String>,
-    /// Subset font id, remapper and whether the `/Font` entry was added.
-    built: Option<(ObjectId, subsetter::GlyphRemapper, bool)>,
+    /// Subset font id and remapper, built once for the whole document.
+    built: Option<(ObjectId, subsetter::GlyphRemapper)>,
+    /// Pages that already reference the subset through `/Font`.
+    added_pages: BTreeSet<ObjectId>,
 }
 
 fn fallback_resource_name(fonts: &BTreeMap<Vec<u8>, Font>) -> Vec<u8> {
@@ -1057,6 +1159,7 @@ fn prepare_replacement(
     state: &EditTextState,
     target: &str,
     fallback: Option<&mut InPlaceFallback<'_>>,
+    fallback_name: Option<&[u8]>,
     document: &mut Document,
     page_id: ObjectId,
 ) -> Result<PreparedReplacement, WriteError> {
@@ -1076,6 +1179,9 @@ fn prepare_replacement(
             let Some(fallback) = fallback else {
                 return Err(error);
             };
+            let name = fallback_name.ok_or_else(|| {
+                WriteError::Edit("fallback font has no resource name".to_string())
+            })?;
             if fallback.built.is_none() {
                 let (font_id, remapper) = create_subset_font(
                     document,
@@ -1084,15 +1190,15 @@ fn prepare_replacement(
                     &fallback.font,
                     "TorcularFallback",
                 )?;
-                fallback.built = Some((font_id, remapper, false));
+                fallback.built = Some((font_id, remapper));
             }
             let built = fallback
                 .built
-                .as_mut()
+                .as_ref()
                 .ok_or_else(|| WriteError::Edit("fallback font was not built".to_string()))?;
-            if !built.2 {
-                add_named_font_resource(document, page_id, &fallback.name, built.0)?;
-                built.2 = true;
+            if !fallback.added_pages.contains(&page_id) {
+                add_named_font_resource(document, page_id, name, built.0)?;
+                fallback.added_pages.insert(page_id);
             }
             let run = encode_subset_run(&fallback.font, &built.1, state, target)?;
             let restore = state.font_name.clone().ok_or_else(|| {
@@ -1100,7 +1206,7 @@ fn prepare_replacement(
             })?;
             Ok(PreparedReplacement {
                 run,
-                show_name: Some(fallback.name.clone()),
+                show_name: Some(name.to_vec()),
                 restore_name: Some(restore),
             })
         }
@@ -1129,20 +1235,20 @@ fn replace_operation_with_bytes(
         h_scale,
         size,
     } = placement;
-    if vertical {
-        return Err(WriteError::NotImplemented(
-            "vertical in-place text replacement",
-        ));
-    }
     if encoded.is_empty() {
         return Err(WriteError::Edit("replacement text is empty".to_string()));
     }
-    let scale = size * h_scale;
     // Only condense when the replacement is still wider after the optional
     // font-size fit.  Never stretch a short translation across the old line:
     // that produces large gaps and is not what the overlay mode does either.
-    let adjustment = if scale.abs() > 1e-9 && target_width > original_width * 1.0001 {
-        (target_width - original_width) * 1000.0 / scale
+    // In horizontal text a positive TJ number reduces the advance; in vertical
+    // text it increases the downward advance, so the sign is reversed.
+    let adjustment = if size.abs() > 1e-9 && target_width > original_width * 1.0001 {
+        if vertical {
+            -(target_width - original_width) * 1000.0 / size
+        } else {
+            (target_width - original_width) * 1000.0 / (size * h_scale)
+        }
     } else {
         0.0
     };
@@ -1349,7 +1455,52 @@ fn cover_operations(cover: Option<[f32; 4]>) -> Vec<Operation> {
     ]
 }
 
+fn win_ansi_code(ch: char) -> Option<u8> {
+    match ch {
+        '\u{20AC}' => Some(0x80),
+        '\u{201A}' => Some(0x82),
+        '\u{0192}' => Some(0x83),
+        '\u{201E}' => Some(0x84),
+        '\u{2026}' => Some(0x85),
+        '\u{2020}' => Some(0x86),
+        '\u{2021}' => Some(0x87),
+        '\u{02C6}' => Some(0x88),
+        '\u{2030}' => Some(0x89),
+        '\u{0160}' => Some(0x8A),
+        '\u{2039}' => Some(0x8B),
+        '\u{0152}' => Some(0x8C),
+        '\u{017D}' => Some(0x8E),
+        '\u{2018}' => Some(0x91),
+        '\u{2019}' => Some(0x92),
+        '\u{201C}' => Some(0x93),
+        '\u{201D}' => Some(0x94),
+        '\u{2022}' => Some(0x95),
+        '\u{2013}' => Some(0x96),
+        '\u{2014}' => Some(0x97),
+        '\u{02DC}' => Some(0x98),
+        '\u{2122}' => Some(0x99),
+        '\u{0161}' => Some(0x9A),
+        '\u{203A}' => Some(0x9B),
+        '\u{0153}' => Some(0x9C),
+        '\u{017E}' => Some(0x9E),
+        '\u{0178}' => Some(0x9F),
+        _ => {
+            let code = u32::from(ch);
+            (code <= 0xFF).then_some(code as u8)
+        }
+    }
+}
+
 fn overlay_content(item: &OverlayText) -> Result<Vec<u8>, WriteError> {
+    let mut encoded = Vec::with_capacity(item.text.len());
+    for ch in item.text.chars() {
+        let code = win_ansi_code(ch).ok_or_else(|| {
+            WriteError::Edit(format!(
+                "standard Helvetica cannot show {ch:?}; pass --font"
+            ))
+        })?;
+        encoded.push(code);
+    }
     let mut operations = cover_operations(item.cover);
     operations.extend([
         Operation::new("q", vec![]),
@@ -1372,7 +1523,7 @@ fn overlay_content(item: &OverlayText) -> Result<Vec<u8>, WriteError> {
                 Object::Real(item.y),
             ],
         ),
-        Operation::new("Tj", vec![Object::string_literal(item.text.as_bytes())]),
+        Operation::new("Tj", vec![Object::string_literal(encoded)]),
         Operation::new("ET", vec![]),
         Operation::new("Q", vec![]),
     ]);
@@ -1571,6 +1722,53 @@ mod tests {
         bytes
     }
 
+    fn sample_two_page_text_pdf() -> Vec<u8> {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+        });
+        let resources_id = document.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let content = b"BT /F1 12 Tf 100 200 Td (Hello) Tj ET".to_vec();
+        let content_one = document.add_object(Stream::new(dictionary! {}, content.clone()));
+        let content_two = document.add_object(Stream::new(dictionary! {}, content));
+        let page_one = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_one,
+        });
+        let page_two = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_two,
+        });
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![
+                Object::Reference(page_one),
+                Object::Reference(page_two),
+            ],
+            "Count" => 2,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        };
+        document.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
     fn sample_type0_pdf() -> Vec<u8> {
         let cmap = b"/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n2 beginbfchar\n<0001> <0041>\n<0002> <0042>\nendbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n";
         let mut document = Document::new();
@@ -1625,6 +1823,163 @@ mod tests {
         bytes
     }
 
+    fn sample_type0_vertical_pdf() -> Vec<u8> {
+        sample_type0_vertical_pdf_with_content(b"BT /F1 12 Tf 100 200 Td <00010002> Tj ET")
+    }
+
+    fn sample_type0_vertical_pdf_with_content(content: &[u8]) -> Vec<u8> {
+        let cmap = b"/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n/CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n/CMapName /Adobe-Identity-UCS def\n/CMapType 2 def\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n2 beginbfchar\n<0001> <0041>\n<0002> <0042>\nendbfchar\nendcmap\nCMapName currentdict /CMap defineresource pop\nend\nend\n";
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let cmap_id = document.add_object(Stream::new(dictionary! {}, cmap.to_vec()));
+        let descendant_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "CIDFontType2",
+            "BaseFont" => "TestVertical",
+            "CIDSystemInfo" => dictionary! {
+                "Registry" => Object::string_literal(b"Adobe".to_vec()),
+                "Ordering" => Object::string_literal(b"Identity".to_vec()),
+                "Supplement" => 0,
+            },
+            "DW" => 500,
+        });
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type0",
+            "BaseFont" => "TestVertical",
+            "Encoding" => "Identity-V",
+            "DescendantFonts" => vec![Object::Reference(descendant_id)],
+            "ToUnicode" => cmap_id,
+        });
+        let resources_id = document.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        });
+        let content_id = document.add_object(Stream::new(dictionary! {}, content.to_vec()));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => resources_id,
+            "Contents" => content_id,
+        });
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        };
+        document.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    #[test]
+    fn in_place_replacement_handles_a_vertical_composite_font() {
+        let input = PdfFile::from_bytes(sample_type0_vertical_pdf());
+        let output = PdfWriter::replace_text_in_place(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "AB".to_string(),
+                target: "BA".to_string(),
+            }],
+        )
+        .unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let content = document.get_page_content(page_id);
+        assert!(String::from_utf8_lossy(&content).contains("<0002><0001>"));
+    }
+
+    #[test]
+    fn in_place_vertical_group_joins_td_moves_along_the_baseline() {
+        let input = PdfFile::from_bytes(sample_type0_vertical_pdf_with_content(
+            b"BT /F1 12 Tf 100 200 Td <0001> Tj 0 -12 Td <0002> Tj ET",
+        ));
+        let output = PdfWriter::replace_text_in_place(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "AB".to_string(),
+                target: "BA".to_string(),
+            }],
+        )
+        .unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let content = document.get_page_content(page_id);
+        assert!(String::from_utf8_lossy(&content).contains("<0002><0001>"));
+        let parsed = Content::decode(&content).unwrap();
+        assert_eq!(
+            parsed
+                .operations
+                .iter()
+                .filter(|op| matches!(op.operator.as_str(), "Tj" | "TJ"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn in_place_vertical_replacement_fits_by_shrinking() {
+        let input = PdfFile::from_bytes(sample_type0_vertical_pdf());
+        let output = PdfWriter::replace_text_in_place(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "AB".to_string(),
+                target: "BABA".to_string(),
+            }],
+        )
+        .unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let content = document.get_page_content(page_id);
+        let parsed = Content::decode(&content).unwrap();
+        // Four glyphs against a two-glyph source: the font shrinks to fit, so
+        // no TJ gap is needed.
+        let sizes = parsed
+            .operations
+            .iter()
+            .filter(|op| op.operator == "Tf")
+            .filter_map(|op| op.operands.get(1))
+            .filter_map(|object| object.as_float().ok())
+            .collect::<Vec<_>>();
+        assert!(sizes.iter().any(|size| *size < 12.0 && *size > 4.0));
+    }
+
+    #[test]
+    fn vertical_condensing_inserts_a_negative_tj_adjustment() {
+        let mut operation = Operation::new(
+            "Tj",
+            vec![Object::String(vec![0, 1], StringFormat::Hexadecimal)],
+        );
+        replace_operation_with_bytes(
+            &mut operation,
+            &[0, 1, 0, 2],
+            BytePlacement {
+                code_len: 2,
+                vertical: true,
+                target_width: 101.0,
+                original_width: 100.0,
+                h_scale: 1.0,
+                size: 10.0,
+            },
+        )
+        .unwrap();
+        assert_eq!(operation.operator, "TJ");
+        let items = operation.operands[0].as_array().unwrap();
+        assert!(items
+            .iter()
+            .filter_map(|object| object.as_float().ok())
+            .any(|value| value < 0.0));
+    }
+
     #[test]
     fn in_place_replacement_reencodes_a_composite_font() {
         let input = PdfFile::from_bytes(sample_type0_pdf());
@@ -1664,6 +2019,76 @@ mod tests {
         assert!(!text.contains("Hello"));
         let parsed = Content::decode(&content).unwrap();
         assert!(parsed.operations.iter().any(|op| op.operator == "TJ"));
+    }
+
+    #[test]
+    fn in_place_replacement_handles_the_quote_show_operator() {
+        let input = PdfFile::from_bytes(sample_text_pdf_with_content(
+            b"BT /F1 12 Tf 14 TL 100 200 Td (Hello) ' ET",
+        ));
+        let output = PdfWriter::replace_text_in_place(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "Hello".to_string(),
+                target: "Hallo".to_string(),
+            }],
+        )
+        .unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let content = document.get_page_content(page_id);
+        let parsed = Content::decode(&content).unwrap();
+        assert!(parsed.operations.iter().any(|op| op.operator == "T*"));
+        assert!(!parsed.operations.iter().any(|op| op.operator == "'"));
+        assert!(String::from_utf8_lossy(&content).contains("<48><61><6C><6C><6F>"));
+    }
+
+    #[test]
+    fn in_place_replacement_handles_the_double_quote_show_operator() {
+        let input = PdfFile::from_bytes(sample_text_pdf_with_content(
+            b"BT /F1 12 Tf 14 TL 100 200 Td 2 1 (Hello) \" ET",
+        ));
+        let output = PdfWriter::replace_text_in_place(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "Hello".to_string(),
+                target: "Hallo".to_string(),
+            }],
+        )
+        .unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let content = document.get_page_content(page_id);
+        let parsed = Content::decode(&content).unwrap();
+        assert!(parsed.operations.iter().any(|op| op.operator == "Tw"));
+        assert!(parsed.operations.iter().any(|op| op.operator == "Tc"));
+        assert!(parsed.operations.iter().any(|op| op.operator == "T*"));
+        assert!(!parsed.operations.iter().any(|op| op.operator == "\""));
+        assert!(String::from_utf8_lossy(&content).contains("<48><61><6C><6C><6F>"));
+    }
+
+    #[test]
+    fn in_place_replacement_synthesizes_spaces_from_tj_gaps() {
+        // Layout extraction sees "Hello world"; the content stream has no
+        // space glyph, only a -250 TJ gap between the words.
+        let input = PdfFile::from_bytes(sample_text_pdf_with_content(
+            b"BT /F1 12 Tf 100 200 Td [(Hello) -250 (world)] TJ ET",
+        ));
+        let output = PdfWriter::replace_text_in_place(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "Hello world".to_string(),
+                target: "Hallo Welt".to_string(),
+            }],
+        )
+        .unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let content = document.get_page_content(page_id);
+        assert!(String::from_utf8_lossy(&content).contains("<48><61><6C><6C><6F>"));
     }
 
     #[test]
@@ -1884,6 +2309,42 @@ mod tests {
     }
 
     #[test]
+    fn in_place_fallback_is_subset_once_and_shared_across_pages() {
+        let input = PdfFile::from_bytes(sample_two_page_text_pdf());
+        let output = PdfWriter::replace_text_in_place_with_font(
+            &input,
+            &[
+                TextReplacement {
+                    page: 1,
+                    source: "Hello".to_string(),
+                    target: "Ωmega".to_string(),
+                },
+                TextReplacement {
+                    page: 2,
+                    source: "Hello".to_string(),
+                    target: "Ωmega".to_string(),
+                },
+            ],
+            bundled_fallback_font(),
+        )
+        .unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        for page in [1_u32, 2] {
+            let page_id = *document.get_pages().get(&page).unwrap();
+            let content = document.get_page_content(page_id);
+            assert!(String::from_utf8_lossy(&content).contains("FTrans"));
+        }
+        // Descriptor /FontName plus the two /BaseFont entries are written once
+        // per subset.  A second page must reuse them, not embed another copy.
+        let marker = b"TorcularFallback";
+        let occurrences = output
+            .windows(marker.len())
+            .filter(|window| *window == marker)
+            .count();
+        assert_eq!(occurrences, 3);
+    }
+
+    #[test]
     fn in_place_replacement_keeps_the_source_font_when_it_can_encode() {
         let input = PdfFile::from_bytes(sample_text_pdf());
         let output = PdfWriter::replace_text_in_place_with_font(
@@ -2033,6 +2494,43 @@ mod tests {
         let text = String::from_utf8_lossy(&content);
         assert!(text.contains("FOverlay"));
         assert!(text.contains("Hello"));
+    }
+
+    #[test]
+    fn standard_overlay_encodes_win_ansi_and_rejects_cjk() {
+        let input = PdfFile::from_bytes(sample_pdf());
+        let output = PdfWriter::append_text_overlay(
+            &input,
+            &[OverlayText {
+                page: 1,
+                x: 100.0,
+                y: 200.0,
+                size: 12.0,
+                text: "café €".to_string(),
+                cover: None,
+            }],
+        )
+        .unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let content = document.get_page_content(page_id);
+        assert!(content.windows(2).any(|window| window == *b"ca"));
+        assert!(content.contains(&0xE9));
+        assert!(content.contains(&0x80));
+
+        let err = PdfWriter::append_text_overlay(
+            &input,
+            &[OverlayText {
+                page: 1,
+                x: 100.0,
+                y: 200.0,
+                size: 12.0,
+                text: "日本語".to_string(),
+                cover: None,
+            }],
+        )
+        .unwrap_err();
+        assert!(matches!(err, WriteError::Edit(_)));
     }
 
     #[test]
