@@ -83,6 +83,19 @@ pub fn measure_text_width(font_data: &[u8], text: &str, size: f64) -> Option<f64
     Some(width)
 }
 
+/// Measures WinAnsi text with the standard Helvetica metrics.  Used by the
+/// reflow policy when the caller does not supply an embedded font.
+pub fn measure_standard_text_width(text: &str, size: f64) -> f64 {
+    let mut font = Font::helvetica();
+    font.win_ansi = true;
+    text.chars()
+        .map(|ch| match win_ansi_code(ch) {
+            Some(code) => font.width(u32::from(code)) * font.font_matrix_a * size,
+            None => size * 0.5,
+        })
+        .sum()
+}
+
 /// One translated string to draw over an existing page.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OverlayText {
@@ -2424,6 +2437,14 @@ mod tests {
     #[test]
     fn incremental_is_the_default() {
         assert_eq!(WriteOptions::default().mode, WriteMode::Incremental);
+    }
+
+    #[test]
+    fn standard_width_uses_helvetica_metrics() {
+        assert!(
+            measure_standard_text_width("WWW", 12.0) > measure_standard_text_width("iii", 12.0)
+        );
+        assert!(measure_standard_text_width("€", 12.0) > 0.0);
     }
 
     #[test]
