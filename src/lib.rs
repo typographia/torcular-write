@@ -390,7 +390,13 @@ impl PdfWriter {
         input: &PdfFile,
         replacements: &[TextReplacement],
     ) -> Result<Vec<u8>, WriteError> {
-        Self::replace_text_in_place_impl(input, replacements, &FontSearch::default(), None)
+        Self::replace_text_in_place_impl(
+            input,
+            replacements,
+            &FontSearch::default(),
+            None,
+            WriteMode::Full,
+        )
     }
 
     /// Like [`PdfWriter::replace_text_in_place`], but resolves non-embedded
@@ -400,7 +406,7 @@ impl PdfWriter {
         replacements: &[TextReplacement],
         search: &FontSearch,
     ) -> Result<Vec<u8>, WriteError> {
-        Self::replace_text_in_place_impl(input, replacements, search, None)
+        Self::replace_text_in_place_impl(input, replacements, search, None, WriteMode::Full)
     }
 
     /// In-place replacement with an embedded fallback font for targets the
@@ -416,6 +422,7 @@ impl PdfWriter {
             replacements,
             &FontSearch::default(),
             Some(font_data),
+            WriteMode::Full,
         )
     }
 
@@ -427,7 +434,26 @@ impl PdfWriter {
         search: &FontSearch,
         font_data: &[u8],
     ) -> Result<Vec<u8>, WriteError> {
-        Self::replace_text_in_place_impl(input, replacements, search, Some(font_data))
+        Self::replace_text_in_place_impl(
+            input,
+            replacements,
+            search,
+            Some(font_data),
+            WriteMode::Full,
+        )
+    }
+
+    /// In-place replacement with an explicit write mode.  Full mode rewrites
+    /// the object graph; incremental mode appends only changed and new objects
+    /// and leaves the original file bytes as a prefix.
+    pub fn replace_text_in_place_with_options(
+        input: &PdfFile,
+        replacements: &[TextReplacement],
+        search: &FontSearch,
+        font_data: Option<&[u8]>,
+        mode: WriteMode,
+    ) -> Result<Vec<u8>, WriteError> {
+        Self::replace_text_in_place_impl(input, replacements, search, font_data, mode)
     }
 
     fn replace_text_in_place_impl(
@@ -435,6 +461,7 @@ impl PdfWriter {
         replacements: &[TextReplacement],
         search: &FontSearch,
         font_data: Option<&[u8]>,
+        mode: WriteMode,
     ) -> Result<Vec<u8>, WriteError> {
         if input.version.is_none() {
             return Err(WriteError::NotPdf);
@@ -445,6 +472,7 @@ impl PdfWriter {
         let mut document = input
             .document()
             .map_err(|error| WriteError::Parse(error.to_string()))?;
+        let original = (mode == WriteMode::Incremental).then(|| document.clone());
         let pages = document.get_pages();
         let mut by_page: BTreeMap<u32, BTreeMap<String, String>> = BTreeMap::new();
         for replacement in replacements {
@@ -483,6 +511,29 @@ impl PdfWriter {
                 .get(&page_number)
                 .ok_or_else(|| WriteError::Edit(format!("page {page_number} not found")))?;
             replace_page_text(&mut document, page_id, &mapping, search, fallback.as_mut())?;
+        }
+        if let Some(original) = original {
+            if original.xref_start == 0 {
+                // A recovered document has no usable previous xref to point
+                // `/Prev` at, so an incremental append would be unreadable.
+                let mut output = Vec::new();
+                document
+                    .save_to(&mut output)
+                    .map_err(|error| WriteError::Serialize(error.to_string()))?;
+                return Ok(output);
+            }
+            let mut incremental = IncrementalDocument::create_from(input.bytes.clone(), original);
+            for (id, object) in &document.objects {
+                if incremental.get_prev_documents().objects.get(id) != Some(object) {
+                    incremental.new_document.objects.insert(*id, object.clone());
+                }
+            }
+            incremental.new_document.max_id = document.max_id;
+            let mut output = Vec::new();
+            incremental
+                .save_to(&mut output)
+                .map_err(|error| WriteError::Serialize(error.to_string()))?;
+            return Ok(output);
         }
         let mut output = Vec::new();
         document
@@ -1991,6 +2042,52 @@ mod tests {
             .iter()
             .filter_map(|object| object.as_float().ok())
             .any(|value| value < 0.0));
+    }
+
+    #[test]
+    fn incremental_in_place_edit_preserves_the_original_prefix() {
+        let bytes = sample_text_pdf();
+        let input = PdfFile::from_bytes(bytes.clone());
+        let output = PdfWriter::replace_text_in_place_with_options(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "Hello".to_string(),
+                target: "Hallo".to_string(),
+            }],
+            &FontSearch::default(),
+            None,
+            WriteMode::Incremental,
+        )
+        .unwrap();
+        assert_eq!(&output[..bytes.len()], &bytes[..]);
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let content = document.get_page_content(page_id);
+        assert!(String::from_utf8_lossy(&content).contains("<48><61><6C><6C><6F>"));
+    }
+
+    #[test]
+    fn incremental_in_place_edit_adds_fallback_font_objects() {
+        let bytes = sample_text_pdf();
+        let input = PdfFile::from_bytes(bytes.clone());
+        let output = PdfWriter::replace_text_in_place_with_options(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "Hello".to_string(),
+                target: "Ωmega".to_string(),
+            }],
+            &FontSearch::default(),
+            Some(bundled_fallback_font()),
+            WriteMode::Incremental,
+        )
+        .unwrap();
+        assert_eq!(&output[..bytes.len()], &bytes[..]);
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let content = document.get_page_content(page_id);
+        assert!(String::from_utf8_lossy(&content).contains("FTrans"));
     }
 
     #[test]
