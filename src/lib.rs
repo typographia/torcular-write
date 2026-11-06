@@ -506,11 +506,41 @@ impl PdfWriter {
             }
             None => None,
         };
+        let mut stats = EditStats::default();
         for (page_number, mapping) in by_page {
             let page_id = *pages
                 .get(&page_number)
                 .ok_or_else(|| WriteError::Edit(format!("page {page_number} not found")))?;
-            replace_page_text(&mut document, page_id, &mapping, search, fallback.as_mut())?;
+            let request = EditRequest {
+                mapping: &mapping,
+                search,
+            };
+            replace_page_text(
+                &mut document,
+                page_id,
+                &request,
+                fallback.as_mut(),
+                &mut stats,
+            )?;
+        }
+        if stats.replaced == 0 {
+            return Err(WriteError::Edit(
+                "no matching text operators were found".to_string(),
+            ));
+        }
+        let expected = replacements
+            .iter()
+            .map(|replacement| replacement.source.trim().to_string())
+            .collect::<BTreeSet<_>>();
+        let missing = expected
+            .difference(&stats.matched)
+            .cloned()
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            return Err(WriteError::Edit(format!(
+                "text not found in the page content streams: {}",
+                missing.join(", ")
+            )));
         }
         if let Some(original) = original {
             if original.xref_start == 0 {
@@ -549,37 +579,108 @@ impl PdfWriter {
     }
 }
 
+struct EditRequest<'a> {
+    mapping: &'a BTreeMap<String, String>,
+    search: &'a FontSearch,
+}
+
+#[derive(Default)]
+struct EditStats {
+    matched: BTreeSet<String>,
+    replaced: usize,
+    visited_forms: BTreeSet<ObjectId>,
+}
+
+#[derive(Clone, Copy)]
+enum FormOwner {
+    Page(ObjectId),
+    Form(ObjectId),
+}
+
+impl FormOwner {
+    fn id(self) -> ObjectId {
+        match self {
+            Self::Page(id) | Self::Form(id) => id,
+        }
+    }
+
+    fn is_page(self) -> bool {
+        matches!(self, Self::Page(_))
+    }
+}
+
 fn replace_page_text(
     document: &mut Document,
     page_id: ObjectId,
-    mapping: &BTreeMap<String, String>,
-    search: &FontSearch,
+    request: &EditRequest<'_>,
     mut fallback: Option<&mut InPlaceFallback<'_>>,
+    stats: &mut EditStats,
 ) -> Result<(), WriteError> {
-    let fonts = page_fonts_with_search(document, page_id, search);
+    let fonts = page_fonts_with_search(document, page_id, request.search);
     let fallback_name = fallback.as_ref().map(|_| fallback_resource_name(&fonts));
-    let content_ids = document.get_page_contents(page_id);
-    if content_ids.is_empty() {
-        return Err(WriteError::Edit("page has no content stream".to_string()));
-    }
 
+    let content_ids = document.get_page_contents(page_id);
     let mut operations = Vec::new();
     for content_id in content_ids {
-        let stream = document
-            .get_object(content_id)
-            .and_then(Object::as_stream)
-            .map_err(|error| WriteError::Edit(error.to_string()))?;
-        let data = stream
-            .get_plain_content()
-            .map_err(|error| WriteError::Edit(error.to_string()))?;
-        let content =
-            Content::decode(&data).map_err(|error| WriteError::Edit(error.to_string()))?;
-        operations.extend(content.operations);
+        let Ok(stream) = document.get_object(content_id).and_then(Object::as_stream) else {
+            continue;
+        };
+        let Ok(data) = stream.get_plain_content() else {
+            continue;
+        };
+        if let Ok(content) = Content::decode(&data) {
+            operations.extend(content.operations);
+        }
     }
 
+    if !operations.is_empty() {
+        let (content, page_matched, page_replaced) = edit_operations(
+            document,
+            &operations,
+            &fonts,
+            request.mapping,
+            fallback.as_deref_mut(),
+            fallback_name.as_deref(),
+            Some(page_id),
+        )?;
+        stats.matched.extend(page_matched);
+        stats.replaced += page_replaced;
+        if page_replaced > 0 {
+            let stream_id = document.add_object(Stream::new(dictionary! {}, content));
+            let page = document
+                .get_dictionary_mut(page_id)
+                .map_err(|error| WriteError::Edit(error.to_string()))?;
+            page.set(b"Contents", Object::Reference(stream_id));
+        }
+    }
+
+    replace_forms(
+        document,
+        FormOwner::Page(page_id),
+        &fonts,
+        request,
+        fallback,
+        stats,
+        0,
+    )
+}
+
+/// Edits the operations of one content stream (page or Form XObject).  It
+/// returns the encoded stream, the source keys it replaced and the number of
+/// replacements; callers decide whether to write the stream back.
+fn edit_operations(
+    document: &mut Document,
+    operations: &[Operation],
+    fonts: &BTreeMap<Vec<u8>, Font>,
+    mapping: &BTreeMap<String, String>,
+    mut fallback: Option<&mut InPlaceFallback<'_>>,
+    fallback_name: Option<&[u8]>,
+    resource_target: Option<ObjectId>,
+) -> Result<(Vec<u8>, BTreeSet<String>, usize), WriteError> {
+    let resource_target = resource_target.unwrap_or((0, 0));
     let mut state = EditTextState::default();
     let mut stack: Vec<EditTextState> = Vec::new();
-    let mut matched = BTreeSet::new();
+    let mut matched: BTreeSet<String> = BTreeSet::new();
     let mut replaced = 0usize;
 
     let mut output = Vec::with_capacity(operations.len());
@@ -684,7 +785,7 @@ fn replace_page_text(
                 // translation map built from `layout dump` is keyed by line
                 // text, not by the producer's arbitrary operator split.
                 if matches!(operation.operator.as_str(), "Tj" | "TJ") {
-                    if let Some(group) = scan_show_group(&operations, index, &state, &font)? {
+                    if let Some(group) = scan_show_group(operations, index, &state, &font)? {
                         if let Some((source, target, original_width)) =
                             match_show_group(&group, mapping)
                         {
@@ -693,9 +794,9 @@ fn replace_page_text(
                                 &state,
                                 &target,
                                 fallback.as_deref_mut(),
-                                fallback_name.as_deref(),
+                                fallback_name,
                                 document,
-                                page_id,
+                                resource_target,
                             )?;
                             append_replacement(
                                 &mut output,
@@ -738,9 +839,9 @@ fn replace_page_text(
                     &state,
                     target,
                     fallback.as_deref_mut(),
-                    fallback_name.as_deref(),
+                    fallback_name,
                     document,
-                    page_id,
+                    resource_target,
                 )?;
                 output.append(&mut line_move);
                 append_replacement(
@@ -763,32 +864,170 @@ fn replace_page_text(
         index += 1;
     }
 
-    if replaced == 0 {
-        return Err(WriteError::Edit(
-            "no matching text operators were found".to_string(),
-        ));
-    }
-    if matched.len() != mapping.len() {
-        let missing = mapping
-            .keys()
-            .filter(|source| !matched.contains(*source))
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(WriteError::Edit(format!(
-            "text not found in the page content stream: {missing}"
-        )));
-    }
-
     let content = Content { operations: output }
         .encode()
         .map_err(|error| WriteError::Edit(error.to_string()))?;
-    let stream_id = document.add_object(Stream::new(dictionary! {}, content));
-    let page = document
-        .get_dictionary_mut(page_id)
-        .map_err(|error| WriteError::Edit(error.to_string()))?;
-    page.set(b"Contents", Object::Reference(stream_id));
+    Ok((content, matched, replaced))
+}
+
+/// Walks every Form XObject reachable from a page or another form and edits
+/// its content stream in place.  The form object keeps its id and resources, so
+/// all references see the edited stream.  `visited` prevents shared forms from
+/// being edited twice and stops reference cycles.
+fn replace_forms(
+    document: &mut Document,
+    owner: FormOwner,
+    fallback_fonts: &BTreeMap<Vec<u8>, Font>,
+    request: &EditRequest<'_>,
+    mut fallback: Option<&mut InPlaceFallback<'_>>,
+    stats: &mut EditStats,
+    depth: usize,
+) -> Result<(), WriteError> {
+    if depth > 16 {
+        return Ok(());
+    }
+    let owner_id = owner.id();
+
+    let mut resources = Vec::new();
+    if owner.is_page() {
+        if let Ok((inline, ids)) = document.get_page_resources(owner_id) {
+            if let Some(inline) = inline {
+                resources.push(inline.clone());
+            }
+            for id in ids {
+                if let Ok(dict) = document.get_dictionary(id) {
+                    resources.push(dict.clone());
+                }
+            }
+        }
+    } else if let Some(dict) = owner_resources(document, owner_id) {
+        resources.push(dict);
+    }
+
+    let mut form_ids = BTreeSet::new();
+    for resource in &resources {
+        let Ok(xobjects) = resource
+            .get_deref(b"XObject", document)
+            .and_then(Object::as_dict)
+        else {
+            continue;
+        };
+        for (_, value) in xobjects.iter() {
+            if let Ok(id) = value.as_reference() {
+                form_ids.insert(id);
+            }
+        }
+    }
+
+    for form_id in form_ids {
+        if !stats.visited_forms.insert(form_id) {
+            continue;
+        }
+        let Some(mut stream) = document
+            .get_object(form_id)
+            .and_then(Object::as_stream)
+            .ok()
+            .cloned()
+        else {
+            continue;
+        };
+        if stream.dict.get(b"Subtype").and_then(Object::as_name).ok() != Some(b"Form") {
+            continue;
+        }
+        let own_resources = owner_resources(document, form_id);
+        let form_fonts = own_resources
+            .as_ref()
+            .map(|resources| fonts_from_resources(document, resources, request.search))
+            .unwrap_or_default();
+        let fonts = if form_fonts.is_empty() {
+            fallback_fonts.clone()
+        } else {
+            form_fonts
+        };
+        let data = match stream.get_plain_content() {
+            Ok(data) => data,
+            Err(_) => continue,
+        };
+        let content = match Content::decode(&data) {
+            Ok(content) => content,
+            Err(_) => continue,
+        };
+        let (edited, form_matched, form_replaced) = {
+            // A form without its own /Resources cannot receive a fallback
+            // font without hiding the resources it inherits from its caller.
+            let form_fallback = if own_resources.is_some() {
+                fallback.as_deref_mut()
+            } else {
+                None
+            };
+            let form_fallback_name = form_fallback
+                .as_ref()
+                .map(|_| fallback_resource_name(&fonts));
+            edit_operations(
+                document,
+                &content.operations,
+                &fonts,
+                request.mapping,
+                form_fallback,
+                form_fallback_name.as_deref(),
+                Some(form_id),
+            )?
+        };
+        stats.matched.extend(form_matched);
+        stats.replaced += form_replaced;
+        if form_replaced > 0 {
+            stream.set_plain_content(edited);
+            document.objects.insert(form_id, Object::Stream(stream));
+        }
+
+        replace_forms(
+            document,
+            FormOwner::Form(form_id),
+            &fonts,
+            request,
+            fallback.as_deref_mut(),
+            stats,
+            depth + 1,
+        )?;
+    }
     Ok(())
+}
+
+fn owner_resources(document: &Document, owner_id: ObjectId) -> Option<Dictionary> {
+    let owner = object_dict(document, owner_id)?;
+    match owner.get(b"Resources").ok()? {
+        Object::Reference(id) => document.get_dictionary(*id).ok().cloned(),
+        Object::Dictionary(dict) => Some(dict.clone()),
+        _ => None,
+    }
+}
+
+fn fonts_from_resources(
+    document: &Document,
+    resources: &Dictionary,
+    search: &FontSearch,
+) -> BTreeMap<Vec<u8>, Font> {
+    let mut fonts = BTreeMap::new();
+    let Ok(entries) = resources
+        .get_deref(b"Font", document)
+        .and_then(Object::as_dict)
+    else {
+        return fonts;
+    };
+    for (name, value) in entries.iter() {
+        let dict = match value {
+            Object::Reference(id) => document.get_dictionary(*id).ok(),
+            Object::Dictionary(dict) => Some(dict),
+            _ => None,
+        };
+        if let Some(dict) = dict {
+            fonts.insert(
+                name.clone(),
+                Font::from_dict_with_search(document, dict, search),
+            );
+        }
+    }
+    fonts
 }
 
 /// A run of show operators that share one baseline, possibly separated by
@@ -1615,15 +1854,29 @@ fn add_font_resource(
     add_named_font_resource(document, page_id, b"FOverlay", font_id)
 }
 
+fn object_dict(document: &Document, id: ObjectId) -> Option<&Dictionary> {
+    match document.get_object(id).ok()? {
+        Object::Dictionary(dict) => Some(dict),
+        Object::Stream(stream) => Some(&stream.dict),
+        _ => None,
+    }
+}
+
+fn object_dict_mut(document: &mut Document, id: ObjectId) -> Option<&mut Dictionary> {
+    match document.objects.get_mut(&id)? {
+        Object::Dictionary(dict) => Some(dict),
+        Object::Stream(stream) => Some(&mut stream.dict),
+        _ => None,
+    }
+}
+
 fn add_named_font_resource(
     document: &mut Document,
     page_id: ObjectId,
     name: &[u8],
     font_id: ObjectId,
 ) -> Result<(), WriteError> {
-    let resources_id = document
-        .get_dictionary(page_id)
-        .ok()
+    let resources_id = object_dict(document, page_id)
         .and_then(|page| page.get(b"Resources").and_then(Object::as_reference).ok());
 
     if let Some(resources_id) = resources_id {
@@ -1632,14 +1885,12 @@ fn add_named_font_resource(
             .ok()
             .and_then(|resources| resources.get(b"Font").and_then(Object::as_reference).ok());
         if let Some(font_ref) = font_ref {
-            document
-                .get_dictionary_mut(font_ref)
-                .map_err(|error| WriteError::Edit(error.to_string()))?
+            object_dict_mut(document, font_ref)
+                .ok_or_else(|| WriteError::Edit("font resource is not a dictionary".to_string()))?
                 .set(name.to_vec(), font_id);
         } else {
-            let resources = document
-                .get_dictionary_mut(resources_id)
-                .map_err(|error| WriteError::Edit(error.to_string()))?;
+            let resources = object_dict_mut(document, resources_id)
+                .ok_or_else(|| WriteError::Edit("resources is not a dictionary".to_string()))?;
             if !resources.has(b"Font") {
                 resources.set(b"Font", Dictionary::new());
             }
@@ -1652,9 +1903,7 @@ fn add_named_font_resource(
         return Ok(());
     }
 
-    let font_ref = document
-        .get_dictionary(page_id)
-        .ok()
+    let font_ref = object_dict(document, page_id)
         .and_then(|page| page.get(b"Resources").ok())
         .and_then(|object| object.as_dict().ok())
         .and_then(|resources| resources.get(b"Font").and_then(Object::as_reference).ok());
@@ -1666,9 +1915,8 @@ fn add_named_font_resource(
         return Ok(());
     }
 
-    let page = document
-        .get_dictionary_mut(page_id)
-        .map_err(|error| WriteError::Edit(error.to_string()))?;
+    let page = object_dict_mut(document, page_id)
+        .ok_or_else(|| WriteError::Edit("page is not a dictionary".to_string()))?;
     if !page.has(b"Resources") {
         page.set(b"Resources", Dictionary::new());
     }
@@ -1776,6 +2024,137 @@ mod tests {
         document
             .objects
             .insert(pages_id, torcular_syntax::Object::Dictionary(pages));
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn xobject_id(doc: &Document, owner_id: ObjectId, name: &[u8]) -> ObjectId {
+        let owner = object_dict(doc, owner_id).unwrap();
+        let resources = match owner.get(b"Resources").unwrap() {
+            Object::Reference(id) => doc.get_dictionary(*id).unwrap(),
+            Object::Dictionary(dict) => dict,
+            _ => panic!("resources"),
+        };
+        let xobjects = match resources.get(b"XObject").unwrap() {
+            Object::Reference(id) => doc.get_dictionary(*id).unwrap(),
+            Object::Dictionary(dict) => dict,
+            _ => panic!("xobjects"),
+        };
+        xobjects.get(name).unwrap().as_reference().unwrap()
+    }
+
+    fn form_content(doc: &Document, form_id: ObjectId) -> Vec<u8> {
+        doc.get_object(form_id)
+            .unwrap()
+            .as_stream()
+            .unwrap()
+            .get_plain_content()
+            .unwrap()
+    }
+
+    fn sample_form_text_pdf() -> Vec<u8> {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+        });
+        let form_resources = dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+        };
+        let form_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 300.into(), 300.into()],
+                "Resources" => form_resources,
+            },
+            b"BT /F1 12 Tf 100 200 Td (Hello) Tj ET".to_vec(),
+        ));
+        let page_resources = document.add_object(dictionary! {
+            "XObject" => dictionary! { "Fm1" => form_id },
+        });
+        let content_id = document.add_object(Stream::new(dictionary! {}, b"q /Fm1 Do Q".to_vec()));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => page_resources,
+            "Contents" => content_id,
+        });
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        };
+        document.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn sample_nested_form_text_pdf() -> Vec<u8> {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+        });
+        let inner_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 300.into(), 300.into()],
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "F1" => font_id },
+                },
+            },
+            b"BT /F1 12 Tf 100 200 Td (Hello) Tj ET".to_vec(),
+        ));
+        let outer_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "BBox" => vec![0.into(), 0.into(), 300.into(), 300.into()],
+                "Resources" => dictionary! {
+                    "XObject" => dictionary! { "Inner" => inner_id },
+                },
+            },
+            b"q /Inner Do Q".to_vec(),
+        ));
+        let page_resources = document.add_object(dictionary! {
+            "XObject" => dictionary! { "Outer" => outer_id },
+        });
+        let content_id =
+            document.add_object(Stream::new(dictionary! {}, b"q /Outer Do Q".to_vec()));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "Resources" => page_resources,
+            "Contents" => content_id,
+        });
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        };
+        document.objects.insert(pages_id, Object::Dictionary(pages));
         let catalog_id = document.add_object(dictionary! {
             "Type" => "Catalog",
             "Pages" => pages_id,
@@ -2042,6 +2421,65 @@ mod tests {
             .iter()
             .filter_map(|object| object.as_float().ok())
             .any(|value| value < 0.0));
+    }
+
+    #[test]
+    fn in_place_replacement_edits_a_form_xobject() {
+        let input = PdfFile::from_bytes(sample_form_text_pdf());
+        let output = PdfWriter::replace_text_in_place(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "Hello".to_string(),
+                target: "Hallo".to_string(),
+            }],
+        )
+        .unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let form_id = xobject_id(&document, page_id, b"Fm1");
+        let content = form_content(&document, form_id);
+        assert!(String::from_utf8_lossy(&content).contains("<48><61><6C><6C><6F>"));
+    }
+
+    #[test]
+    fn in_place_replacement_recurses_into_nested_forms() {
+        let input = PdfFile::from_bytes(sample_nested_form_text_pdf());
+        let output = PdfWriter::replace_text_in_place(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "Hello".to_string(),
+                target: "Hallo".to_string(),
+            }],
+        )
+        .unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let outer_id = xobject_id(&document, page_id, b"Outer");
+        let inner_id = xobject_id(&document, outer_id, b"Inner");
+        let content = form_content(&document, inner_id);
+        assert!(String::from_utf8_lossy(&content).contains("<48><61><6C><6C><6F>"));
+    }
+
+    #[test]
+    fn in_place_fallback_font_is_added_to_form_resources() {
+        let input = PdfFile::from_bytes(sample_form_text_pdf());
+        let output = PdfWriter::replace_text_in_place_with_font(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "Hello".to_string(),
+                target: "Ωmega".to_string(),
+            }],
+            bundled_fallback_font(),
+        )
+        .unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let form_id = xobject_id(&document, page_id, b"Fm1");
+        let content = form_content(&document, form_id);
+        assert!(String::from_utf8_lossy(&content).contains("FTrans"));
     }
 
     #[test]
