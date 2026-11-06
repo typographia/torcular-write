@@ -530,7 +530,7 @@ impl PdfWriter {
         }
         let expected = replacements
             .iter()
-            .map(|replacement| replacement.source.trim().to_string())
+            .map(|replacement| normalize_source(&replacement.source))
             .collect::<BTreeSet<_>>();
         let missing = expected
             .difference(&stats.matched)
@@ -826,8 +826,8 @@ fn edit_operations(
                     index += 1;
                     continue;
                 };
-                let source = shown.trim();
-                let Some(target) = mapping.get(source) else {
+                let source = normalize_source(&shown);
+                let Some(target) = mapping.get(&source) else {
                     output.push(operation);
                     index += 1;
                     continue;
@@ -1120,7 +1120,7 @@ fn match_show_group(
     if group
         .fragments
         .iter()
-        .any(|fragment| mapping.contains_key(fragment.trim()))
+        .any(|fragment| mapping.contains_key(&normalize_source(fragment)))
     {
         return None;
     }
@@ -1142,9 +1142,9 @@ fn match_show_group(
         candidates.push(spaced);
     }
     for candidate in candidates {
-        let candidate = candidate.trim();
-        if let Some(target) = mapping.get(candidate) {
-            return Some((candidate.to_string(), target.clone(), group.width));
+        let candidate = normalize_source(&candidate);
+        if let Some(target) = mapping.get(&candidate) {
+            return Some((candidate, target.clone(), group.width));
         }
     }
     None
@@ -1292,6 +1292,12 @@ fn append_replacement(
         ));
     }
     Ok(())
+}
+
+/// Layout extraction collapses runs of whitespace so a line key is stable.
+/// Apply the same rule before looking a source line up in the map.
+fn normalize_source(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn decode_with_font(font: &Font, bytes: &[u8]) -> String {
@@ -2567,6 +2573,26 @@ mod tests {
         assert!(!text.contains("Hello"));
         let parsed = Content::decode(&content).unwrap();
         assert!(parsed.operations.iter().any(|op| op.operator == "TJ"));
+    }
+
+    #[test]
+    fn in_place_replacement_normalizes_source_whitespace() {
+        let input = PdfFile::from_bytes(sample_text_pdf_with_content(
+            b"BT /F1 12 Tf 100 200 Td (Hello   world) Tj ET",
+        ));
+        let output = PdfWriter::replace_text_in_place(
+            &input,
+            &[TextReplacement {
+                page: 1,
+                source: "Hello world".to_string(),
+                target: "Hallo Welt".to_string(),
+            }],
+        )
+        .unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let content = document.get_page_content(page_id);
+        assert!(String::from_utf8_lossy(&content).contains("<48><61><6C><6C><6F>"));
     }
 
     #[test]
