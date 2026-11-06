@@ -243,6 +243,41 @@ fn same_baseline(left: TextMatrix, right: TextMatrix, vertical: bool) -> bool {
 /// type fixes the mode and error boundary.
 pub struct PdfWriter;
 
+fn save_edited(
+    input: &PdfFile,
+    original: Option<Document>,
+    mut document: Document,
+) -> Result<Vec<u8>, WriteError> {
+    if let Some(original) = original {
+        if original.xref_start == 0 {
+            // A recovered document has no usable previous xref to point
+            // `/Prev` at, so an incremental append would be unreadable.
+            let mut output = Vec::new();
+            document
+                .save_to(&mut output)
+                .map_err(|error| WriteError::Serialize(error.to_string()))?;
+            return Ok(output);
+        }
+        let mut incremental = IncrementalDocument::create_from(input.bytes.clone(), original);
+        for (id, object) in &document.objects {
+            if incremental.get_prev_documents().objects.get(id) != Some(object) {
+                incremental.new_document.objects.insert(*id, object.clone());
+            }
+        }
+        incremental.new_document.max_id = document.max_id;
+        let mut output = Vec::new();
+        incremental
+            .save_to(&mut output)
+            .map_err(|error| WriteError::Serialize(error.to_string()))?;
+        return Ok(output);
+    }
+    let mut output = Vec::new();
+    document
+        .save_to(&mut output)
+        .map_err(|error| WriteError::Serialize(error.to_string()))?;
+    Ok(output)
+}
+
 fn has_signature(document: &Document) -> bool {
     document.objects.values().any(|object| match object {
         torcular_syntax::Object::Dictionary(dict) => {
@@ -295,35 +330,13 @@ impl PdfWriter {
     /// Appends a text overlay to an existing PDF and returns a full rewrite.
     ///
     /// This is the first translation write-back primitive: it uses the
-    /// standard Helvetica font for ASCII/WinAnsi text and leaves the original
-    /// content stream intact.  CJK/embedded-font overlays are a later slice.
+    /// standard Helvetica font for WinAnsi text and leaves the original
+    /// content stream intact.
     pub fn append_text_overlay(
         input: &PdfFile,
         items: &[OverlayText],
     ) -> Result<Vec<u8>, WriteError> {
-        if input.version.is_none() {
-            return Err(WriteError::NotPdf);
-        }
-        let mut document = input
-            .document()
-            .map_err(|error| WriteError::Parse(error.to_string()))?;
-        let pages = document.get_pages();
-
-        for item in items {
-            let page_id = *pages
-                .get(&item.page)
-                .ok_or_else(|| WriteError::Edit(format!("page {} not found", item.page)))?;
-            ensure_overlay_font(&mut document, page_id)?;
-            let content = overlay_content(item)?;
-            let stream = document.add_object(Stream::new(dictionary! {}, content));
-            append_page_content(&mut document, page_id, stream)?;
-        }
-
-        let mut output = Vec::new();
-        document
-            .save_to(&mut output)
-            .map_err(|error| WriteError::Serialize(error.to_string()))?;
-        Ok(output)
+        Self::append_text_overlay_with_options(input, items, None, WriteMode::Full)
     }
 
     /// Appends a text overlay using an embedded TrueType font.  This is the
@@ -334,49 +347,70 @@ impl PdfWriter {
         items: &[OverlayText],
         font_data: &[u8],
     ) -> Result<Vec<u8>, WriteError> {
+        Self::append_text_overlay_with_options(input, items, Some(font_data), WriteMode::Full)
+    }
+
+    /// Overlay with an explicit write mode.  Incremental mode appends the new
+    /// content streams and font objects without rewriting the signed prefix.
+    pub fn append_text_overlay_with_options(
+        input: &PdfFile,
+        items: &[OverlayText],
+        font_data: Option<&[u8]>,
+        mode: WriteMode,
+    ) -> Result<Vec<u8>, WriteError> {
         if input.version.is_none() {
             return Err(WriteError::NotPdf);
-        }
-        let font = FontRef::new(font_data)
-            .map_err(|error| WriteError::Edit(format!("font parse failed: {error}")))?;
-        let missing: Vec<char> = items
-            .iter()
-            .flat_map(|item| item.text.chars())
-            .filter(|ch| !ch.is_whitespace() && font.charmap().map(*ch).is_none())
-            .collect();
-        if !missing.is_empty() {
-            return Err(WriteError::Edit(format!(
-                "font does not cover: {}",
-                missing.into_iter().collect::<String>()
-            )));
         }
         let mut document = input
             .document()
             .map_err(|error| WriteError::Parse(error.to_string()))?;
-        let (font_id, remapper) = create_subset_font(
-            &mut document,
-            font_data,
-            items.iter().map(|item| item.text.as_str()),
-            &font,
-            "CJKOverlay",
-        )?;
-        let pages = document.get_pages();
+        let original = (mode == WriteMode::Incremental).then(|| document.clone());
 
-        for item in items {
-            let page_id = *pages
-                .get(&item.page)
-                .ok_or_else(|| WriteError::Edit(format!("page {} not found", item.page)))?;
-            add_font_resource(&mut document, page_id, font_id)?;
-            let content = overlay_content_cjk(item, &font, &remapper)?;
-            let stream = document.add_object(Stream::new(dictionary! {}, content));
-            append_page_content(&mut document, page_id, stream)?;
+        if let Some(font_data) = font_data {
+            let font = FontRef::new(font_data)
+                .map_err(|error| WriteError::Edit(format!("font parse failed: {error}")))?;
+            let missing: Vec<char> = items
+                .iter()
+                .flat_map(|item| item.text.chars())
+                .filter(|ch| !ch.is_whitespace() && font.charmap().map(*ch).is_none())
+                .collect();
+            if !missing.is_empty() {
+                return Err(WriteError::Edit(format!(
+                    "font does not cover: {}",
+                    missing.into_iter().collect::<String>()
+                )));
+            }
+            let (font_id, remapper) = create_subset_font(
+                &mut document,
+                font_data,
+                items.iter().map(|item| item.text.as_str()),
+                &font,
+                "CJKOverlay",
+            )?;
+            let pages = document.get_pages();
+            for item in items {
+                let page_id = *pages
+                    .get(&item.page)
+                    .ok_or_else(|| WriteError::Edit(format!("page {} not found", item.page)))?;
+                add_font_resource(&mut document, page_id, font_id)?;
+                let content = overlay_content_cjk(item, &font, &remapper)?;
+                let stream = document.add_object(Stream::new(dictionary! {}, content));
+                append_page_content(&mut document, page_id, stream)?;
+            }
+        } else {
+            let pages = document.get_pages();
+            for item in items {
+                let page_id = *pages
+                    .get(&item.page)
+                    .ok_or_else(|| WriteError::Edit(format!("page {} not found", item.page)))?;
+                ensure_overlay_font(&mut document, page_id)?;
+                let content = overlay_content(item)?;
+                let stream = document.add_object(Stream::new(dictionary! {}, content));
+                append_page_content(&mut document, page_id, stream)?;
+            }
         }
 
-        let mut output = Vec::new();
-        document
-            .save_to(&mut output)
-            .map_err(|error| WriteError::Serialize(error.to_string()))?;
-        Ok(output)
+        save_edited(input, original, document)
     }
 
     /// Replaces text inside the existing page content streams.
@@ -542,34 +576,7 @@ impl PdfWriter {
                 missing.join(", ")
             )));
         }
-        if let Some(original) = original {
-            if original.xref_start == 0 {
-                // A recovered document has no usable previous xref to point
-                // `/Prev` at, so an incremental append would be unreadable.
-                let mut output = Vec::new();
-                document
-                    .save_to(&mut output)
-                    .map_err(|error| WriteError::Serialize(error.to_string()))?;
-                return Ok(output);
-            }
-            let mut incremental = IncrementalDocument::create_from(input.bytes.clone(), original);
-            for (id, object) in &document.objects {
-                if incremental.get_prev_documents().objects.get(id) != Some(object) {
-                    incremental.new_document.objects.insert(*id, object.clone());
-                }
-            }
-            incremental.new_document.max_id = document.max_id;
-            let mut output = Vec::new();
-            incremental
-                .save_to(&mut output)
-                .map_err(|error| WriteError::Serialize(error.to_string()))?;
-            return Ok(output);
-        }
-        let mut output = Vec::new();
-        document
-            .save_to(&mut output)
-            .map_err(|error| WriteError::Serialize(error.to_string()))?;
-        Ok(output)
+        save_edited(input, original, document)
     }
 
     /// The header a fresh file would use.  Kept here so the writer owns the
@@ -2486,6 +2493,31 @@ mod tests {
         let form_id = xobject_id(&document, page_id, b"Fm1");
         let content = form_content(&document, form_id);
         assert!(String::from_utf8_lossy(&content).contains("FTrans"));
+    }
+
+    #[test]
+    fn incremental_overlay_preserves_the_original_prefix() {
+        let bytes = sample_pdf();
+        let input = PdfFile::from_bytes(bytes.clone());
+        let output = PdfWriter::append_text_overlay_with_options(
+            &input,
+            &[OverlayText {
+                page: 1,
+                x: 100.0,
+                y: 200.0,
+                size: 12.0,
+                text: "Hallo".to_string(),
+                cover: None,
+            }],
+            None,
+            WriteMode::Incremental,
+        )
+        .unwrap();
+        assert_eq!(&output[..bytes.len()], &bytes[..]);
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let content = document.get_page_content(page_id);
+        assert!(String::from_utf8_lossy(&content).contains("FOverlay"));
     }
 
     #[test]
