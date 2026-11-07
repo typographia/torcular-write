@@ -46,6 +46,135 @@ pub fn write_with_filled_form(
     save_edited(input, original, document)
 }
 
+/// Fills a choice (`/Ch`) field: the value must match one of the `/Opt`
+/// entries (export values); sets `/V` and regenerates the widget appearance
+/// showing the selected text.
+fn fill_choice_field(
+    document: &mut Document,
+    field_id: ObjectId,
+    value: &str,
+) -> Result<ObjectId, String> {
+    let (options, widgets) = {
+        let dict = document
+            .get_dictionary(field_id)
+            .map_err(|error| format!("field: {error}"))?;
+        let options: Vec<String> = dict
+            .get_deref(b"Opt", document)
+            .ok()
+            .and_then(|value| value.as_array().ok())
+            .map(|array| {
+                array
+                    .iter()
+                    .map(|item| match item {
+                        Object::String(bytes, _) => {
+                            torcular_content::metadata::decode_pdf_string(bytes)
+                        }
+                        Object::Name(name) => String::from_utf8_lossy(name).into_owned(),
+                        Object::Array(pair) => pair
+                            .first()
+                            .and_then(|export| match export {
+                                Object::String(bytes, _) => {
+                                    Some(torcular_content::metadata::decode_pdf_string(bytes))
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_default(),
+                        _ => String::new(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let mut widgets = Vec::new();
+        if let Some(kids) = dict
+            .get(b"Kids")
+            .ok()
+            .and_then(|value| value.as_array().ok())
+        {
+            for kid in kids {
+                if let Object::Reference(id) = kid {
+                    widgets.push(*id);
+                }
+            }
+        }
+        if widgets.is_empty() {
+            widgets.push(field_id);
+        }
+        (options, widgets)
+    };
+    if let Some(matched) = options.iter().find(|option| option == &value) {
+        let matched = matched.clone();
+        let widget_list = widgets.clone();
+        {
+            let field_dict = document
+                .get_dictionary_mut(field_id)
+                .map_err(|error| format!("field: {error}"))?;
+            field_dict.set(
+                "V",
+                Object::String(matched.as_bytes().to_vec(), StringFormat::Literal),
+            );
+        }
+        for widget_id in widget_list {
+            generate_widget_appearance(
+                document,
+                widget_id,
+                &matched,
+                &default_appearance(document),
+            )?;
+        }
+        return Ok(field_id);
+    }
+    Err(format!(
+        "value {value:?} is not one of the field options: {options:?}"
+    ))
+}
+
+/// Fills a button (`/Btn`) field — checkbox/radio: `value` is the on-state
+/// name (`"On"`, `"Yes"`, `"1"` all mean checked; anything else clears to
+/// `/Off`).  The appearance is the font's own `/AP /N` states, so only `/V`
+/// and `/AS` change.
+fn fill_button_field(
+    document: &mut Document,
+    field_id: ObjectId,
+    widgets: Vec<ObjectId>,
+    value: &str,
+) -> Result<ObjectId, String> {
+    let on_state = widgets
+        .iter()
+        .filter_map(|widget_id| {
+            let states = document
+                .get_dictionary(*widget_id)
+                .ok()
+                .and_then(|dict| dict.get_deref(b"AP", document).ok())
+                .and_then(|ap| ap.as_dict().ok())
+                .and_then(|ap| ap.get(b"N").ok())
+                .and_then(|n| n.as_dict().ok())?;
+            states
+                .iter()
+                .map(|(name, _)| String::from_utf8_lossy(name).into_owned())
+                .find(|name| name != "Off")
+        })
+        .next()
+        .unwrap_or_else(|| "Yes".to_string());
+    let checked = matches!(
+        value.to_ascii_lowercase().as_str(),
+        "on" | "yes" | "true" | "1" | "checked"
+    );
+    let state = if checked { on_state } else { "Off".to_string() };
+    {
+        let field_dict = document
+            .get_dictionary_mut(field_id)
+            .map_err(|error| format!("field: {error}"))?;
+        field_dict.set("V", Object::Name(state.as_bytes().to_vec()));
+    }
+    for widget_id in &widgets {
+        if let Ok(dict) = document.get_dictionary_mut(*widget_id) {
+            dict.set("V", Object::Name(state.as_bytes().to_vec()));
+            dict.set("AS", Object::Name(state.as_bytes().to_vec()));
+        }
+    }
+    Ok(field_id)
+}
+
 /// Sets `/V` on the named text field and regenerates its widget `/AP /N`.
 pub fn fill_text_field(
     document: &mut Document,
@@ -56,7 +185,19 @@ pub fn fill_text_field(
         return Err("empty field values are not supported yet".to_string());
     }
     let da = default_appearance(document);
-    let (field_id, widget_ids) = find_text_field(document, name)?;
+    let (field_id, widget_ids) = find_fillable_field(document, name)?;
+    let field_type = document
+        .get_dictionary(field_id)
+        .ok()
+        .and_then(|dict| dict.get(b"FT").ok())
+        .and_then(|value| value.as_name().ok())
+        .map(|name| name.to_vec());
+    if field_type.as_deref() == Some(b"Ch") {
+        return fill_choice_field(document, field_id, value);
+    }
+    if field_type.as_deref() == Some(b"Btn") {
+        return fill_button_field(document, field_id, widget_ids, value);
+    }
     // The value: ASCII stays a literal string; anything else becomes a
     // UTF-16BE hex string with the BOM so viewers decode it correctly.
     let ascii = value.chars().all(|ch| (32..=126).contains(&(ch as u8)));
@@ -132,7 +273,10 @@ pub fn flatten_fields(document: &mut Document) -> Result<usize, String> {
 // field lookup
 // ---------------------------------------------------------------------------
 
-fn find_text_field(document: &Document, name: &str) -> Result<(ObjectId, Vec<ObjectId>), String> {
+fn find_fillable_field(
+    document: &Document,
+    name: &str,
+) -> Result<(ObjectId, Vec<ObjectId>), String> {
     let catalog = document
         .catalog()
         .map_err(|error| format!("catalog: {error}"))?;
@@ -155,7 +299,7 @@ fn find_text_field(document: &Document, name: &str) -> Result<(ObjectId, Vec<Obj
     walk_fill(document, &fields, "", name, &mut found, &mut widgets, 0);
     match found {
         Some(field_id) => Ok((field_id, widgets)),
-        None => Err(format!("text field {name:?} not found")),
+        None => Err(format!("field {name:?} not found")),
     }
 }
 
@@ -195,7 +339,10 @@ fn walk_fill(
             .ok()
             .and_then(|value| value.as_array().ok())
             .cloned();
-        if name == wanted && field_type == Some(b"Tx") && found.is_none() {
+        if name == wanted
+            && matches!(field_type, Some(b"Tx") | Some(b"Ch") | Some(b"Btn"))
+            && found.is_none()
+        {
             *found = Some(current_id(document, dict));
         }
         match &kids {
@@ -716,6 +863,114 @@ mod tests {
     use super::*;
     use torcular_syntax::lopdf::dictionary;
 
+    /// An AcroForm with a /Ch dropdown (options red/green/blue) and a /Btn
+    /// checkbox (states Off/Yes).
+    fn choice_pdf() -> PdfFile {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let page_id = doc.new_object_id();
+        let choice_id = doc.new_object_id();
+        let checkbox_id = doc.new_object_id();
+        let content_id = doc.add_object(Stream::new(
+            Dictionary::default(),
+            b"1 1 1 rg 0 0 400 300 re f".to_vec(),
+        ));
+        let empty =
+            |doc: &mut Document| doc.add_object(Stream::new(Dictionary::default(), b"".to_vec()));
+        let off_1 = empty(&mut doc);
+        let red_1 = empty(&mut doc);
+        let green_1 = empty(&mut doc);
+        let blue_1 = empty(&mut doc);
+        let off_2 = empty(&mut doc);
+        let yes_2 = empty(&mut doc);
+        doc.objects.insert(
+            choice_id,
+            Object::Dictionary(dictionary! {
+                "Type" => Object::Name(b"Annot".to_vec()),
+                "Subtype" => Object::Name(b"Widget".to_vec()),
+                "FT" => Object::Name(b"Ch".to_vec()),
+                "T" => Object::String(b"color".to_vec(), StringFormat::Literal),
+                "Rect" => vec![
+                    Object::Integer(50),
+                    Object::Integer(200),
+                    Object::Integer(150),
+                    Object::Integer(230),
+                ],
+                "P" => Object::Reference(page_id),
+                "Opt" => vec![
+                    Object::String(b"red".to_vec(), StringFormat::Literal),
+                    Object::String(b"green".to_vec(), StringFormat::Literal),
+                    Object::String(b"blue".to_vec(), StringFormat::Literal),
+                ],
+                "AP" => dictionary! {
+                    "N" => dictionary! {
+                        "Off" => Object::Reference(off_1),
+                        "red" => Object::Reference(red_1),
+                        "green" => Object::Reference(green_1),
+                        "blue" => Object::Reference(blue_1),
+                    },
+                },
+            }),
+        );
+        doc.objects.insert(
+            checkbox_id,
+            Object::Dictionary(dictionary! {
+                "Type" => Object::Name(b"Annot".to_vec()),
+                "Subtype" => Object::Name(b"Widget".to_vec()),
+                "FT" => Object::Name(b"Btn".to_vec()),
+                "T" => Object::String(b"subscribe".to_vec(), StringFormat::Literal),
+                "Rect" => vec![
+                    Object::Integer(200),
+                    Object::Integer(200),
+                    Object::Integer(220),
+                    Object::Integer(220),
+                ],
+                "P" => Object::Reference(page_id),
+                "AP" => dictionary! {
+                    "N" => dictionary! {
+                        "Off" => Object::Reference(off_2),
+                        "Yes" => Object::Reference(yes_2),
+                    },
+                },
+            }),
+        );
+        let acroform_id = doc.add_object(dictionary! {
+            "Fields" => vec![
+                Object::Reference(choice_id),
+                Object::Reference(checkbox_id),
+            ],
+        });
+        doc.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => Object::Name(b"Page".to_vec()),
+                "Parent" => Object::Reference(pages_id),
+                "Contents" => Object::Reference(content_id),
+                "Annots" => vec![
+                    Object::Reference(choice_id),
+                    Object::Reference(checkbox_id),
+                ],
+            }),
+        );
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => Object::Name(b"Pages".to_vec()),
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => Object::Integer(1),
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => Object::Name(b"Catalog".to_vec()),
+            "Pages" => Object::Reference(pages_id),
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        PdfFile::from_bytes(bytes)
+    }
+
     /// A minimal AcroForm document with one text field carrying a widget.
     fn acroform_pdf() -> PdfFile {
         let mut doc = Document::new();
@@ -862,6 +1117,31 @@ mod tests {
         // The widget annotation is gone.
         let annots = page.get(b"Annots");
         assert!(annots.is_err() || matches!(annots.unwrap(), Object::Array(a) if a.is_empty()));
+    }
+
+    #[test]
+    fn choice_fields_require_a_valid_option() {
+        let input = choice_pdf();
+        let mut document = input.document().unwrap();
+        assert!(fill_text_field(&mut document, "color", "mauve").is_err());
+        fill_text_field(&mut document, "color", "green").unwrap();
+        let fields = torcular_content::document_form_fields(&document);
+        let field = fields.iter().find(|f| f.name == "color").unwrap();
+        assert_eq!(field.value.as_deref(), Some("green"));
+    }
+
+    #[test]
+    fn checkbox_fields_flip_the_on_state() {
+        let input = choice_pdf();
+        let mut document = input.document().unwrap();
+        fill_text_field(&mut document, "subscribe", "On").unwrap();
+        let fields = torcular_content::document_form_fields(&document);
+        let field = fields.iter().find(|f| f.name == "subscribe").unwrap();
+        assert_eq!(field.value.as_deref(), Some("Yes"));
+        fill_text_field(&mut document, "subscribe", "off").unwrap();
+        let fields = torcular_content::document_form_fields(&document);
+        let field = fields.iter().find(|f| f.name == "subscribe").unwrap();
+        assert_eq!(field.value.as_deref(), Some("Off"));
     }
 
     #[test]
