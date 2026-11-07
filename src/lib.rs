@@ -3,6 +3,7 @@
 //! The writer edits the object graph and serialises it.  It deliberately does
 //! not consume the renderer's display list: incremental updates, signatures,
 //! annotations and metadata all need the original object structure.
+pub mod annotation;
 
 use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, MetadataProvider};
@@ -243,7 +244,7 @@ fn same_baseline(left: TextMatrix, right: TextMatrix, vertical: bool) -> bool {
 /// type fixes the mode and error boundary.
 pub struct PdfWriter;
 
-fn save_edited(
+pub(crate) fn save_edited(
     input: &PdfFile,
     original: Option<Document>,
     mut document: Document,
