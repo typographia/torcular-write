@@ -448,7 +448,7 @@ fn generate_widget_appearance(
     value: &str,
     da: &str,
 ) -> Result<(), String> {
-    let (font_name, font_size, color) = parse_da(da);
+    let (font_name, mut font_size, color) = parse_da(da);
     let (rect, da_font_ref) = {
         let dict = document
             .get_dictionary(widget_id)
@@ -463,6 +463,16 @@ fn generate_widget_appearance(
     let height = rect[3] - rect[1];
     if width <= 0.0 || height <= 0.0 {
         return Ok(()); // Invisible widget: nothing to generate.
+    }
+    if font_size <= 0.0 {
+        // `/DA` with a 0 Tf size means "fit the box" (pdfium
+        // cpdf_generateap.cpp:117-123; pdf.js annotation.js:2516-2525).
+        // Estimate from the box: cap at 70% of the height and at a 0.5 em
+        // average advance.  A later slice can measure the actual font.
+        let characters = value.chars().count().max(1) as f32;
+        let by_height = height * 0.7;
+        let by_width = width / (characters * 0.5);
+        font_size = by_height.min(by_width).clamp(1.0, 200.0);
     }
 
     // The appearance font: the /DR resource when present, otherwise a fresh
@@ -972,7 +982,7 @@ mod tests {
     }
 
     /// A minimal AcroForm document with one text field carrying a widget.
-    fn acroform_pdf() -> PdfFile {
+    fn acroform_pdf_with_da(da: &str) -> PdfFile {
         let mut doc = Document::new();
         let pages_id = doc.new_object_id();
         let page_id = doc.new_object_id();
@@ -1007,7 +1017,7 @@ mod tests {
         );
         let acroform_id = doc.add_object(dictionary! {
             "Fields" => vec![Object::Reference(field_id)],
-            "DA" => Object::String(b"/Helv 10 Tf 0 g".to_vec(), StringFormat::Literal),
+            "DA" => Object::String(da.as_bytes().to_vec(), StringFormat::Literal),
             "DR" => Object::Reference(dr_id),
         });
         doc.objects.insert(
@@ -1039,6 +1049,59 @@ mod tests {
         let mut bytes = Vec::new();
         doc.save_to(&mut bytes).unwrap();
         PdfFile::from_bytes(bytes)
+    }
+
+    fn acroform_pdf() -> PdfFile {
+        acroform_pdf_with_da("/Helv 10 Tf 0 g")
+    }
+
+    fn appearance_content(document: &Document, field_name: &str) -> String {
+        let field = torcular_content::document_form_fields(document)
+            .into_iter()
+            .find(|field| field.name == field_name)
+            .expect("field");
+        let fields = document
+            .catalog()
+            .unwrap()
+            .get_deref(b"AcroForm", document)
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get_deref(b"Fields", document)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone();
+        let _ = field;
+        let Object::Reference(field_id) = fields[0] else {
+            panic!("field ref");
+        };
+        let field = document.get_dictionary(field_id).unwrap();
+        let Object::Dictionary(ap) = field.get(b"AP").unwrap() else {
+            panic!("AP dict");
+        };
+        let Object::Reference(nid) = ap.get(b"N").unwrap() else {
+            panic!("N ref");
+        };
+        let Object::Stream(stream) = document.get_object(*nid).unwrap() else {
+            panic!("N stream");
+        };
+        String::from_utf8_lossy(&stream.content).into_owned()
+    }
+
+    #[test]
+    fn zero_da_size_is_auto_sized() {
+        let input = acroform_pdf_with_da("/Helv 0 Tf 0 g");
+        let mut document = input.document().unwrap();
+        fill_text_field(&mut document, "name", "fits").unwrap();
+        let content = appearance_content(&document, "name");
+        let size = content
+            .split("Tf")
+            .next()
+            .and_then(|prefix| prefix.split_whitespace().last())
+            .and_then(|value| value.parse::<f32>().ok())
+            .expect("Tf size");
+        assert!(size > 0.0, "auto-sized appearance: {content}");
     }
 
     #[test]
