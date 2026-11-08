@@ -113,13 +113,9 @@ fn fill_choice_field(
                 Object::String(matched.as_bytes().to_vec(), StringFormat::Literal),
             );
         }
+        let da = field_default_appearance(document, field_id, &widget_list);
         for widget_id in widget_list {
-            generate_widget_appearance(
-                document,
-                widget_id,
-                &matched,
-                &default_appearance(document),
-            )?;
+            generate_widget_appearance(document, field_id, widget_id, &matched, &da)?;
         }
         return Ok(field_id);
     }
@@ -262,8 +258,8 @@ pub fn fill_text_field(
     if value.is_empty() {
         return Err("empty field values are not supported yet".to_string());
     }
-    let da = default_appearance(document);
     let (field_id, widget_ids) = find_fillable_field(document, name)?;
+    let da = field_default_appearance(document, field_id, &widget_ids);
     let field_type = document
         .get_dictionary(field_id)
         .ok()
@@ -295,7 +291,7 @@ pub fn fill_text_field(
         field.set("V", value_object.clone());
     }
     for widget_id in &widget_ids {
-        generate_widget_appearance(document, *widget_id, value, &da)?;
+        generate_widget_appearance(document, field_id, *widget_id, value, &da)?;
     }
     Ok(field_id)
 }
@@ -476,13 +472,39 @@ fn current_id(document: &Document, dict: &Dictionary) -> ObjectId {
 // appearance generation
 // ---------------------------------------------------------------------------
 
-/// The merged default appearance: the field's `/DA` when present, otherwise
-/// the AcroForm `/DA`.
-fn default_appearance(document: &Document) -> String {
+/// `/DA` resolution: widget, then the field `/Parent` chain, then AcroForm,
+/// then a Helvetica fallback (pdfium cpdf_formcontrol.cpp:193-204,
+/// cpdf_formcontrol.cpp:213-270; pdf.js annotation.js:972-982).
+fn field_default_appearance(
+    document: &Document,
+    field_id: ObjectId,
+    widgets: &[ObjectId],
+) -> String {
     let text = |dict: &Dictionary| match dict.get(b"DA").ok()? {
         Object::String(bytes, _) => Some(String::from_utf8_lossy(bytes).into_owned()),
         _ => None,
     };
+    for widget_id in widgets {
+        if let Ok(dict) = document.get_dictionary(*widget_id) {
+            if let Some(da) = text(dict) {
+                return da;
+            }
+        }
+    }
+    let mut current = document.get_dictionary(field_id).ok();
+    for _ in 0..32 {
+        let Some(dict) = current else {
+            break;
+        };
+        if let Some(da) = text(dict) {
+            return da;
+        }
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|parent| parent.as_reference().ok())
+            .and_then(|id| document.get_dictionary(id).ok());
+    }
     if let Ok(catalog) = document.catalog() {
         let acroform = match catalog.get(b"AcroForm").ok() {
             Some(Object::Reference(id)) => document.get_dictionary(*id).ok(),
@@ -532,6 +554,7 @@ fn parse_da(da: &str) -> (String, f32, [f32; 3]) {
 
 fn generate_widget_appearance(
     document: &mut Document,
+    field_id: ObjectId,
     widget_id: ObjectId,
     value: &str,
     da: &str,
@@ -542,9 +565,9 @@ fn generate_widget_appearance(
             .get_dictionary(widget_id)
             .map_err(|error| format!("widget: {error}"))?;
         let rect = annotation_rect(dict).unwrap_or([0.0, 0.0, 0.0, 0.0]);
-        // The /DA font name maps through the AcroForm /DR /Font resources;
-        // fall back to the standard Helvetica when the resource is missing.
-        let da_font_ref = da_font_resource(document, &font_name);
+        // The /DA font name maps through widget/field /DR, AcroForm /DR and
+        // finally the page /Resources /Font.
+        let da_font_ref = da_font_resource(document, field_id, widget_id, &font_name);
         (rect, da_font_ref)
     };
     let width = rect[2] - rect[0];
@@ -626,32 +649,103 @@ fn generate_widget_appearance(
     Ok(())
 }
 
-/// The /DA font name resolved through the AcroForm /DR /Font resources.
-fn da_font_resource(document: &Document, font_name: &str) -> Option<ObjectId> {
-    let catalog = document.catalog().ok()?;
-    let acroform = match catalog.get(b"AcroForm").ok()? {
-        Object::Reference(id) => document.get_dictionary(*id).ok()?,
-        Object::Dictionary(dict) => dict,
-        _ => return None,
-    };
-    let dr = match acroform.get(b"DR").ok() {
-        Some(Object::Reference(id)) => document.get_dictionary(*id).ok(),
-        Some(Object::Dictionary(dict)) => Some(dict),
-        _ => None,
-    }?;
-    let fonts = match dr.get(b"Font").ok() {
-        Some(Object::Reference(id)) => document.get_dictionary(*id).ok(),
-        Some(Object::Dictionary(dict)) => Some(dict),
-        _ => None,
-    }?;
-    for (name, value) in fonts.iter() {
-        if String::from_utf8_lossy(name) == font_name {
-            return match value {
-                Object::Reference(id) => Some(*id),
-                Object::Dictionary(_) => None, // Inline dicts are not shared.
-                _ => None,
-            };
+/// The /DA font name resolved through widget/field `/DR`, AcroForm `/DR`,
+/// then the page `/Resources /Font` (pdfium cpdf_formcontrol.cpp:213-270;
+/// pdf.js annotation.js:2017-2030).
+fn da_font_resource(
+    document: &mut Document,
+    field_id: ObjectId,
+    widget_id: ObjectId,
+    font_name: &str,
+) -> Option<ObjectId> {
+    let lookup_dr = |document: &mut Document, dict: &Dictionary| -> Option<ObjectId> {
+        let dr = dict.get_deref(b"DR", document).ok()?.as_dict().ok()?;
+        let fonts = dr.get_deref(b"Font", document).ok()?.as_dict().ok()?;
+        for (name, value) in fonts.iter() {
+            if String::from_utf8_lossy(name) == font_name {
+                return match value {
+                    Object::Reference(id) => Some(*id),
+                    Object::Dictionary(dict) => {
+                        Some(document.add_object(Object::Dictionary(dict.clone())))
+                    }
+                    _ => None,
+                };
+            }
         }
+        None
+    };
+
+    if let Ok(widget) = document.get_dictionary(widget_id).cloned() {
+        if let Some(id) = lookup_dr(document, &widget) {
+            return Some(id);
+        }
+    }
+    let mut current = document.get_dictionary(field_id).ok().cloned();
+    for _ in 0..32 {
+        let Some(dict) = current else {
+            break;
+        };
+        if let Some(id) = lookup_dr(document, &dict) {
+            return Some(id);
+        }
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|parent| parent.as_reference().ok())
+            .and_then(|id| document.get_dictionary(id).ok().cloned());
+    }
+    if let Ok(catalog) = document.catalog() {
+        let acroform = match catalog.get(b"AcroForm").ok() {
+            Some(Object::Reference(id)) => document.get_dictionary(*id).ok().cloned(),
+            Some(Object::Dictionary(dict)) => Some(dict.clone()),
+            _ => None,
+        };
+        if let Some(acroform) = acroform {
+            if let Some(id) = lookup_dr(document, &acroform) {
+                return Some(id);
+            }
+        }
+    }
+    // Page /Resources /Font, following inherited /Resources.
+    let page_id = document
+        .get_dictionary(widget_id)
+        .ok()
+        .and_then(|dict| dict.get(b"P").ok().and_then(|p| p.as_reference().ok()))
+        .or_else(|| {
+            document
+                .get_dictionary(field_id)
+                .ok()
+                .and_then(|dict| dict.get(b"P").ok().and_then(|p| p.as_reference().ok()))
+        });
+    let mut page = page_id.and_then(|id| document.get_dictionary(id).ok().cloned());
+    for _ in 0..32 {
+        let Some(dict) = page else {
+            break;
+        };
+        if let Ok(resources) = dict.get_deref(b"Resources", document) {
+            if let Ok(resources) = resources.as_dict() {
+                if let Ok(fonts) = resources.get_deref(b"Font", document) {
+                    if let Ok(fonts) = fonts.as_dict() {
+                        for (name, value) in fonts.iter() {
+                            if String::from_utf8_lossy(name) == font_name {
+                                return match value {
+                                    Object::Reference(id) => Some(*id),
+                                    Object::Dictionary(dict) => {
+                                        Some(document.add_object(Object::Dictionary(dict.clone())))
+                                    }
+                                    _ => None,
+                                };
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        page = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|parent| parent.as_reference().ok())
+            .and_then(|id| document.get_dictionary(id).ok().cloned());
     }
     None
 }
@@ -1392,6 +1486,54 @@ mod tests {
         let annots = page.get(b"Annots");
         assert!(annots.is_err() || matches!(annots.unwrap(), Object::Array(a) if a.is_empty()));
         assert!(reparsed.catalog().unwrap().get(b"AcroForm").is_err());
+    }
+
+    #[test]
+    fn field_da_and_dr_override_acroform_defaults() {
+        let input = acroform_pdf();
+        let mut document = input.document().unwrap();
+        let field_id = {
+            let fields = document
+                .catalog()
+                .unwrap()
+                .get_deref(b"AcroForm", &document)
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get_deref(b"Fields", &document)
+                .unwrap()
+                .as_array()
+                .unwrap();
+            let Object::Reference(id) = fields[0] else {
+                panic!("field ref");
+            };
+            id
+        };
+        let font_id = document.add_object(dictionary! {
+            "Type" => Object::Name(b"Font".to_vec()),
+            "Subtype" => Object::Name(b"Type1".to_vec()),
+            "BaseFont" => Object::Name(b"Courier".to_vec()),
+        });
+        let field = document.get_dictionary_mut(field_id).unwrap();
+        field.set(
+            "DA",
+            Object::String(b"/F2 8 Tf 0 g".to_vec(), StringFormat::Literal),
+        );
+        field.set(
+            "DR",
+            Object::Dictionary(dictionary! {
+                "Font" => dictionary! { "F2" => Object::Reference(font_id) },
+            }),
+        );
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        let input = PdfFile::from_bytes(bytes);
+
+        let mut document = input.document().unwrap();
+        fill_text_field(&mut document, "name", "field font").unwrap();
+        let content = appearance_content(&document, "name");
+        assert!(content.contains("/F2 8.00 Tf"), "{content}");
+        assert!(!content.contains("/Helv"), "{content}");
     }
 
     #[test]
