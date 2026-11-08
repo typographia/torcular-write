@@ -737,7 +737,12 @@ pub fn calculate_form_fields(
             field.field_type == torcular_content::FieldType::Choice && field.choice_is_combo;
         let is_list =
             field.field_type == torcular_content::FieldType::Choice && !field.choice_is_combo;
-        if !(is_text || is_combo || (is_list && selection_changed)) {
+        // A list box calculates only when its own selection changed; other
+        // commit events leave its `/V` alone (pdfium
+        // cpdfsdk_interactiveform.cpp:261-313).
+        let list_selection_change =
+            selection_changed && (trigger.is_empty() || trigger == field.name);
+        if !(is_text || is_combo || (is_list && list_selection_change)) {
             report.skipped.push(field.name.clone());
             continue;
         }
@@ -809,7 +814,6 @@ pub fn calculate_form_fields(
         }
         report.updated.push(field.name.clone());
     }
-    let _ = trigger;
     Ok(report)
 }
 
@@ -3225,16 +3229,20 @@ mod tests {
 
         let input = calculation_pdf(&["l"]);
         let mut document = input.document().unwrap();
-        let mut calls = 0;
+        let calls = std::cell::Cell::new(0usize);
         let mut provider = CallbackProvider::new(|request: &JsRequest<'_>| {
-            calls += 1;
+            calls.set(calls.get() + 1);
             assert_eq!(request.action, ActionKind::Calculate);
             assert_eq!(request.field_name, "l");
             Ok(JsValue::String("y".to_string()))
         });
+        // Another field's selection change does not run this list box.
+        let report = calculate_form_fields(&mut document, &mut provider, "a", true).unwrap();
+        assert_eq!(report.skipped, ["l"]);
+        assert_eq!(calls.get(), 0);
         let report = calculate_form_fields(&mut document, &mut provider, "l", true).unwrap();
         assert_eq!(report.updated, ["l"]);
-        assert_eq!(calls, 1);
+        assert_eq!(calls.get(), 1);
         let fields = torcular_content::document_form_fields(&document);
         let l = fields.iter().find(|field| field.name == "l").unwrap();
         assert_eq!(l.value.as_deref(), Some("y"));
