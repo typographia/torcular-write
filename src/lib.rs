@@ -47,6 +47,8 @@ pub enum WriteError {
     NotImplemented(&'static str),
     /// The writer refuses to invalidate a signature.
     WouldInvalidateSignature,
+    /// The input is encrypted; writing encrypted output is not supported.
+    EncryptedInput,
     /// The input is not a PDF.
     NotPdf,
     /// The input could not be parsed.
@@ -62,6 +64,10 @@ impl std::fmt::Display for WriteError {
         match self {
             Self::NotImplemented(what) => write!(f, "not implemented: {what}"),
             Self::WouldInvalidateSignature => write!(f, "would invalidate a signature"),
+            Self::EncryptedInput => write!(
+                f,
+                "encrypted input cannot be rewritten (write-time crypto is not supported)"
+            ),
             Self::NotPdf => write!(f, "not a PDF file"),
             Self::Parse(message) => write!(f, "parse failed: {message}"),
             Self::Serialize(message) => write!(f, "serialise failed: {message}"),
@@ -250,6 +256,12 @@ pub(crate) fn save_edited(
     original: Option<Document>,
     mut document: Document,
 ) -> Result<Vec<u8>, WriteError> {
+    // Decrypted or still-encrypted input is never serialised as plaintext:
+    // write-time crypto is out of scope, and a partial object graph would
+    // leak ciphertext into a file that looks unencrypted.
+    if input.was_encrypted().unwrap_or(false) {
+        return Err(WriteError::EncryptedInput);
+    }
     if let Some(original) = original {
         if original.xref_start == 0 {
             // A recovered document has no usable previous xref to point
@@ -296,6 +308,9 @@ impl PdfWriter {
     pub fn write(&self, input: &PdfFile, opts: &WriteOptions) -> Result<Vec<u8>, WriteError> {
         if input.version.is_none() {
             return Err(WriteError::NotPdf);
+        }
+        if input.was_encrypted().unwrap_or(false) {
+            return Err(WriteError::EncryptedInput);
         }
         let document = input
             .document()
@@ -3147,6 +3162,37 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, WriteError::Edit(_)));
+    }
+
+    #[test]
+    fn encrypted_input_is_never_rewritten() {
+        use torcular_syntax::lopdf::{EncryptionState, EncryptionVersion, Permissions};
+
+        let mut document = Document::load_mem(&sample_pdf()).unwrap();
+        document.trailer.set(
+            "ID",
+            vec![
+                Object::string_literal(b"0123456789abcdef".to_vec()),
+                Object::string_literal(b"0123456789abcdef".to_vec()),
+            ],
+        );
+        let state = EncryptionState::try_from(EncryptionVersion::V2 {
+            document: &document,
+            owner_password: "owner",
+            user_password: "secret",
+            key_length: 128,
+            permissions: Permissions::PRINTABLE,
+        })
+        .unwrap();
+        document.encrypt(&state).unwrap();
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+
+        let input = PdfFile::from_bytes(bytes);
+        let err = PdfWriter
+            .write(&input, &WriteOptions::default())
+            .unwrap_err();
+        assert!(matches!(err, WriteError::EncryptedInput), "{err:?}");
     }
 
     #[test]
