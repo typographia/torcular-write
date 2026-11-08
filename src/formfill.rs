@@ -20,9 +20,30 @@ pub struct FieldValue {
     pub value: String,
 }
 
+/// What one calculation-order run did.  The `/V` entries are already written
+/// back into the document.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CalculationReport {
+    /// Fields visited in `/CO` order, whether or not they had a calculate
+    /// action.
+    pub order: Vec<String>,
+    /// Fields whose calculated value was accepted by validate and written.
+    pub updated: Vec<String>,
+    /// Fields whose validate action rejected the calculated value; their
+    /// stored `/V` is unchanged.
+    pub rejected: Vec<String>,
+    /// Targets skipped because only text and combo boxes calculate (list
+    /// boxes run on a selection change).
+    pub skipped: Vec<String>,
+}
+
 /// Creates a filled document: every named text field gets `/V` set and a
 /// regenerated widget appearance.  With `flatten`, the widget appearances are
 /// composited into the page content and the widget annotations are removed.
+///
+/// When the AcroForm sets `/NeedAppearances`, every widget is re-baked from
+/// the stored value first and the flag is cleared
+/// (`EPDF_FORM_REPAIR_BAKE_APPEARANCES`, fpdfsdk/epdf_form.cpp:2090-2158).
 pub fn write_with_filled_form(
     input: &PdfFile,
     assignments: &[FieldValue],
@@ -44,6 +65,9 @@ pub fn write_with_filled_form(
         fill_text_field(&mut document, &assignment.name, &assignment.value)
             .map_err(crate::WriteError::Edit)?;
     }
+    // Stale appearances written by another producer are replaced, not
+    // trusted; the flag is cleared only when every widget could be baked.
+    bake_form_appearances(&mut document).map_err(crate::WriteError::Edit)?;
     if flatten {
         flatten_fields(&mut document).map_err(crate::WriteError::Edit)?;
     }
@@ -51,18 +75,18 @@ pub fn write_with_filled_form(
 }
 
 /// Fills a choice (`/Ch`) field: the value must match one of the `/Opt`
-/// entries (export values); sets `/V` and regenerates the widget appearance
-/// showing the selected text.
+/// export values; sets `/V` and `/I` together and regenerates the widget
+/// appearance showing the display label.
 fn fill_choice_field(
     document: &mut Document,
     field_id: ObjectId,
     value: &str,
 ) -> Result<ObjectId, String> {
-    let (options, widgets) = {
+    let (options, flags, top_index, widgets) = {
         let dict = document
             .get_dictionary(field_id)
             .map_err(|error| format!("field: {error}"))?;
-        let options: Vec<String> = dict
+        let options: Vec<(String, String)> = dict
             .get_deref(b"Opt", document)
             .ok()
             .and_then(|value| value.as_array().ok())
@@ -71,23 +95,56 @@ fn fill_choice_field(
                     .iter()
                     .map(|item| match item {
                         Object::String(bytes, _) => {
-                            torcular_content::metadata::decode_pdf_string(bytes)
+                            let text = torcular_content::metadata::decode_pdf_string(bytes);
+                            (text.clone(), text)
                         }
-                        Object::Name(name) => String::from_utf8_lossy(name).into_owned(),
-                        Object::Array(pair) => pair
-                            .first()
-                            .and_then(|export| match export {
-                                Object::String(bytes, _) => {
-                                    Some(torcular_content::metadata::decode_pdf_string(bytes))
-                                }
-                                _ => None,
-                            })
-                            .unwrap_or_default(),
-                        _ => String::new(),
+                        Object::Name(name) => {
+                            let text = String::from_utf8_lossy(name).into_owned();
+                            (text.clone(), text)
+                        }
+                        Object::Array(pair) => {
+                            let export = pair
+                                .first()
+                                .and_then(|value| match value {
+                                    Object::String(bytes, _) => {
+                                        Some(torcular_content::metadata::decode_pdf_string(bytes))
+                                    }
+                                    Object::Name(name) => {
+                                        Some(String::from_utf8_lossy(name).into_owned())
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or_default();
+                            let display = pair
+                                .get(1)
+                                .and_then(|value| match value {
+                                    Object::String(bytes, _) => {
+                                        Some(torcular_content::metadata::decode_pdf_string(bytes))
+                                    }
+                                    Object::Name(name) => {
+                                        Some(String::from_utf8_lossy(name).into_owned())
+                                    }
+                                    _ => None,
+                                })
+                                .unwrap_or_else(|| export.clone());
+                            (export, display)
+                        }
+                        _ => (String::new(), String::new()),
                     })
                     .collect()
             })
             .unwrap_or_default();
+        let flags = dict
+            .get(b"Ff")
+            .ok()
+            .and_then(|value| value.as_i64().ok())
+            .unwrap_or(0) as u32;
+        let top_index = dict
+            .get(b"TI")
+            .ok()
+            .and_then(|value| value.as_i64().ok())
+            .filter(|value| *value >= 0)
+            .unwrap_or(0) as usize;
         let mut widgets = Vec::new();
         if let Some(kids) = dict
             .get(b"Kids")
@@ -103,36 +160,53 @@ fn fill_choice_field(
         if widgets.is_empty() {
             widgets.push(field_id);
         }
-        (options, widgets)
+        (options, flags, top_index, widgets)
     };
-    if let Some(matched) = options.iter().find(|option| option == &value) {
-        let matched = matched.clone();
-        let widget_list = widgets.clone();
-        {
-            let field_dict = document
-                .get_dictionary_mut(field_id)
-                .map_err(|error| format!("field: {error}"))?;
-            field_dict.set(
-                "V",
-                Object::String(matched.as_bytes().to_vec(), StringFormat::Literal),
-            );
-        }
-        let da = field_default_appearance(document, field_id, &widget_list);
-        for widget_id in &widget_list {
-            generate_widget_appearance(
-                document,
-                field_id,
-                *widget_id,
-                &widget_list,
-                &matched,
-                &da,
-            )?;
-        }
-        return Ok(field_id);
+    let Some(index) = options.iter().position(|(export, _)| export == value) else {
+        return Err(format!(
+            "value {value:?} is not one of the field options: {:?}",
+            options
+                .iter()
+                .map(|(export, _)| export.as_str())
+                .collect::<Vec<_>>()
+        ));
+    };
+    let export = options[index].0.clone();
+    let display = options[index].1.clone();
+    {
+        let field_dict = document
+            .get_dictionary_mut(field_id)
+            .map_err(|error| format!("field: {error}"))?;
+        field_dict.set(
+            "V",
+            Object::String(export.as_bytes().to_vec(), StringFormat::Literal),
+        );
+        // `/I` is zero-based into `/Opt` and is written with `/V`.
+        field_dict.set("I", Object::Array(vec![Object::Integer(index as i64)]));
     }
-    Err(format!(
-        "value {value:?} is not one of the field options: {options:?}"
-    ))
+    let da = field_default_appearance(document, field_id, &widgets);
+    let combo = flags & (1 << 17) != 0;
+    let labels = options
+        .iter()
+        .map(|(_, display)| display.clone())
+        .collect::<Vec<_>>();
+    for widget_id in &widgets {
+        generate_widget_appearance(
+            document,
+            field_id,
+            *widget_id,
+            &widgets,
+            &display,
+            da.as_deref(),
+            Some(ChoiceAppearance {
+                combo,
+                labels: &labels,
+                selected: &[index],
+                top_index,
+            }),
+        )?;
+    }
+    Ok(field_id)
 }
 
 /// Fills a button (`/Btn`) field — checkbox/radio: `value` is the on-state
@@ -273,7 +347,6 @@ pub fn fill_text_field(
     if inherited_read_only(document, field_id) {
         return Err(format!("field {name:?} is read-only"));
     }
-    let da = field_default_appearance(document, field_id, &widget_ids);
     let field_type = document
         .get_dictionary(field_id)
         .ok()
@@ -286,8 +359,18 @@ pub fn fill_text_field(
     if field_type.as_deref() == Some(b"Btn") {
         return fill_button_field(document, field_id, widget_ids, value);
     }
-    // The value: ASCII stays a literal string; anything else becomes a
-    // UTF-16BE hex string with the BOM so viewers decode it correctly.
+    write_text_value(document, field_id, &widget_ids, value)?;
+    Ok(field_id)
+}
+
+/// Stores `/V` (ASCII literal, otherwise UTF-16BE with a BOM) and regenerates
+/// the widget appearances for a text field.
+fn write_text_value(
+    document: &mut Document,
+    field_id: ObjectId,
+    widget_ids: &[ObjectId],
+    value: &str,
+) -> Result<(), String> {
     let ascii = value.chars().all(|ch| (32..=126).contains(&(ch as u8)));
     let value_object = if ascii {
         Object::String(value.as_bytes().to_vec(), StringFormat::Literal)
@@ -302,12 +385,661 @@ pub fn fill_text_field(
         let field = document
             .get_dictionary_mut(field_id)
             .map_err(|error| format!("field object: {error}"))?;
-        field.set("V", value_object.clone());
+        field.set("V", value_object);
     }
-    for widget_id in &widget_ids {
-        generate_widget_appearance(document, field_id, *widget_id, &widget_ids, value, &da)?;
+    let da = field_default_appearance(document, field_id, widget_ids);
+    for widget_id in widget_ids {
+        generate_widget_appearance(
+            document,
+            field_id,
+            *widget_id,
+            widget_ids,
+            value,
+            da.as_deref(),
+            None,
+        )?;
     }
-    Ok(field_id)
+    Ok(())
+}
+
+/// One terminal field with widget controls, collected for a re-bake.
+struct AppearanceTarget {
+    field_id: ObjectId,
+    widgets: Vec<ObjectId>,
+    field_type: Vec<u8>,
+    value: Option<String>,
+    labels: Vec<String>,
+    selected: Vec<usize>,
+    top_index: usize,
+    combo: bool,
+}
+
+/// Regenerates every widget appearance when the AcroForm sets
+/// `/NeedAppearances`, then clears the flag.  The stored `/AP` may not match
+/// `/V`; the regenerated stream is generated from the value and the merged
+/// `/DA` + `/DR`.  If any widget cannot be encoded the flag stays set
+/// (pdfium `EPDF_FORM_REPAIR_BAKE_APPEARANCES`, fpdfsdk/epdf_form.cpp:2090-2158).
+pub fn bake_form_appearances(document: &mut Document) -> Result<usize, String> {
+    if !torcular_content::forms::document_needs_appearances(document) {
+        return Ok(0);
+    }
+    // Clear first: `defer_appearance` sets it again when a widget cannot be
+    // baked, so the final state distinguishes "all baked" from "deferred".
+    set_need_appearances(document, false);
+    let targets = collect_appearance_targets(document);
+    let mut baked = 0usize;
+    for target in targets {
+        let da = field_default_appearance(document, target.field_id, &target.widgets);
+        for widget_id in target.widgets {
+            let generated = match target.field_type.as_slice() {
+                b"Tx" => generate_widget_appearance(
+                    document,
+                    target.field_id,
+                    widget_id,
+                    &[widget_id],
+                    target.value.as_deref().unwrap_or(""),
+                    da.as_deref(),
+                    None,
+                )?,
+                b"Ch" => {
+                    let selected = target.selected.clone();
+                    let display = selected
+                        .first()
+                        .and_then(|index| target.labels.get(*index))
+                        .cloned()
+                        .or_else(|| target.value.clone())
+                        .unwrap_or_default();
+                    generate_widget_appearance(
+                        document,
+                        target.field_id,
+                        widget_id,
+                        &[widget_id],
+                        &display,
+                        da.as_deref(),
+                        Some(ChoiceAppearance {
+                            combo: target.combo,
+                            labels: &target.labels,
+                            selected: &selected,
+                            top_index: target.top_index,
+                        }),
+                    )?
+                }
+                // Button appearances are state streams toggled through /AS;
+                // a generated text appearance would be wrong.
+                _ => false,
+            };
+            if generated {
+                baked += 1;
+            }
+        }
+    }
+    Ok(baked)
+}
+
+fn collect_appearance_targets(document: &Document) -> Vec<AppearanceTarget> {
+    let mut targets = Vec::new();
+    let Some(acroform) = document.catalog().ok().and_then(|catalog| {
+        catalog
+            .get_deref(b"AcroForm", document)
+            .ok()
+            .and_then(|object| object.as_dict().ok())
+    }) else {
+        return targets;
+    };
+    let fields = acroform
+        .get_deref(b"Fields", document)
+        .ok()
+        .and_then(|object| object.as_array().ok())
+        .map(|fields| fields.to_vec())
+        .unwrap_or_default();
+    collect_targets_in(document, &fields, 0, &mut targets);
+    targets
+}
+
+fn collect_targets_in(
+    document: &Document,
+    fields: &[Object],
+    depth: usize,
+    targets: &mut Vec<AppearanceTarget>,
+) {
+    if depth > 32 {
+        return;
+    }
+    for field in fields {
+        let Object::Reference(id) = field else {
+            continue;
+        };
+        let Ok(dict) = document.get_dictionary(*id) else {
+            continue;
+        };
+        let field_type = inherited_name(document, *id, b"FT");
+        let is_widget = dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Widget");
+        let current_is_field = field_type.is_some() || is_widget;
+        let mut widgets = Vec::new();
+        let mut child_fields = Vec::new();
+        if let Ok(kids) = dict.get_deref(b"Kids", document).and_then(Object::as_array) {
+            for kid in kids {
+                let Object::Reference(kid_id) = kid else {
+                    continue;
+                };
+                let kid_is_widget = document
+                    .get_dictionary(*kid_id)
+                    .ok()
+                    .and_then(|dict| dict.get(b"Subtype").and_then(Object::as_name).ok())
+                    .map(|name| name == b"Widget")
+                    .unwrap_or(false);
+                if current_is_field && kid_is_widget {
+                    widgets.push(*kid_id);
+                } else {
+                    child_fields.push(kid.clone());
+                }
+            }
+        }
+        if widgets.is_empty() && current_is_field && is_widget {
+            widgets.push(*id);
+        }
+        if current_is_field && !widgets.is_empty() {
+            let flags = inherited_i64(document, *id, b"Ff").unwrap_or(0) as u32;
+            let labels = inherited_choice_labels(document, *id);
+            let selected = choice_selected_indices(document, *id, labels.len());
+            let value = inherited_field_string(document, *id, b"V")
+                .or_else(|| inherited_field_string(document, *id, b"DV"));
+            targets.push(AppearanceTarget {
+                field_id: *id,
+                widgets,
+                field_type: field_type.unwrap_or_default(),
+                value,
+                labels,
+                selected,
+                top_index: dict
+                    .get(b"TI")
+                    .ok()
+                    .and_then(|object| object.as_i64().ok())
+                    .filter(|value| *value >= 0)
+                    .unwrap_or(0) as usize,
+                combo: flags & (1 << 17) != 0,
+            });
+        }
+        if !child_fields.is_empty() {
+            collect_targets_in(document, &child_fields, depth + 1, targets);
+        }
+    }
+}
+
+/// Nearest `/FT` on the field or its `/Parent` chain.
+fn inherited_name(document: &Document, field_id: ObjectId, key: &[u8]) -> Option<Vec<u8>> {
+    let mut current = Some(field_id);
+    for _ in 0..32 {
+        let id = current?;
+        let dict = document.get_dictionary(id).ok()?;
+        if let Ok(name) = dict.get(key).and_then(Object::as_name) {
+            return Some(name.to_vec());
+        }
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|parent| parent.as_reference().ok());
+    }
+    None
+}
+
+fn inherited_i64(document: &Document, field_id: ObjectId, key: &[u8]) -> Option<i64> {
+    let mut current = Some(field_id);
+    for _ in 0..32 {
+        let id = current?;
+        let dict = document.get_dictionary(id).ok()?;
+        if let Ok(value) = dict.get(key).and_then(Object::as_i64) {
+            return Some(value);
+        }
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|parent| parent.as_reference().ok());
+    }
+    None
+}
+
+fn inherited_field_string(document: &Document, field_id: ObjectId, key: &[u8]) -> Option<String> {
+    let mut current = Some(field_id);
+    for _ in 0..32 {
+        let id = current?;
+        let dict = document.get_dictionary(id).ok()?;
+        if let Some(value) = field_object_string(document, dict.get(key).ok()) {
+            return Some(value);
+        }
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|parent| parent.as_reference().ok());
+    }
+    None
+}
+
+fn field_object_string(document: &Document, object: Option<&Object>) -> Option<String> {
+    match object? {
+        Object::String(bytes, _) => Some(torcular_content::metadata::decode_pdf_string(bytes)),
+        Object::Name(name) => Some(String::from_utf8_lossy(name).into_owned()),
+        Object::Array(values) => {
+            let text = values
+                .iter()
+                .filter_map(|value| field_object_string(document, Some(value)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            (!text.is_empty()).then_some(text)
+        }
+        Object::Reference(id) => field_object_string(document, document.get_object(*id).ok()),
+        Object::Integer(value) => Some(value.to_string()),
+        Object::Real(value) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+fn inherited_choice_labels(document: &Document, field_id: ObjectId) -> Vec<String> {
+    let mut current = Some(field_id);
+    for _ in 0..32 {
+        let Some(id) = current else {
+            break;
+        };
+        let Ok(dict) = document.get_dictionary(id) else {
+            break;
+        };
+        if let Ok(options) = dict.get_deref(b"Opt", document).and_then(Object::as_array) {
+            return options
+                .iter()
+                .map(|option| match option {
+                    Object::Array(pair) => pair
+                        .get(1)
+                        .and_then(|value| match value {
+                            Object::String(bytes, _) => {
+                                Some(torcular_content::metadata::decode_pdf_string(bytes))
+                            }
+                            Object::Name(name) => Some(String::from_utf8_lossy(name).into_owned()),
+                            _ => None,
+                        })
+                        .unwrap_or_default(),
+                    Object::String(bytes, _) => {
+                        torcular_content::metadata::decode_pdf_string(bytes)
+                    }
+                    Object::Name(name) => String::from_utf8_lossy(name).into_owned(),
+                    _ => String::new(),
+                })
+                .collect();
+        }
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|parent| parent.as_reference().ok());
+    }
+    Vec::new()
+}
+
+fn choice_selected_indices(document: &Document, field_id: ObjectId, count: usize) -> Vec<usize> {
+    let mut current = Some(field_id);
+    for _ in 0..32 {
+        let Some(id) = current else {
+            break;
+        };
+        let Ok(dict) = document.get_dictionary(id) else {
+            break;
+        };
+        if let Ok(object) = dict.get_deref(b"I", document) {
+            let raw: Vec<i64> = match object {
+                Object::Array(values) => values
+                    .iter()
+                    .filter_map(|value| value.as_i64().ok())
+                    .collect(),
+                other => other.as_i64().ok().into_iter().collect(),
+            };
+            return raw
+                .into_iter()
+                .filter(|index| *index >= 0 && (*index as usize) < count)
+                .map(|index| index as usize)
+                .collect();
+        }
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|parent| parent.as_reference().ok());
+    }
+    Vec::new()
+}
+
+/// Runs the AcroForm `/CO` calculation order after a value change.
+///
+/// Every target runs in array order; only text fields and combo boxes
+/// calculate (a list box only on a selection change).  Each accepted
+/// calculation is followed by validate and then format.  A rejected validate
+/// restores the value that was stored before the calculation
+/// (pdfium fpdfsdk/cpdfsdk_interactiveform.cpp:261-313; pdf.js
+/// scripting_api/event.js:313-366).
+pub fn calculate_form_fields(
+    document: &mut Document,
+    provider: &mut dyn torcular_js::JsProvider,
+    trigger: &str,
+    selection_changed: bool,
+) -> Result<CalculationReport, String> {
+    let fields = torcular_content::document_form_fields(document);
+    let info = torcular_content::forms::document_form_info(document);
+    let mut report = CalculationReport::default();
+    if info.calculation_order.is_empty() {
+        return Ok(report);
+    }
+    for field_id in info.calculation_order {
+        let Some(field) = fields
+            .iter()
+            .find(|field| field.object_id == Some(field_id))
+        else {
+            continue;
+        };
+        report.order.push(field.name.clone());
+        let is_text = field.field_type == torcular_content::FieldType::Text;
+        let is_combo =
+            field.field_type == torcular_content::FieldType::Choice && field.choice_is_combo;
+        let is_list =
+            field.field_type == torcular_content::FieldType::Choice && !field.choice_is_combo;
+        if !(is_text || is_combo || (is_list && selection_changed)) {
+            report.skipped.push(field.name.clone());
+            continue;
+        }
+        let Some(script) = field.actions.calculate.as_deref() else {
+            report.skipped.push(field.name.clone());
+            continue;
+        };
+        let widget_ids = field_widget_ids(document, field_id);
+        let saved = field.value.clone().unwrap_or_default();
+        let event = calculation_event(field, &saved);
+        let entries = calculation_entries(&fields);
+        let calculated = torcular_js::run_action(
+            provider,
+            torcular_js::ActionKind::Calculate,
+            &event,
+            script,
+            &entries,
+        )
+        .map_err(|error| format!("calculate {}: {error}", field.name))?;
+        if !calculated.accepted {
+            report.skipped.push(field.name.clone());
+            continue;
+        }
+        let mut value = saved.clone();
+        if let Some(result) = calculated.value_string() {
+            value = result;
+            write_calculated_value(document, field, field_id, &widget_ids, &value)?;
+        }
+        let mut validate_rejected = false;
+        if let Some(validate) = field.actions.validate.as_deref() {
+            let event = calculation_event(field, &value);
+            let outcome = torcular_js::run_action(
+                provider,
+                torcular_js::ActionKind::Validate,
+                &event,
+                validate,
+                &calculation_entries(&fields),
+            )
+            .map_err(|error| format!("validate {}: {error}", field.name))?;
+            if !outcome.accepted {
+                validate_rejected = true;
+            }
+        }
+        if validate_rejected {
+            // Rejected validate leaves /V unchanged at the pre-calculation
+            // value (and its appearance follows it).
+            if value != saved {
+                write_calculated_value(document, field, field_id, &widget_ids, &saved)?;
+            }
+            report.rejected.push(field.name.clone());
+            continue;
+        }
+        if let Some(format) = field.actions.format.as_deref() {
+            let event = calculation_event(field, &value);
+            let formatted = torcular_js::run_action(
+                provider,
+                torcular_js::ActionKind::Format,
+                &event,
+                format,
+                &calculation_entries(&fields),
+            )
+            .map_err(|error| format!("format {}: {error}", field.name))?;
+            // Formatting changes the painted text, not the stored /V.
+            if let Some(display) = formatted.value_string() {
+                if display != value {
+                    regenerate_display(document, field_id, &widget_ids, &display)?;
+                }
+            }
+        }
+        report.updated.push(field.name.clone());
+    }
+    let _ = trigger;
+    Ok(report)
+}
+
+/// Stores a calculated choice value: `/V` and `/I` are written together for
+/// a matching export value; an editable combo box stores the text as-is.
+fn write_choice_value(
+    document: &mut Document,
+    field_id: ObjectId,
+    widget_ids: &[ObjectId],
+    value: &str,
+) -> Result<(), String> {
+    let (options, flags, top_index) = {
+        let dict = document
+            .get_dictionary(field_id)
+            .map_err(|error| format!("field: {error}"))?;
+        let mut options = Vec::new();
+        if let Ok(array) = dict.get_deref(b"Opt", document).and_then(Object::as_array) {
+            for option in array {
+                match option {
+                    Object::String(bytes, _) => {
+                        let text = torcular_content::metadata::decode_pdf_string(bytes);
+                        options.push((text.clone(), text));
+                    }
+                    Object::Name(name) => {
+                        let text = String::from_utf8_lossy(name).into_owned();
+                        options.push((text.clone(), text));
+                    }
+                    Object::Array(pair) => {
+                        let export = pair
+                            .first()
+                            .and_then(|value| match value {
+                                Object::String(bytes, _) => {
+                                    Some(torcular_content::metadata::decode_pdf_string(bytes))
+                                }
+                                Object::Name(name) => {
+                                    Some(String::from_utf8_lossy(name).into_owned())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_default();
+                        let display = pair
+                            .get(1)
+                            .and_then(|value| match value {
+                                Object::String(bytes, _) => {
+                                    Some(torcular_content::metadata::decode_pdf_string(bytes))
+                                }
+                                Object::Name(name) => {
+                                    Some(String::from_utf8_lossy(name).into_owned())
+                                }
+                                _ => None,
+                            })
+                            .unwrap_or_else(|| export.clone());
+                        options.push((export, display));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let flags = dict
+            .get(b"Ff")
+            .ok()
+            .and_then(|value| value.as_i64().ok())
+            .unwrap_or(0) as u32;
+        let top_index = dict
+            .get(b"TI")
+            .ok()
+            .and_then(|value| value.as_i64().ok())
+            .filter(|value| *value >= 0)
+            .unwrap_or(0) as usize;
+        (options, flags, top_index)
+    };
+    let Some(index) = options.iter().position(|(export, _)| export == value) else {
+        // Editable combo boxes accept text outside /Opt; list boxes do not,
+        // but the caller already checked the field is a calculate target.
+        return write_text_value(document, field_id, widget_ids, value);
+    };
+    let export = options[index].0.clone();
+    let display = options[index].1.clone();
+    {
+        let field = document
+            .get_dictionary_mut(field_id)
+            .map_err(|error| format!("field: {error}"))?;
+        field.set(
+            "V",
+            Object::String(export.as_bytes().to_vec(), StringFormat::Literal),
+        );
+        field.set("I", Object::Array(vec![Object::Integer(index as i64)]));
+    }
+    let labels = options
+        .iter()
+        .map(|(_, display)| display.clone())
+        .collect::<Vec<_>>();
+    let da = field_default_appearance(document, field_id, widget_ids);
+    for widget_id in widget_ids {
+        generate_widget_appearance(
+            document,
+            field_id,
+            *widget_id,
+            widget_ids,
+            &display,
+            da.as_deref(),
+            Some(ChoiceAppearance {
+                combo: flags & (1 << 17) != 0,
+                labels: &labels,
+                selected: &[index],
+                top_index,
+            }),
+        )?;
+    }
+    Ok(())
+}
+
+fn write_calculated_value(
+    document: &mut Document,
+    field: &torcular_content::FormField,
+    field_id: ObjectId,
+    widget_ids: &[ObjectId],
+    value: &str,
+) -> Result<(), String> {
+    if field.field_type == torcular_content::FieldType::Choice {
+        write_choice_value(document, field_id, widget_ids, value)
+    } else {
+        write_text_value(document, field_id, widget_ids, value)
+    }
+}
+
+fn calculation_event(field: &torcular_content::FormField, value: &str) -> torcular_js::FieldEvent {
+    let field_type = match field.field_type {
+        torcular_content::FieldType::Text => "text",
+        torcular_content::FieldType::Button => "button",
+        torcular_content::FieldType::Choice if field.choice_is_combo => "combobox",
+        torcular_content::FieldType::Choice => "listbox",
+        torcular_content::FieldType::Signature => "signature",
+        torcular_content::FieldType::Unknown => "unknown",
+    };
+    let mut event = torcular_js::FieldEvent::new(
+        field.name.clone(),
+        torcular_js::JsValue::String(value.to_string()),
+    )
+    .with_target(field.name.clone());
+    event.field_type = field_type.to_string();
+    event
+}
+
+fn calculation_entries(fields: &[torcular_content::FormField]) -> Vec<torcular_js::FieldEntry> {
+    fields
+        .iter()
+        .filter(|field| !field.is_push_button())
+        .map(|field| {
+            // Per-type contribution: list boxes supply one selection, buttons
+            // their checked export value, text/combo boxes `/V`
+            // (pdf.js scripting_api/aform.js:360-392).
+            let value = if field.is_list_box() {
+                field
+                    .selected_indices
+                    .first()
+                    .and_then(|index| field.options.get(*index))
+                    .cloned()
+                    .or_else(|| field.value.clone())
+            } else {
+                field.value.clone()
+            };
+            let kind = match field.field_type {
+                torcular_content::FieldType::Text => torcular_js::FieldKind::Text,
+                torcular_content::FieldType::Button if field.is_push_button() => {
+                    torcular_js::FieldKind::PushButton
+                }
+                torcular_content::FieldType::Button => torcular_js::FieldKind::Button,
+                torcular_content::FieldType::Choice if field.choice_is_combo => {
+                    torcular_js::FieldKind::ComboBox
+                }
+                torcular_content::FieldType::Choice => torcular_js::FieldKind::ListBox,
+                torcular_content::FieldType::Signature => torcular_js::FieldKind::Signature,
+                torcular_content::FieldType::Unknown => torcular_js::FieldKind::Unknown,
+            };
+            torcular_js::FieldEntry::new(
+                field.name.clone(),
+                torcular_js::JsValue::String(value.unwrap_or_default()),
+            )
+            .with_kind(kind)
+        })
+        .collect()
+}
+
+fn field_widget_ids(document: &Document, field_id: ObjectId) -> Vec<ObjectId> {
+    let Ok(dict) = document.get_dictionary(field_id) else {
+        return Vec::new();
+    };
+    let mut widgets = Vec::new();
+    if let Ok(kids) = dict.get_deref(b"Kids", document).and_then(Object::as_array) {
+        for kid in kids {
+            if let Object::Reference(id) = kid {
+                if document
+                    .get_dictionary(*id)
+                    .ok()
+                    .and_then(|dict| dict.get(b"Subtype").and_then(Object::as_name).ok())
+                    .is_some_and(|name| name == b"Widget")
+                {
+                    widgets.push(*id);
+                }
+            }
+        }
+    }
+    if widgets.is_empty() && dict.get(b"Subtype").and_then(Object::as_name).ok() == Some(b"Widget")
+    {
+        widgets.push(field_id);
+    }
+    widgets
+}
+
+/// Paints formatted text without changing `/V`.
+fn regenerate_display(
+    document: &mut Document,
+    field_id: ObjectId,
+    widget_ids: &[ObjectId],
+    display: &str,
+) -> Result<(), String> {
+    let da = field_default_appearance(document, field_id, widget_ids);
+    for widget_id in widget_ids {
+        generate_widget_appearance(
+            document,
+            field_id,
+            *widget_id,
+            widget_ids,
+            display,
+            da.as_deref(),
+            None,
+        )?;
+    }
+    Ok(())
 }
 
 /// Composites every widget appearance into its page content and removes the
@@ -520,14 +1252,15 @@ fn current_id(document: &Document, dict: &Dictionary) -> ObjectId {
 // appearance generation
 // ---------------------------------------------------------------------------
 
-/// `/DA` resolution: widget, then the field `/Parent` chain, then AcroForm,
-/// then a Helvetica fallback (pdfium cpdf_formcontrol.cpp:193-204,
+/// `/DA` resolution: widget, then the field `/Parent` chain, then AcroForm.
+/// An absent `/DA` returns `None`: the writer sets `/NeedAppearances` instead
+/// of inventing a Helvetica (pdfium cpdf_formcontrol.cpp:193-204,
 /// cpdf_formcontrol.cpp:213-270; pdf.js annotation.js:972-982).
 fn field_default_appearance(
     document: &Document,
     field_id: ObjectId,
     widgets: &[ObjectId],
-) -> String {
+) -> Option<String> {
     let text = |dict: &Dictionary| match dict.get(b"DA").ok()? {
         Object::String(bytes, _) => Some(String::from_utf8_lossy(bytes).into_owned()),
         _ => None,
@@ -535,7 +1268,7 @@ fn field_default_appearance(
     for widget_id in widgets {
         if let Ok(dict) = document.get_dictionary(*widget_id) {
             if let Some(da) = text(dict) {
-                return da;
+                return Some(da);
             }
         }
     }
@@ -545,7 +1278,7 @@ fn field_default_appearance(
             break;
         };
         if let Some(da) = text(dict) {
-            return da;
+            return Some(da);
         }
         current = dict
             .get(b"Parent")
@@ -561,11 +1294,66 @@ fn field_default_appearance(
         };
         if let Some(acroform) = acroform {
             if let Some(da) = text(acroform) {
-                return da;
+                return Some(da);
             }
         }
     }
-    "/Helv 12 Tf 0 g".to_string()
+    None
+}
+
+/// Sets or removes the AcroForm `/NeedAppearances` flag.  A reader that sees
+/// the flag must regenerate appearances from the value; a writer sets it when
+/// it cannot encode a correct appearance.
+fn set_need_appearances(document: &mut Document, value: bool) {
+    let acroform_id = document.catalog().ok().and_then(|catalog| {
+        catalog
+            .get(b"AcroForm")
+            .ok()
+            .and_then(|object| object.as_reference().ok())
+    });
+    if let Some(id) = acroform_id {
+        if let Ok(dict) = document.get_dictionary_mut(id) {
+            if value {
+                dict.set("NeedAppearances", Object::Boolean(true));
+            } else {
+                dict.remove(b"NeedAppearances");
+            }
+        }
+        return;
+    }
+    if let Ok(catalog) = document.catalog_mut() {
+        if let Ok(Object::Dictionary(dict)) = catalog.get_mut(b"AcroForm") {
+            if value {
+                dict.set("NeedAppearances", Object::Boolean(true));
+            } else {
+                dict.remove(b"NeedAppearances");
+            }
+        }
+    }
+}
+
+/// A value the writer cannot encode into a simple-font appearance: set the
+/// flag rather than emitting a wrong `/AP`.
+fn defer_appearance(document: &mut Document) -> Result<bool, String> {
+    set_need_appearances(document, true);
+    Ok(false)
+}
+
+/// True when every character can be written into the appearance's literal
+/// string in a simple font with WinAnsiEncoding.
+fn appearance_text_encodable(text: &str) -> bool {
+    text.chars()
+        .all(|ch| (' '..='~').contains(&ch) || ch == '\n' || ch == '\t')
+}
+
+/// A choice widget's list rows: display labels, selected row indices and the
+/// first visible row (`/TI`).  A combo box shows only the selected label.
+#[derive(Clone, Copy)]
+struct ChoiceAppearance<'a> {
+    combo: bool,
+    labels: &'a [String],
+    selected: &'a [usize],
+    top_index: usize,
 }
 
 /// Parses `/Helv 12 Tf 0 g` into (font resource name, size, [r g b]).
@@ -643,14 +1431,21 @@ fn field_flags(document: &Document, field_id: ObjectId, widgets: &[ObjectId]) ->
     (flags, max_len)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn generate_widget_appearance(
     document: &mut Document,
     field_id: ObjectId,
     widget_id: ObjectId,
     widgets: &[ObjectId],
     value: &str,
-    da: &str,
-) -> Result<(), String> {
+    da: Option<&str>,
+    choice: Option<ChoiceAppearance<'_>>,
+) -> Result<bool, String> {
+    let Some(da) = da else {
+        // No /DA: the appearance has to come from a viewer that honours
+        // /NeedAppearances; do not invent a face (M7/M13).
+        return defer_appearance(document);
+    };
     let (font_name, mut font_size, color) = parse_da(da);
     let (rect, da_font_ref) = {
         let dict = document
@@ -665,7 +1460,7 @@ fn generate_widget_appearance(
     let width = rect[2] - rect[0];
     let height = rect[3] - rect[1];
     if width <= 0.0 || height <= 0.0 {
-        return Ok(()); // Invisible widget: nothing to generate.
+        return Ok(false); // Invisible widget: nothing to generate.
     }
     let (flags, max_len) = field_flags(document, field_id, widgets);
     let multiline = flags & (1 << 12) != 0;
@@ -676,6 +1471,9 @@ fn generate_widget_appearance(
     } else {
         value.to_string()
     };
+    if !appearance_text_encodable(&display) {
+        return defer_appearance(document);
+    }
     if font_size <= 0.0 {
         // `/DA` with a 0 Tf size means "fit the box" (pdfium
         // cpdf_generateap.cpp:117-123; pdf.js annotation.js:2516-2525).
@@ -687,16 +1485,11 @@ fn generate_widget_appearance(
         font_size = by_height.min(by_width).clamp(1.0, 200.0);
     }
 
-    // The appearance font: the /DR resource when present, otherwise a fresh
-    // standard Helvetica.
-    let font_id = match da_font_ref {
-        Some(id) => id,
-        None => document.add_object(dictionary! {
-            "Type" => Object::Name(b"Font".to_vec()),
-            "Subtype" => Object::Name(b"Type1".to_vec()),
-            "BaseFont" => Object::Name(b"Helvetica".to_vec()),
-            "Encoding" => Object::Name(b"WinAnsiEncoding".to_vec()),
-        }),
+    // The appearance font is the resolved /DR resource.  A missing alias is
+    // not replaced by an invented Helvetica: the value is still stored and
+    // /NeedAppearances asks the viewer to generate the appearance.
+    let Some(font_id) = da_font_ref else {
+        return defer_appearance(document);
     };
 
     let mut content = String::new();
@@ -704,7 +1497,32 @@ fn generate_widget_appearance(
         "/Tx BMC\nq\n1 1 1 rg 0 0 {width:.2} {height:.2} re f\nBT\n/{font_name} {font_size:.2} Tf {} {} {} rg\n",
         color[0], color[1], color[2]
     ));
-    if comb {
+    if let Some(choice) = choice.filter(|choice| !choice.combo) {
+        // A list box paints visible rows starting at /TI and highlights the
+        // selected indices (pdfium cpdf_generateap.cpp list-box path).
+        let leading = font_size * 1.2;
+        let rows = ((height / leading).floor() as usize).max(1);
+        for (row, option_index) in (choice.top_index..choice.labels.len())
+            .take(rows)
+            .enumerate()
+        {
+            let top = height - row as f32 * leading;
+            if choice.selected.contains(&option_index) {
+                content.push_str(&format!(
+                    "0.75 0.75 0.75 rg 0 {:.2} {width:.2} {leading:.2} re f\n",
+                    top - leading
+                ));
+            }
+            let baseline = top - leading + (leading - font_size) / 2.0 + font_size * 0.2;
+            content.push_str(&format!(
+                "{} {} {} rg 1 0 0 1 2 {baseline:.2} Tm ({}) Tj\n",
+                color[0],
+                color[1],
+                color[2],
+                escape_literal(&choice.labels[option_index])
+            ));
+        }
+    } else if comb {
         // One character per equal cell (comb is valid only with /MaxLen > 0
         // and without multiline/password/file-select).
         let cells = max_len.max(1) as f32;
@@ -787,7 +1605,7 @@ fn generate_widget_appearance(
             "N" => Object::Reference(appearance_id),
         }),
     );
-    Ok(())
+    Ok(true)
 }
 
 /// The /DA font name resolved through widget/field `/DR`, AcroForm `/DR`,
@@ -959,7 +1777,16 @@ fn annotation_rect(dict: &Dictionary) -> Option<[f32; 4]> {
         .iter()
         .filter_map(|value| value.as_float().ok())
         .collect();
-    (values.len() == 4).then(|| [values[0], values[1], values[2], values[3]])
+    (values.len() == 4).then(|| {
+        // A reversed rectangle is normalized; the placement scale is always
+        // positive (pdfium fpdf_annot.cpp GetRect normalizes bounds).
+        [
+            values[0].min(values[2]),
+            values[1].min(values[3]),
+            values[0].max(values[2]),
+            values[1].max(values[3]),
+        ]
+    })
 }
 
 /// Appends the appearance form to the page content: the form XObject lands in
@@ -971,37 +1798,51 @@ fn composite_appearance(
     appearance_id: ObjectId,
     rect: [f32; 4],
 ) -> Result<(), String> {
-    let (bbox, content, resources) = {
+    let (bbox, matrix, content, resources) = {
         let stream = document
             .get_object(appearance_id)
             .and_then(Object::as_stream)
             .map_err(|error| format!("appearance: {error}"))?;
-        let bbox: Vec<f32> = stream
-            .dict
-            .get(b"BBox")
-            .ok()
-            .and_then(|value| value.as_array().ok())
-            .map(|array| {
-                array
-                    .iter()
-                    .filter_map(|value| value.as_float().ok())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let numbers = |key: &[u8]| -> Vec<f32> {
+            stream
+                .dict
+                .get(key)
+                .ok()
+                .and_then(|value| value.as_array().ok())
+                .map(|array| {
+                    array
+                        .iter()
+                        .filter_map(|value| value.as_float().ok())
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let bbox = numbers(b"BBox");
+        let matrix = numbers(b"Matrix");
         let content = stream
             .get_plain_content()
             .map_err(|error| format!("appearance: {error}"))?;
         // The appearance's own /Resources (the /DA font) travel with it.
         let resources = stream.dict.get(b"Resources").ok().cloned();
-        (bbox, content, resources)
+        (bbox, matrix, content, resources)
     };
-    let (bw, bh) = if bbox.len() == 4 {
-        ((bbox[2] - bbox[0]).max(1e-3), (bbox[3] - bbox[1]).max(1e-3))
+    // The /Matrix maps the form space into the page; placement works on the
+    // axis-aligned bounds of the transformed /BBox, so rotation and skew stay
+    // inside the form stream instead of being baked into the annotation.
+    let aabb = if bbox.len() == 4 {
+        transformed_aabb(&bbox, &matrix)
     } else {
-        (1.0, 1.0)
+        [0.0, 0.0, 1.0, 1.0]
     };
-    let sw = (rect[2] - rect[0]) / bw;
-    let sh = (rect[3] - rect[1]) / bh;
+    let aw = aabb[2] - aabb[0];
+    let ah = aabb[3] - aabb[1];
+    let (sw, sh) = if aw.abs() <= 1e-6 || ah.abs() <= 1e-6 {
+        // A degenerate box still draws, with scale 1 at the rect origin
+        // (pdfium fpdf_annot.cpp:326-360).
+        (1.0, 1.0)
+    } else {
+        ((rect[2] - rect[0]) / aw, (rect[3] - rect[1]) / ah)
+    };
     let name = format!("TorcularFlat{}", flattened_counter());
     // Register the form XObject in the page resources, carrying the
     // appearance's own font resources (the /DA font).
@@ -1010,6 +1851,15 @@ fn composite_appearance(
         "Subtype" => Object::Name(b"Form".to_vec()),
         "BBox" => bbox.iter().map(|v| (*v as f64).into()).collect::<Vec<Object>>(),
     };
+    if matrix.len() == 6 {
+        form_dict.set(
+            "Matrix",
+            matrix
+                .iter()
+                .map(|v| (*v as f64).into())
+                .collect::<Vec<Object>>(),
+        );
+    }
     if let Some(dict) = resources {
         form_dict.set("Resources", dict);
     }
@@ -1018,12 +1868,41 @@ fn composite_appearance(
         "q {:.6} 0 0 {:.6} {:.6} {:.6} cm /{name} Do Q\n",
         sw,
         sh,
-        rect[0] - bbox.first().copied().unwrap_or(0.0) * sw,
-        rect[1] - bbox.get(1).copied().unwrap_or(0.0) * sh,
+        rect[0] - aabb[0] * sw,
+        rect[1] - aabb[1] * sh,
     );
     append_to_page_content(document, page_id, draw.as_bytes())?;
     // Put the form XObject in the page resources under its name.
     register_page_xobject(document, page_id, &name, form_id)
+}
+
+/// Axis-aligned bounds of a `/BBox` transformed by a form `/Matrix`.
+fn transformed_aabb(bbox: &[f32], matrix: &[f32]) -> [f32; 4] {
+    let [a, b, c, d, e, f] = if matrix.len() == 6 {
+        [
+            matrix[0], matrix[1], matrix[2], matrix[3], matrix[4], matrix[5],
+        ]
+    } else {
+        [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+    };
+    let mut min_x = f32::MAX;
+    let mut min_y = f32::MAX;
+    let mut max_x = f32::MIN;
+    let mut max_y = f32::MIN;
+    for (x, y) in [
+        (bbox[0], bbox[1]),
+        (bbox[2], bbox[1]),
+        (bbox[0], bbox[3]),
+        (bbox[2], bbox[3]),
+    ] {
+        let tx = a * x + c * y + e;
+        let ty = b * x + d * y + f;
+        min_x = min_x.min(tx);
+        min_y = min_y.min(ty);
+        max_x = max_x.max(tx);
+        max_y = max_y.max(ty);
+    }
+    [min_x, min_y, max_x, max_y]
 }
 
 fn flattened_counter() -> usize {
@@ -1390,11 +2269,21 @@ mod tests {
                 },
             }),
         );
+        let font_id = doc.add_object(dictionary! {
+            "Type" => Object::Name(b"Font".to_vec()),
+            "Subtype" => Object::Name(b"Type1".to_vec()),
+            "BaseFont" => Object::Name(b"Helvetica".to_vec()),
+        });
+        let dr_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "Helv" => Object::Reference(font_id) },
+        });
         let acroform_id = doc.add_object(dictionary! {
             "Fields" => vec![
                 Object::Reference(choice_id),
                 Object::Reference(checkbox_id),
             ],
+            "DA" => Object::String(b"/Helv 10 Tf 0 g".to_vec(), StringFormat::Literal),
+            "DR" => Object::Reference(dr_id),
         });
         doc.objects.insert(
             page_id,
@@ -1506,22 +2395,7 @@ mod tests {
             .into_iter()
             .find(|field| field.name == field_name)
             .expect("field");
-        let fields = document
-            .catalog()
-            .unwrap()
-            .get_deref(b"AcroForm", document)
-            .unwrap()
-            .as_dict()
-            .unwrap()
-            .get_deref(b"Fields", document)
-            .unwrap()
-            .as_array()
-            .unwrap()
-            .clone();
-        let _ = field;
-        let Object::Reference(field_id) = fields[0] else {
-            panic!("field ref");
-        };
+        let field_id = field.object_id.expect("indirect field");
         let field = document.get_dictionary(field_id).unwrap();
         let Object::Dictionary(ap) = field.get(b"AP").unwrap() else {
             panic!("AP dict");
@@ -2037,5 +2911,412 @@ mod tests {
         let reparsed = PdfFile::from_bytes(output).document().unwrap();
         let fields = torcular_content::document_form_fields(&reparsed);
         assert_eq!(fields[0].value.as_deref(), Some("v"));
+    }
+
+    #[test]
+    fn need_appearances_rebakes_stale_appearances_and_clears_the_flag() {
+        let input = acroform_pdf();
+        let mut document = input.document().unwrap();
+        set_need_appearances(&mut document, true);
+        let (field_id, _) = find_fillable_field(&document, "name").unwrap();
+        document.get_dictionary_mut(field_id).unwrap().set(
+            "V",
+            Object::String(b"stale value".to_vec(), StringFormat::Literal),
+        );
+
+        assert!(torcular_content::forms::document_needs_appearances(
+            &document
+        ));
+        assert_eq!(bake_form_appearances(&mut document).unwrap(), 1);
+        let content = appearance_content(&document, "name");
+        assert!(content.contains("stale value"), "{content}");
+        // All widgets baked: the flag is cleared.
+        assert!(!torcular_content::forms::document_needs_appearances(
+            &document
+        ));
+    }
+
+    #[test]
+    fn unencodable_value_defers_with_need_appearances() {
+        let input = acroform_pdf();
+        let mut document = input.document().unwrap();
+        fill_text_field(&mut document, "name", "café").unwrap();
+        // The UTF-16 /V is stored but no appearance is invented.
+        let fields = torcular_content::document_form_fields(&document);
+        assert_eq!(fields[0].value.as_deref(), Some("café"));
+        assert!(torcular_content::forms::document_needs_appearances(
+            &document
+        ));
+        let (field_id, _) = find_fillable_field(&document, "name").unwrap();
+        assert!(document
+            .get_dictionary(field_id)
+            .unwrap()
+            .get(b"AP")
+            .is_err());
+    }
+
+    #[test]
+    fn unresolvable_da_font_defers_to_need_appearances() {
+        // `/Missing` is not in /DR (which only holds Helv): do not replace it
+        // with a Helvetica face (M7).
+        let input = acroform_pdf_with_da("/Missing 10 Tf 0 g");
+        let mut document = input.document().unwrap();
+        fill_text_field(&mut document, "name", "plain").unwrap();
+        assert!(torcular_content::forms::document_needs_appearances(
+            &document
+        ));
+        let (field_id, _) = find_fillable_field(&document, "name").unwrap();
+        assert!(document
+            .get_dictionary(field_id)
+            .unwrap()
+            .get(b"AP")
+            .is_err());
+    }
+
+    #[test]
+    fn bake_keeps_need_appearances_when_a_font_cannot_be_resolved() {
+        let input = acroform_pdf_with_da("/Missing 10 Tf 0 g");
+        let mut document = input.document().unwrap();
+        set_need_appearances(&mut document, true);
+        assert_eq!(bake_form_appearances(&mut document).unwrap(), 0);
+        assert!(torcular_content::forms::document_needs_appearances(
+            &document
+        ));
+    }
+
+    #[test]
+    fn choice_fill_writes_v_and_i_and_paints_the_display_label() {
+        let input = choice_pdf();
+        let mut document = input.document().unwrap();
+        let (field_id, _) = find_fillable_field(&document, "color").unwrap();
+        document.get_dictionary_mut(field_id).unwrap().set(
+            "Opt",
+            Object::Array(vec![
+                Object::Array(vec![
+                    Object::string_literal(b"R".to_vec()),
+                    Object::string_literal(b"Red".to_vec()),
+                ]),
+                Object::Array(vec![
+                    Object::string_literal(b"G".to_vec()),
+                    Object::string_literal(b"Green".to_vec()),
+                ]),
+            ]),
+        );
+        fill_text_field(&mut document, "color", "G").unwrap();
+
+        let field_dict = document.get_dictionary(field_id).unwrap();
+        assert_eq!(
+            field_dict.get(b"V").unwrap().as_str().unwrap(),
+            b"G".as_slice()
+        );
+        let Object::Array(indices) = field_dict.get(b"I").unwrap() else {
+            panic!("I array");
+        };
+        assert_eq!(indices[0].as_i64().unwrap(), 1);
+
+        let fields = torcular_content::document_form_fields(&document);
+        let field = fields.iter().find(|field| field.name == "color").unwrap();
+        assert_eq!(field.value.as_deref(), Some("G"));
+        assert_eq!(field.selected_indices, vec![1]);
+        assert_eq!(field.option_labels, ["Red", "Green"]);
+        let content = appearance_content(&document, "color");
+        assert!(content.contains("(Green) Tj"), "{content}");
+        assert!(!content.contains("(G) Tj"), "{content}");
+    }
+
+    #[test]
+    fn list_box_appearance_starts_at_ti() {
+        let input = choice_pdf();
+        let mut document = input.document().unwrap();
+        let (field_id, _) = find_fillable_field(&document, "color").unwrap();
+        {
+            let field = document.get_dictionary_mut(field_id).unwrap();
+            field.set(
+                "Opt",
+                Object::Array(vec![
+                    Object::string_literal(b"a".to_vec()),
+                    Object::string_literal(b"b".to_vec()),
+                    Object::string_literal(b"c".to_vec()),
+                    Object::string_literal(b"d".to_vec()),
+                ]),
+            );
+            field.set("TI", Object::Integer(2));
+        }
+        fill_text_field(&mut document, "color", "c").unwrap();
+        let content = appearance_content(&document, "color");
+        // Two rows fit (height 30, 10 pt leading 12): rows start at /TI = 2.
+        assert!(content.contains("(c) Tj"), "{content}");
+        assert!(content.contains("(d) Tj"), "{content}");
+        assert!(!content.contains("(a) Tj"), "{content}");
+        assert!(!content.contains("(b) Tj"), "{content}");
+    }
+
+    /// A document with a text field `/CO` chain, a list box and a push button.
+    fn calculation_pdf(calculation_order: &[&str]) -> PdfFile {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let page_id = doc.new_object_id();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => Object::Name(b"Font".to_vec()),
+            "Subtype" => Object::Name(b"Type1".to_vec()),
+            "BaseFont" => Object::Name(b"Helvetica".to_vec()),
+        });
+        let dr_id = doc.add_object(dictionary! {
+            "Font" => dictionary! { "Helv" => Object::Reference(font_id) },
+        });
+        let content_id = doc.add_object(Stream::new(Dictionary::default(), Vec::new()));
+        let mut field_ids = std::collections::BTreeMap::new();
+        let mut annots = Vec::new();
+        for (name, field_type, value, extra) in [
+            ("a", "Tx", Some("1"), true),
+            ("b", "Tx", Some("2"), true),
+            ("l", "Ch", Some("x"), true),
+            ("p", "Btn", None, true),
+        ] {
+            let mut dict = dictionary! {
+                "Type" => Object::Name(b"Annot".to_vec()),
+                "Subtype" => Object::Name(b"Widget".to_vec()),
+                "FT" => Object::Name(field_type.as_bytes().to_vec()),
+                "T" => Object::String(name.as_bytes().to_vec(), StringFormat::Literal),
+                "Rect" => vec![
+                    Object::Integer(50),
+                    Object::Integer(200),
+                    Object::Integer(150),
+                    Object::Integer(230),
+                ],
+                "P" => Object::Reference(page_id),
+            };
+            if let Some(value) = value {
+                dict.set(
+                    "V",
+                    Object::String(value.as_bytes().to_vec(), StringFormat::Literal),
+                );
+            }
+            if field_type == "Ch" {
+                dict.set(
+                    "Opt",
+                    Object::Array(vec![
+                        Object::string_literal(b"x".to_vec()),
+                        Object::string_literal(b"y".to_vec()),
+                    ]),
+                );
+            }
+            if field_type == "Btn" {
+                dict.set("Ff", Object::Integer(1 << 16));
+            }
+            if extra {
+                let calculate = doc.add_object(dictionary! {
+                    "S" => "JavaScript",
+                    "JS" => Object::String(
+                        format!("event.value = '{name}';").into_bytes(),
+                        StringFormat::Literal,
+                    ),
+                });
+                let mut actions = dictionary! { "C" => Object::Reference(calculate) };
+                if name == "a" {
+                    let format = doc.add_object(dictionary! {
+                        "S" => "JavaScript",
+                        "JS" => Object::String(b"event.value = 'formatted';".to_vec(), StringFormat::Literal),
+                    });
+                    actions.set("F", Object::Reference(format));
+                }
+                if name == "b" {
+                    let validate = doc.add_object(dictionary! {
+                        "S" => "JavaScript",
+                        "JS" => Object::String(b"event.rc = false;".to_vec(), StringFormat::Literal),
+                    });
+                    actions.set("V", Object::Reference(validate));
+                }
+                dict.set("AA", Object::Dictionary(actions));
+            }
+            let id = doc.add_object(dict);
+            field_ids.insert(name, id);
+            annots.push(Object::Reference(id));
+        }
+        let order = calculation_order
+            .iter()
+            .filter_map(|name| field_ids.get(name).map(|id| Object::Reference(*id)))
+            .collect();
+        let acroform_id = doc.add_object(dictionary! {
+            "Fields" => annots.clone(),
+            "DA" => Object::String(b"/Helv 10 Tf 0 g".to_vec(), StringFormat::Literal),
+            "DR" => Object::Reference(dr_id),
+            "CO" => Object::Array(order),
+        });
+        doc.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => Object::Name(b"Page".to_vec()),
+                "Parent" => Object::Reference(pages_id),
+                "Contents" => Object::Reference(content_id),
+                "Annots" => Object::Array(annots),
+            }),
+        );
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => Object::Name(b"Pages".to_vec()),
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => Object::Integer(1),
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => Object::Name(b"Catalog".to_vec()),
+            "Pages" => Object::Reference(pages_id),
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        PdfFile::from_bytes(bytes)
+    }
+
+    #[test]
+    fn calculation_runs_co_then_validate_then_format() {
+        use torcular_js::{ActionKind, CallbackProvider, JsRequest, JsValue};
+
+        let input = calculation_pdf(&["a", "l", "b", "p"]);
+        let mut document = input.document().unwrap();
+        let mut calls: Vec<(ActionKind, String)> = Vec::new();
+        let mut provider = CallbackProvider::new(|request: &JsRequest<'_>| {
+            calls.push((request.action, request.field_name.to_string()));
+            match (request.action, request.field_name) {
+                (ActionKind::Calculate, "a") => Ok(JsValue::Number(10.0)),
+                (ActionKind::Format, "a") => Ok(JsValue::String("formatted 10".to_string())),
+                (ActionKind::Calculate, "b") => Ok(JsValue::Number(20.0)),
+                (ActionKind::Validate, "b") => Ok(JsValue::Bool(false)),
+                _ => Ok(JsValue::Undefined),
+            }
+        });
+        let report = calculate_form_fields(&mut document, &mut provider, "a", false).unwrap();
+
+        assert_eq!(report.order, ["a", "l", "b", "p"]);
+        assert_eq!(report.updated, ["a"]);
+        assert_eq!(report.rejected, ["b"]);
+        assert_eq!(report.skipped, ["l", "p"]);
+        assert_eq!(
+            calls,
+            vec![
+                (ActionKind::Calculate, "a".to_string()),
+                (ActionKind::Format, "a".to_string()),
+                (ActionKind::Calculate, "b".to_string()),
+                (ActionKind::Validate, "b".to_string()),
+            ]
+        );
+
+        let fields = torcular_content::document_form_fields(&document);
+        let a = fields.iter().find(|field| field.name == "a").unwrap();
+        // Formatting changes the painted text, not the stored value.
+        assert_eq!(a.value.as_deref(), Some("10"));
+        assert!(appearance_content(&document, "a").contains("formatted 10"));
+        // A rejected validate leaves the pre-calculation value in place.
+        let b = fields.iter().find(|field| field.name == "b").unwrap();
+        assert_eq!(b.value.as_deref(), Some("2"));
+        assert!(appearance_content(&document, "b").contains("(2) Tj"));
+        let l = fields.iter().find(|field| field.name == "l").unwrap();
+        assert_eq!(l.value.as_deref(), Some("x"));
+        let p = fields.iter().find(|field| field.name == "p").unwrap();
+        assert_eq!(p.value, None);
+    }
+
+    #[test]
+    fn calculation_marks_a_list_box_as_a_target_on_selection_change() {
+        use torcular_js::{ActionKind, CallbackProvider, JsRequest, JsValue};
+
+        let input = calculation_pdf(&["l"]);
+        let mut document = input.document().unwrap();
+        let mut calls = 0;
+        let mut provider = CallbackProvider::new(|request: &JsRequest<'_>| {
+            calls += 1;
+            assert_eq!(request.action, ActionKind::Calculate);
+            assert_eq!(request.field_name, "l");
+            Ok(JsValue::String("y".to_string()))
+        });
+        let report = calculate_form_fields(&mut document, &mut provider, "l", true).unwrap();
+        assert_eq!(report.updated, ["l"]);
+        assert_eq!(calls, 1);
+        let fields = torcular_content::document_form_fields(&document);
+        let l = fields.iter().find(|field| field.name == "l").unwrap();
+        assert_eq!(l.value.as_deref(), Some("y"));
+        assert_eq!(l.selected_indices, vec![1]);
+    }
+
+    #[test]
+    fn flatten_maps_the_matrix_transformed_bbox_to_a_normalized_rect() {
+        let input = acroform_pdf();
+        let mut document = input.document().unwrap();
+        let (field_id, _) = find_fillable_field(&document, "name").unwrap();
+        let appearance_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => Object::Name(b"XObject".to_vec()),
+                "Subtype" => Object::Name(b"Form".to_vec()),
+                "BBox" => vec![0.into(), 0.into(), 100.into(), 20.into()],
+                "Matrix" => vec![2.into(), 0.into(), 0.into(), 2.into(), 10.into(), 10.into()],
+            },
+            b"0 0 100 20 re f".to_vec(),
+        ));
+        let field = document.get_dictionary_mut(field_id).unwrap();
+        field.set(
+            "AP",
+            Object::Dictionary(dictionary! {
+                "N" => Object::Reference(appearance_id),
+            }),
+        );
+        // Reversed /Rect: 100,200 -> 300,300 after normalization.
+        field.set("Rect", vec![300.into(), 300.into(), 100.into(), 200.into()]);
+        assert_eq!(flatten_fields(&mut document).unwrap(), 1);
+        let info = torcular_content::document_info(&document).unwrap();
+        let page = document.get_dictionary(info.pages[0].object_id).unwrap();
+        let Object::Reference(content_id) = page.get(b"Contents").unwrap() else {
+            panic!("contents");
+        };
+        let Object::Stream(stream) = document.get_object(*content_id).unwrap() else {
+            panic!("stream");
+        };
+        let content = String::from_utf8_lossy(&stream.get_plain_content().unwrap()).into_owned();
+        // aabb = [10 10 210 50]; rect = 200x100 -> scale 1 x 2.5,
+        // translate = (100 - 10, 200 - 25).
+        assert!(
+            content.contains("1.000000 0 0 2.500000 90.000000 175.000000 cm"),
+            "{content}"
+        );
+    }
+
+    #[test]
+    fn flatten_draws_a_degenerate_appearance_box_with_scale_one() {
+        let input = acroform_pdf();
+        let mut document = input.document().unwrap();
+        let (field_id, _) = find_fillable_field(&document, "name").unwrap();
+        let appearance_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => Object::Name(b"XObject".to_vec()),
+                "Subtype" => Object::Name(b"Form".to_vec()),
+                "BBox" => vec![5.into(), 5.into(), 5.into(), 5.into()],
+            },
+            b"0 0 1 1 re f".to_vec(),
+        ));
+        let field = document.get_dictionary_mut(field_id).unwrap();
+        field.set(
+            "AP",
+            Object::Dictionary(dictionary! {
+                "N" => Object::Reference(appearance_id),
+            }),
+        );
+        field.set("Rect", vec![100.into(), 200.into(), 300.into(), 300.into()]);
+        assert_eq!(flatten_fields(&mut document).unwrap(), 1);
+        let info = torcular_content::document_info(&document).unwrap();
+        let page = document.get_dictionary(info.pages[0].object_id).unwrap();
+        let Object::Reference(content_id) = page.get(b"Contents").unwrap() else {
+            panic!("contents");
+        };
+        let Object::Stream(stream) = document.get_object(*content_id).unwrap() else {
+            panic!("stream");
+        };
+        let content = String::from_utf8_lossy(&stream.get_plain_content().unwrap()).into_owned();
+        // Scale 1 anchored at the rect origin, not a negative or huge scale.
+        assert!(
+            content.contains("1.000000 0 0 1.000000 95.000000 195.000000 cm"),
+            "{content}"
+        );
     }
 }

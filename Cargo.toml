@@ -9,6 +9,9 @@ rust-version.workspace = true
 [dependencies]
 torcular-syntax = { path = "../torcular-syntax" }
 torcular-content = { path = "../torcular-content" }
+# Calculation-order execution drives `/AA` scripts through a provider; no JS
+# engine is linked here (the `qjs` feature stays a `torcular-js` choice).
+torcular-js = { path = "../torcular-js" }
 skrifa = "0.45"
 subsetter = "0.2"
 
