@@ -310,6 +310,7 @@ pub fn flatten_fields(document: &mut Document) -> Result<usize, String> {
         .map(|page| page.object_id)
         .collect();
     let mut flattened = 0usize;
+    let mut flattened_ids = Vec::new();
     for page_id in pages {
         let annot_ids: Vec<ObjectId> = match document.get_dictionary(page_id) {
             Ok(page) => match page.get(b"Annots") {
@@ -328,22 +329,31 @@ pub fn flatten_fields(document: &mut Document) -> Result<usize, String> {
             },
             _ => continue,
         };
+        let mut page_flattened = Vec::new();
         for annot_id in annot_ids {
-            let Some(dict) = document.get_dictionary(annot_id).ok() else {
+            let Some(dict) = document.get_dictionary(annot_id).ok().cloned() else {
                 continue;
             };
-            let Some(appearance) = widget_normal_stream(document, dict) else {
+            // Invisible, hidden and NoView widgets are not painted; they stay
+            // in /Annots and /Fields (pdfium fpdf_flatten.cpp:130-160).
+            let flags = dict.get(b"F").and_then(Object::as_i64).unwrap_or(0);
+            if flags & 0x23 != 0 {
+                continue;
+            }
+            let Some(appearance) = widget_appearance_stream(document, &dict) else {
                 continue;
             };
-            let Some(rect) = annotation_rect(dict) else {
+            let Some(rect) = annotation_rect(&dict) else {
                 continue;
             };
             composite_appearance(document, page_id, appearance, rect)?;
             flattened += 1;
+            page_flattened.push(annot_id);
+            flattened_ids.push(annot_id);
         }
-        // Drop the widget annotations from /Annots.
-        remove_widget_annots(document, page_id)?;
+        remove_widget_annots(document, page_id, &page_flattened)?;
     }
+    prune_flattened_fields(document, &flattened_ids);
     Ok(flattened)
 }
 
@@ -656,14 +666,51 @@ fn escape_literal(text: &str) -> String {
 // flattening
 // ---------------------------------------------------------------------------
 
-fn widget_normal_stream(document: &Document, dict: &Dictionary) -> Option<ObjectId> {
-    let ap = match dict.get(b"AP").ok() {
-        Some(Object::Reference(id)) => document.get_dictionary(*id).ok(),
-        Some(Object::Dictionary(dict)) => Some(dict),
+fn widget_appearance_stream(document: &mut Document, dict: &Dictionary) -> Option<ObjectId> {
+    let ap = match dict.get(b"AP").ok()? {
+        Object::Reference(id) => document.get_dictionary(*id).ok()?.clone(),
+        Object::Dictionary(ap) => ap.clone(),
+        _ => return None,
+    };
+    let normal = ap.get(b"N").ok()?.clone();
+    match normal {
+        Object::Reference(id) => {
+            let object = document.get_object(id).ok()?.clone();
+            match object {
+                Object::Stream(_) => Some(id),
+                Object::Dictionary(states) => selected_state_stream(document, dict, &states),
+                _ => None,
+            }
+        }
+        Object::Dictionary(states) => selected_state_stream(document, dict, &states),
         _ => None,
-    }?;
-    match ap.get(b"N").ok() {
-        Some(Object::Reference(id)) => Some(*id),
+    }
+}
+
+/// `/AS`, then `/V`, then `Off` select a state-dictionary appearance
+/// (pdfium cpdf_annot.cpp:133-142).  A direct stream in the state dictionary
+/// is promoted to an indirect object so the compositor can reference it.
+fn selected_state_stream(
+    document: &mut Document,
+    widget: &Dictionary,
+    states: &Dictionary,
+) -> Option<ObjectId> {
+    let state = widget
+        .get(b"AS")
+        .and_then(Object::as_name)
+        .ok()
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            widget
+                .get(b"V")
+                .and_then(Object::as_name)
+                .ok()
+                .filter(|name| !name.is_empty())
+        })
+        .unwrap_or(b"Off");
+    match states.get(state).ok()? {
+        Object::Reference(id) => Some(*id),
+        Object::Stream(stream) => Some(document.add_object(Object::Stream(stream.clone()))),
         _ => None,
     }
 }
@@ -900,7 +947,14 @@ fn append_to_array_content(
     Ok(())
 }
 
-fn remove_widget_annots(document: &mut Document, page_id: ObjectId) -> Result<(), String> {
+fn remove_widget_annots(
+    document: &mut Document,
+    page_id: ObjectId,
+    flattened: &[ObjectId],
+) -> Result<(), String> {
+    if flattened.is_empty() {
+        return Ok(());
+    }
     let annot_ids: Vec<ObjectId> = match document.get_dictionary(page_id) {
         Ok(page) => match page.get(b"Annots") {
             Ok(Object::Reference(id)) => match document.get_object(*id) {
@@ -920,12 +974,7 @@ fn remove_widget_annots(document: &mut Document, page_id: ObjectId) -> Result<()
     };
     let keep: Vec<Object> = annot_ids
         .into_iter()
-        .filter(|id| {
-            document
-                .get_dictionary(*id)
-                .map(|dict| !is_widget(dict))
-                .unwrap_or(true)
-        })
+        .filter(|id| !flattened.contains(id))
         .map(Object::Reference)
         .collect();
     let page_dict = document
@@ -939,11 +988,95 @@ fn remove_widget_annots(document: &mut Document, page_id: ObjectId) -> Result<()
     Ok(())
 }
 
-fn is_widget(dict: &Dictionary) -> bool {
-    dict.get(b"Subtype")
+/// Removes flattened widget controls from `/AcroForm /Fields`, dropping a
+/// field whose controls are all gone, and the AcroForm itself when empty and
+/// not an XFA carrier.
+fn prune_flattened_fields(document: &mut Document, flattened: &[ObjectId]) {
+    if flattened.is_empty() {
+        return;
+    }
+    let Some(catalog_id) = document
+        .trailer
+        .get(b"Root")
         .ok()
-        .and_then(|value| value.as_name().ok())
-        == Some(b"Widget")
+        .and_then(|root| root.as_reference().ok())
+    else {
+        return;
+    };
+    let Some((acroform_id, acroform)) =
+        document
+            .catalog()
+            .ok()
+            .and_then(|catalog| match catalog.get(b"AcroForm").ok()? {
+                Object::Reference(id) => {
+                    Some((Some(*id), document.get_dictionary(*id).ok()?.clone()))
+                }
+                Object::Dictionary(dict) => Some((None, dict.clone())),
+                _ => None,
+            })
+    else {
+        return;
+    };
+    let fields = acroform
+        .get_deref(b"Fields", document)
+        .ok()
+        .and_then(|value| value.as_array().ok())
+        .cloned()
+        .unwrap_or_default();
+    let pruned = prune_field_array(document, &fields, flattened, 0);
+    let acroform_has_xfa = acroform.has(b"XFA");
+    if let Some(acroform_id) = acroform_id {
+        if let Ok(dict) = document.get_dictionary_mut(acroform_id) {
+            dict.set("Fields", Object::Array(pruned.clone()));
+        }
+    } else if let Ok(catalog) = document.get_dictionary_mut(catalog_id) {
+        if let Ok(Object::Dictionary(dict)) = catalog.get_mut(b"AcroForm") {
+            dict.set("Fields", Object::Array(pruned.clone()));
+        }
+    }
+    if pruned.is_empty() && !acroform_has_xfa {
+        if let Ok(catalog) = document.get_dictionary_mut(catalog_id) {
+            catalog.remove(b"AcroForm");
+        }
+    }
+}
+
+fn prune_field_array(
+    document: &mut Document,
+    fields: &[Object],
+    flattened: &[ObjectId],
+    depth: usize,
+) -> Vec<Object> {
+    if depth > 32 {
+        return fields.to_vec();
+    }
+    let mut keep = Vec::new();
+    for field in fields {
+        let Object::Reference(id) = field else {
+            keep.push(field.clone());
+            continue;
+        };
+        if flattened.contains(id) {
+            continue;
+        }
+        let Ok(dict) = document.get_dictionary(*id).cloned() else {
+            keep.push(field.clone());
+            continue;
+        };
+        if let Ok(kids) = dict.get(b"Kids").and_then(Object::as_array) {
+            let pruned = prune_field_array(document, kids, flattened, depth + 1);
+            if pruned.is_empty() {
+                // Every control of this field was flattened; the field has no
+                // remaining widget and is removed.
+                continue;
+            }
+            if let Ok(dict) = document.get_dictionary_mut(*id) {
+                dict.set("Kids", Object::Array(pruned));
+            }
+        }
+        keep.push(field.clone());
+    }
+    keep
 }
 
 #[cfg(test)]
@@ -1255,9 +1388,55 @@ mod tests {
         let content = String::from_utf8_lossy(&stream.get_plain_content().unwrap()).into_owned();
         assert!(content.contains("/TorcularFlat"), "{content}");
 
-        // The widget annotation is gone.
+        // The widget annotation is gone, and the empty AcroForm is removed.
         let annots = page.get(b"Annots");
         assert!(annots.is_err() || matches!(annots.unwrap(), Object::Array(a) if a.is_empty()));
+        assert!(reparsed.catalog().unwrap().get(b"AcroForm").is_err());
+    }
+
+    #[test]
+    fn hidden_widgets_survive_flattening() {
+        let input = acroform_pdf();
+        let mut document = input.document().unwrap();
+        let field_id = {
+            let fields = document
+                .catalog()
+                .unwrap()
+                .get_deref(b"AcroForm", &document)
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get_deref(b"Fields", &document)
+                .unwrap()
+                .as_array()
+                .unwrap();
+            let Object::Reference(id) = fields[0] else {
+                panic!("field ref");
+            };
+            id
+        };
+        document
+            .get_dictionary_mut(field_id)
+            .unwrap()
+            .set("F", Object::Integer(2));
+        assert_eq!(flatten_fields(&mut document).unwrap(), 0);
+
+        let info = torcular_content::document_info(&document).unwrap();
+        let page = document.get_dictionary(info.pages[0].object_id).unwrap();
+        let Object::Array(annots) = page.get(b"Annots").unwrap() else {
+            panic!("annots");
+        };
+        assert!(annots
+            .iter()
+            .any(|item| item.as_reference().ok() == Some(field_id)));
+        let acroform = document
+            .catalog()
+            .unwrap()
+            .get_deref(b"AcroForm", &document)
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        assert!(acroform.get(b"Fields").is_ok());
     }
 
     #[test]
