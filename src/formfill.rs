@@ -37,6 +37,10 @@ pub fn write_with_filled_form(
         .map_err(|error| WriteError::Parse(error.to_string()))?;
     let original = incremental.then(|| document.clone());
     for assignment in assignments {
+        // A read-only field is left untouched; other assignments still apply.
+        if named_field_read_only(&document, &assignment.name) {
+            continue;
+        }
         fill_text_field(&mut document, &assignment.name, &assignment.value)
             .map_err(crate::WriteError::Edit)?;
     }
@@ -266,6 +270,9 @@ pub fn fill_text_field(
         return Err("empty field values are not supported yet".to_string());
     }
     let (field_id, widget_ids) = find_fillable_field(document, name)?;
+    if inherited_read_only(document, field_id) {
+        return Err(format!("field {name:?} is read-only"));
+    }
     let da = field_default_appearance(document, field_id, &widget_ids);
     let field_type = document
         .get_dictionary(field_id)
@@ -392,6 +399,40 @@ fn find_fillable_field(
         Some(field_id) => Ok((field_id, widgets)),
         None => Err(format!("field {name:?} not found")),
     }
+}
+
+fn named_field_read_only(document: &Document, name: &str) -> bool {
+    find_fillable_field(document, name)
+        .ok()
+        .is_some_and(|(field_id, _)| inherited_read_only(document, field_id))
+}
+
+/// `/Ff` bit 1 (ReadOnly) is inheritable through the field tree.
+fn inherited_read_only(document: &Document, field_id: ObjectId) -> bool {
+    let mut current = Some(field_id);
+    let mut depth = 0;
+    while let Some(id) = current {
+        if depth > 32 {
+            break;
+        }
+        depth += 1;
+        let Ok(dict) = document.get_dictionary(id) else {
+            break;
+        };
+        if dict
+            .get(b"Ff")
+            .ok()
+            .and_then(|object| object.as_i64().ok())
+            .is_some_and(|flags| flags & 1 != 0)
+        {
+            return true;
+        }
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|object| object.as_reference().ok());
+    }
+    false
 }
 
 fn walk_fill(
@@ -1507,6 +1548,56 @@ mod tests {
             .and_then(|value| value.parse::<f32>().ok())
             .expect("Tf size");
         assert!(size > 0.0, "auto-sized appearance: {content}");
+    }
+
+    #[test]
+    fn read_only_fields_are_left_untouched() {
+        let input = acroform_pdf();
+        let mut document = input.document().unwrap();
+        let fields = document
+            .catalog()
+            .unwrap()
+            .get_deref(b"AcroForm", &document)
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get_deref(b"Fields", &document)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .clone();
+        let Object::Reference(field_id) = fields[0] else {
+            panic!("field ref");
+        };
+        document
+            .get_dictionary_mut(field_id)
+            .unwrap()
+            .set("Ff", Object::Integer(1));
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        let input = PdfFile::from_bytes(bytes);
+
+        let mut document = input.document().unwrap();
+        let error = fill_text_field(&mut document, "name", "blocked").unwrap_err();
+        assert!(error.contains("read-only"), "{error}");
+        let dictionary = document.get_dictionary(field_id).unwrap();
+        assert!(!dictionary.has(b"V"));
+
+        // The batch writer skips the read-only field instead of failing.
+        let output = write_with_filled_form(
+            &input,
+            &[FieldValue {
+                name: "name".to_string(),
+                value: "blocked".to_string(),
+            }],
+            false,
+            false,
+        )
+        .unwrap();
+        let output = PdfFile::from_bytes(output);
+        let document = output.document().unwrap();
+        let fields = torcular_content::document_form_fields(&document);
+        assert_eq!(fields[0].value, None);
     }
 
     #[test]
