@@ -138,37 +138,115 @@ fn fill_button_field(
     widgets: Vec<ObjectId>,
     value: &str,
 ) -> Result<ObjectId, String> {
-    let on_state = widgets
-        .iter()
-        .filter_map(|widget_id| {
-            let states = document
-                .get_dictionary(*widget_id)
-                .ok()
-                .and_then(|dict| dict.get_deref(b"AP", document).ok())
-                .and_then(|ap| ap.as_dict().ok())
-                .and_then(|ap| ap.get(b"N").ok())
-                .and_then(|n| n.as_dict().ok())?;
-            states
+    // A push button has no value; filling it must be a no-op in Acrobat and
+    // pdfium (cpdf_formfield.cpp:409-414).
+    let flags = document
+        .get_dictionary(field_id)
+        .ok()
+        .and_then(|dict| dict.get(b"Ff").ok())
+        .and_then(|object| object.as_i64().ok())
+        .unwrap_or(0);
+    if flags & (1 << 16) != 0 {
+        return Err("push buttons cannot be filled".to_string());
+    }
+
+    // /Opt gives the export value of each control in widget order; without
+    // it the on-state name is the export value (pdfium
+    // cpdf_formcontrol.cpp:91-111, pdf.js annotation.js:3760-3810).
+    let options = document
+        .get_dictionary(field_id)
+        .ok()
+        .and_then(|dict| dict.get_deref(b"Opt", document).ok())
+        .and_then(|object| object.as_array().ok())
+        .map(|array| {
+            array
                 .iter()
-                .map(|(name, _)| String::from_utf8_lossy(name).into_owned())
-                .find(|name| name != "Off")
+                .filter_map(|item| match item {
+                    Object::String(bytes, _) => {
+                        Some(torcular_content::metadata::decode_pdf_string(bytes))
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
         })
-        .next()
-        .unwrap_or_else(|| "Yes".to_string());
-    let checked = matches!(
-        value.to_ascii_lowercase().as_str(),
-        "on" | "yes" | "true" | "1" | "checked"
-    );
-    let state = if checked { on_state } else { "Off".to_string() };
+        .unwrap_or_default();
+    let widget_ids = if widgets.is_empty() {
+        vec![field_id]
+    } else {
+        widgets
+    };
+
+    let mut controls = Vec::new();
+    for (index, widget_id) in widget_ids.iter().enumerate() {
+        let Some(states) = document
+            .get_dictionary(*widget_id)
+            .ok()
+            .and_then(|dict| dict.get_deref(b"AP", document).ok())
+            .and_then(|ap| ap.as_dict().ok())
+            .and_then(|ap| ap.get(b"N").ok())
+            .and_then(|normal| normal.as_dict().ok())
+        else {
+            continue;
+        };
+        let Some(on_state) = states
+            .iter()
+            .map(|(name, _)| String::from_utf8_lossy(name).into_owned())
+            .find(|name| name != "Off")
+        else {
+            continue;
+        };
+        let export = options
+            .get(index)
+            .cloned()
+            .unwrap_or_else(|| on_state.clone());
+        controls.push((*widget_id, on_state, export));
+    }
+
+    let normalized = value.trim();
+    let off = normalized.is_empty()
+        || matches!(
+            normalized.to_ascii_lowercase().as_str(),
+            "off" | "false" | "0"
+        );
+    let selected = if off {
+        None
+    } else {
+        let index = controls
+            .iter()
+            .position(|(_, on_state, export)| export == normalized || on_state == normalized)
+            .or_else(|| {
+                controls
+                    .iter()
+                    .position(|(_, _, export)| export.eq_ignore_ascii_case(normalized))
+            })
+            .or_else(|| {
+                let on_token = matches!(
+                    normalized.to_ascii_lowercase().as_str(),
+                    "on" | "yes" | "true" | "1" | "checked"
+                );
+                (on_token && !controls.is_empty()).then_some(0)
+            })
+            .ok_or_else(|| format!("button field has no value {normalized:?}"))?;
+        Some(index)
+    };
+
+    let field_value = selected
+        .and_then(|index| controls.get(index))
+        .map(|(_, _, export)| export.clone())
+        .unwrap_or_else(|| "Off".to_string());
     {
         let field_dict = document
             .get_dictionary_mut(field_id)
             .map_err(|error| format!("field: {error}"))?;
-        field_dict.set("V", Object::Name(state.as_bytes().to_vec()));
+        field_dict.set("V", Object::Name(field_value.as_bytes().to_vec()));
     }
-    for widget_id in &widgets {
+    for (index, (widget_id, on_state, _)) in controls.iter().enumerate() {
         if let Ok(dict) = document.get_dictionary_mut(*widget_id) {
-            dict.set("V", Object::Name(state.as_bytes().to_vec()));
+            let state = if Some(index) == selected {
+                on_state.as_str()
+            } else {
+                "Off"
+            };
             dict.set("AS", Object::Name(state.as_bytes().to_vec()));
         }
     }
@@ -1191,6 +1269,147 @@ mod tests {
         let fields = torcular_content::document_form_fields(&document);
         let field = fields.iter().find(|f| f.name == "color").unwrap();
         assert_eq!(field.value.as_deref(), Some("green"));
+    }
+
+    fn radio_pdf() -> PdfFile {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let page_id = doc.new_object_id();
+        let field_id = doc.new_object_id();
+        let widget_one = doc.new_object_id();
+        let widget_two = doc.new_object_id();
+        let appearance = || {
+            Stream::new(
+                dictionary! {
+                    "Type" => Object::Name(b"XObject".to_vec()),
+                    "Subtype" => Object::Name(b"Form".to_vec()),
+                    "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
+                },
+                b"0 0 10 10 re f".to_vec(),
+            )
+        };
+        let one = doc.add_object(appearance());
+        let two = doc.add_object(appearance());
+        let off_one = doc.add_object(appearance());
+        let off_two = doc.add_object(appearance());
+        doc.objects.insert(
+            widget_one,
+            Object::Dictionary(dictionary! {
+                "Type" => Object::Name(b"Annot".to_vec()),
+                "Subtype" => Object::Name(b"Widget".to_vec()),
+                "Parent" => Object::Reference(field_id),
+                "Rect" => vec![10.into(), 10.into(), 30.into(), 30.into()],
+                "AP" => Object::Dictionary(dictionary! {
+                    "N" => Object::Dictionary(dictionary! {
+                        "Off" => Object::Reference(off_one),
+                        "One" => Object::Reference(one),
+                    }),
+                }),
+            }),
+        );
+        doc.objects.insert(
+            widget_two,
+            Object::Dictionary(dictionary! {
+                "Type" => Object::Name(b"Annot".to_vec()),
+                "Subtype" => Object::Name(b"Widget".to_vec()),
+                "Parent" => Object::Reference(field_id),
+                "Rect" => vec![40.into(), 10.into(), 60.into(), 30.into()],
+                "AP" => Object::Dictionary(dictionary! {
+                    "N" => Object::Dictionary(dictionary! {
+                        "Off" => Object::Reference(off_two),
+                        "Two" => Object::Reference(two),
+                    }),
+                }),
+            }),
+        );
+        doc.objects.insert(
+            field_id,
+            Object::Dictionary(dictionary! {
+                "Type" => Object::Name(b"Annot".to_vec()),
+                "Subtype" => Object::Name(b"Widget".to_vec()),
+                "FT" => Object::Name(b"Btn".to_vec()),
+                "T" => Object::String(b"pick".to_vec(), StringFormat::Literal),
+                "Ff" => Object::Integer(32768),
+                "Opt" => vec![
+                    Object::String(b"One".to_vec(), StringFormat::Literal),
+                    Object::String(b"Two".to_vec(), StringFormat::Literal),
+                ],
+                "Kids" => vec![
+                    Object::Reference(widget_one),
+                    Object::Reference(widget_two),
+                ],
+                "P" => Object::Reference(page_id),
+            }),
+        );
+        let content_id = doc.add_object(Stream::new(Dictionary::default(), Vec::new()));
+        doc.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => Object::Name(b"Page".to_vec()),
+                "Parent" => Object::Reference(pages_id),
+                "Contents" => Object::Reference(content_id),
+                "Annots" => vec![
+                    Object::Reference(widget_one),
+                    Object::Reference(widget_two),
+                ],
+            }),
+        );
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => Object::Name(b"Pages".to_vec()),
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => Object::Integer(1),
+            }),
+        );
+        let acroform_id = doc.add_object(dictionary! {
+            "Fields" => vec![Object::Reference(field_id)],
+        });
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => Object::Name(b"Catalog".to_vec()),
+            "Pages" => Object::Reference(pages_id),
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        PdfFile::from_bytes(bytes)
+    }
+
+    #[test]
+    fn radio_export_values_select_exactly_one_widget() {
+        let input = radio_pdf();
+        let mut document = input.document().unwrap();
+        fill_text_field(&mut document, "pick", "Two").unwrap();
+        let fields = torcular_content::document_form_fields(&document);
+        assert_eq!(fields[0].value.as_deref(), Some("Two"));
+
+        let mut states = Vec::new();
+        for object in document.objects.values() {
+            let Object::Dictionary(dict) = object else {
+                continue;
+            };
+            if dict.get(b"Subtype").ok().and_then(|v| v.as_name().ok()) == Some(b"Widget")
+                && dict.get(b"FT").is_err()
+            {
+                let state = dict
+                    .get(b"AS")
+                    .ok()
+                    .and_then(|v| v.as_name().ok())
+                    .map(|v| String::from_utf8_lossy(v).into_owned());
+                states.push(state);
+            }
+        }
+        states.sort();
+        assert_eq!(
+            states,
+            vec![Some("Off".to_string()), Some("Two".to_string())]
+        );
+
+        fill_text_field(&mut document, "pick", "Off").unwrap();
+        let fields = torcular_content::document_form_fields(&document);
+        assert_eq!(fields[0].value.as_deref(), Some("Off"));
+        assert!(fill_text_field(&mut document, "pick", "Three").is_err());
     }
 
     #[test]
