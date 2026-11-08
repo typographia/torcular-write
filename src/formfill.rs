@@ -114,8 +114,15 @@ fn fill_choice_field(
             );
         }
         let da = field_default_appearance(document, field_id, &widget_list);
-        for widget_id in widget_list {
-            generate_widget_appearance(document, field_id, widget_id, &matched, &da)?;
+        for widget_id in &widget_list {
+            generate_widget_appearance(
+                document,
+                field_id,
+                *widget_id,
+                &widget_list,
+                &matched,
+                &da,
+            )?;
         }
         return Ok(field_id);
     }
@@ -291,7 +298,7 @@ pub fn fill_text_field(
         field.set("V", value_object.clone());
     }
     for widget_id in &widget_ids {
-        generate_widget_appearance(document, field_id, *widget_id, value, &da)?;
+        generate_widget_appearance(document, field_id, *widget_id, &widget_ids, value, &da)?;
     }
     Ok(field_id)
 }
@@ -552,10 +559,54 @@ fn parse_da(da: &str) -> (String, f32, [f32; 3]) {
     (font, size, color)
 }
 
+/// Field flags and /MaxLen, following the field /Parent chain; /MaxLen may
+/// also live on a widget kid.
+fn field_flags(document: &Document, field_id: ObjectId, widgets: &[ObjectId]) -> (u32, usize) {
+    let mut flags = 0u32;
+    let mut max_len = 0usize;
+    let mut current = document.get_dictionary(field_id).ok();
+    for _ in 0..32 {
+        let Some(dict) = current else {
+            break;
+        };
+        if flags == 0 {
+            flags = dict
+                .get(b"Ff")
+                .and_then(Object::as_i64)
+                .map(|value| value.max(0) as u32)
+                .unwrap_or(0);
+        }
+        if max_len == 0 {
+            max_len = dict
+                .get(b"MaxLen")
+                .and_then(Object::as_i64)
+                .map(|value| value.max(0) as usize)
+                .unwrap_or(0);
+        }
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|parent| parent.as_reference().ok())
+            .and_then(|id| document.get_dictionary(id).ok());
+    }
+    if max_len == 0 {
+        for widget_id in widgets {
+            if let Ok(dict) = document.get_dictionary(*widget_id) {
+                if let Ok(value) = dict.get(b"MaxLen").and_then(Object::as_i64) {
+                    max_len = value.max(0) as usize;
+                    break;
+                }
+            }
+        }
+    }
+    (flags, max_len)
+}
+
 fn generate_widget_appearance(
     document: &mut Document,
     field_id: ObjectId,
     widget_id: ObjectId,
+    widgets: &[ObjectId],
     value: &str,
     da: &str,
 ) -> Result<(), String> {
@@ -575,12 +626,21 @@ fn generate_widget_appearance(
     if width <= 0.0 || height <= 0.0 {
         return Ok(()); // Invisible widget: nothing to generate.
     }
+    let (flags, max_len) = field_flags(document, field_id, widgets);
+    let multiline = flags & (1 << 12) != 0;
+    let password = flags & (1 << 13) != 0;
+    let comb = flags & (1 << 24) != 0 && max_len > 0 && !multiline && !password;
+    let display = if password {
+        "*".repeat(value.chars().count())
+    } else {
+        value.to_string()
+    };
     if font_size <= 0.0 {
         // `/DA` with a 0 Tf size means "fit the box" (pdfium
         // cpdf_generateap.cpp:117-123; pdf.js annotation.js:2516-2525).
         // Estimate from the box: cap at 70% of the height and at a 0.5 em
         // average advance.  A later slice can measure the actual font.
-        let characters = value.chars().count().max(1) as f32;
+        let characters = display.chars().count().max(1) as f32;
         let by_height = height * 0.7;
         let by_width = width / (characters * 0.5);
         font_size = by_height.min(by_width).clamp(1.0, 200.0);
@@ -598,25 +658,65 @@ fn generate_widget_appearance(
         }),
     };
 
-    let ascii = value.chars().all(|ch| (32..=126).contains(&(ch as u8)));
-    let text_object = if ascii {
-        Object::String(value.as_bytes().to_vec(), StringFormat::Literal)
-    } else {
-        let mut units = vec![0xFE, 0xFF];
-        for unit in value.encode_utf16() {
-            units.extend_from_slice(&unit.to_be_bytes());
-        }
-        Object::String(units, StringFormat::Hexadecimal)
-    };
-
     let mut content = String::new();
     content.push_str(&format!(
-        "/Tx BMC\nq\n1 1 1 rg 0 0 {width:.2} {height:.2} re f\nBT\n/{font_name} {font_size:.2} Tf {} {} {} rg\n2 {:.2} Td ({}) Tj\nET\nQ\nEMC\n",
-        color[0], color[1], color[2],
-        (height - font_size) / 2.0 + font_size * 0.2,
-        escape_literal(value)
+        "/Tx BMC\nq\n1 1 1 rg 0 0 {width:.2} {height:.2} re f\nBT\n/{font_name} {font_size:.2} Tf {} {} {} rg\n",
+        color[0], color[1], color[2]
     ));
-    let _ = text_object;
+    if comb {
+        // One character per equal cell (comb is valid only with /MaxLen > 0
+        // and without multiline/password/file-select).
+        let cells = max_len.max(1) as f32;
+        let cell = width / cells;
+        let size = font_size.min(cell * 0.8).min(height * 0.8).max(1.0);
+        let baseline = (height - size) / 2.0 + size * 0.2;
+        content.push_str(&format!("/{font_name} {size:.2} Tf "));
+        for (index, ch) in display.chars().take(max_len).enumerate() {
+            let x = index as f32 * cell + cell * 0.25;
+            content.push_str(&format!(
+                "1 0 0 1 {x:.2} {baseline:.2} Tm ({}) Tj\n",
+                escape_literal(&ch.to_string())
+            ));
+        }
+    } else if multiline {
+        // Wrap on word boundaries with an approximate 0.5 em advance and fit
+        // as many lines as the box height allows.
+        let chars_per_line = (width / (font_size * 0.5)).max(1.0) as usize;
+        let leading = font_size * 1.2;
+        let mut lines = Vec::new();
+        let mut line = String::new();
+        for word in display.split_whitespace() {
+            let candidate = if line.is_empty() {
+                word.to_string()
+            } else {
+                format!("{line} {word}")
+            };
+            if candidate.chars().count() > chars_per_line && !line.is_empty() {
+                lines.push(std::mem::take(&mut line));
+                line = word.to_string();
+            } else {
+                line = candidate;
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+        let mut baseline = height - font_size;
+        for line in lines.iter().take((height / leading).max(1.0) as usize) {
+            content.push_str(&format!(
+                "1 0 0 1 2 {baseline:.2} Tm ({}) Tj\n",
+                escape_literal(line)
+            ));
+            baseline -= leading;
+        }
+    } else {
+        content.push_str(&format!(
+            "1 0 0 1 2 {:.2} Tm ({}) Tj\n",
+            (height - font_size) / 2.0 + font_size * 0.2,
+            escape_literal(&display)
+        ));
+    }
+    content.push_str("ET\nQ\nEMC\n");
 
     let appearance_id = document.add_object(Stream::new(
         dictionary! {
@@ -1486,6 +1586,73 @@ mod tests {
         let annots = page.get(b"Annots");
         assert!(annots.is_err() || matches!(annots.unwrap(), Object::Array(a) if a.is_empty()));
         assert!(reparsed.catalog().unwrap().get(b"AcroForm").is_err());
+    }
+
+    fn acroform_with_flags(flags: i64, max_len: Option<i64>) -> PdfFile {
+        let input = acroform_pdf();
+        let mut document = input.document().unwrap();
+        let field_id = {
+            let fields = document
+                .catalog()
+                .unwrap()
+                .get_deref(b"AcroForm", &document)
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get_deref(b"Fields", &document)
+                .unwrap()
+                .as_array()
+                .unwrap();
+            let Object::Reference(id) = fields[0] else {
+                panic!("field ref");
+            };
+            id
+        };
+        let field = document.get_dictionary_mut(field_id).unwrap();
+        field.set("Ff", Object::Integer(flags));
+        if let Some(max_len) = max_len {
+            field.set("MaxLen", Object::Integer(max_len));
+        }
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        PdfFile::from_bytes(bytes)
+    }
+
+    #[test]
+    fn password_fields_mask_the_appearance() {
+        let input = acroform_with_flags(1 << 13, None);
+        let mut document = input.document().unwrap();
+        fill_text_field(&mut document, "name", "secret").unwrap();
+        let content = appearance_content(&document, "name");
+        assert!(content.contains("(******)"), "{content}");
+        assert!(!content.contains("secret"), "{content}");
+    }
+
+    #[test]
+    fn multiline_fields_wrap_and_fit_the_box() {
+        let input = acroform_with_flags(1 << 12, None);
+        let mut document = input.document().unwrap();
+        fill_text_field(
+            &mut document,
+            "name",
+            "word word word word word word word word word word",
+        )
+        .unwrap();
+        let content = appearance_content(&document, "name");
+        assert!(content.matches(" Tj").count() >= 2, "{content}");
+    }
+
+    #[test]
+    fn comb_fields_place_one_character_per_cell() {
+        let input = acroform_with_flags(1 << 24, Some(4));
+        let mut document = input.document().unwrap();
+        fill_text_field(&mut document, "name", "AB").unwrap();
+        let content = appearance_content(&document, "name");
+        assert_eq!(content.matches(" Tm").count(), 2, "{content}");
+        assert!(
+            content.contains("(A) Tj") && content.contains("(B) Tj"),
+            "{content}"
+        );
     }
 
     #[test]
