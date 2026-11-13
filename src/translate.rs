@@ -24,8 +24,9 @@ use crate::{add_font_resource, create_subset_font, WriteError};
 /// What one page clone did, for the QA report.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClonePageStats {
-    /// Text objects spliced out of the clone's streams (page and cloned
-    /// forms together).
+    /// Text objects spliced out of the clone's streams, plus stray
+    /// text-show operators outside any `BT … ET` (page and cloned forms
+    /// together).
     pub removed_text_objects: usize,
     /// Text bytes removed (before any replacement text is appended).
     pub removed_bytes: usize,
@@ -136,12 +137,21 @@ pub fn clone_page_without_text(
     Ok(ClonedPage { page_id, stats })
 }
 
-/// Removes the scanned text-object ranges from decoded stream bytes.
-/// Objects flagged with inline images are not in `spans.objects` and stay.
+/// Removes the scanned text-object ranges and stray text-show operators
+/// from decoded stream bytes.  Objects flagged with inline images are not in
+/// `spans.objects` and stay.  Stray `Tj`/`TJ`/`'`/`"` outside any `BT … ET`
+/// are illegal but real (pdfium renders them, several producers emit them) —
+/// leaving them would break the "no original text on the clone" invariant.
 pub(crate) fn splice_out_spans(data: &[u8], spans: &TextSpans) -> Vec<u8> {
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(
+        spans.objects.len() + spans.stray_show_ops.len(),
+    );
+    ranges.extend(spans.objects.iter().cloned());
+    ranges.extend(spans.stray_show_ops.iter().cloned());
+    ranges.sort_by_key(|range| range.start);
     let mut out = Vec::with_capacity(data.len().saturating_sub(spans.removed_bytes()));
     let mut at = 0usize;
-    for range in &spans.objects {
+    for range in &ranges {
         let start = range.start.min(data.len());
         let end = range.end.min(data.len());
         if start < at {
@@ -266,8 +276,9 @@ fn clone_form(
     if spans.objects.is_empty() && !nested_changed {
         return Ok(None);
     }
-    stats.removed_text_objects += spans.objects.len();
-    stats.removed_bytes += spans.removed_bytes();
+    stats.removed_text_objects += spans.objects.len() + spans.stray_show_ops.len();
+    stats.removed_bytes += spans.removed_bytes()
+        + spans.stray_show_ops.iter().map(|range| range.len()).sum::<usize>();
     stats.kept_inline_text_objects += spans.objects_with_inline.len();
     stats.cloned_forms += 1;
 
@@ -1166,6 +1177,16 @@ mod tests {
             resolved.as_dict().is_ok() || resolved.as_stream().is_ok(),
             "unexpected font value: {font_value:?}"
         );
+    }
+
+    #[test]
+    fn stray_show_operators_are_spliced_too() {
+        // Illegal-but-real: Tj outside any BT..ET (pdfium renders it).
+        let (mut document, page_id) = page_with_text(b"100 700 Td (stray) Tj BT (inside) Tj ET");
+        let cloned = clone_page_without_text(&mut document, page_id).expect("clone");
+        assert_eq!(cloned.stats.removed_text_objects, 2); // object + stray
+        let clone_text = page_text(&document, cloned.page_id);
+        assert!(!clone_text.contains("Tj"));
     }
 
     #[test]
