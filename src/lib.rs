@@ -4,6 +4,7 @@
 //! not consume the renderer's display list: incremental updates, signatures,
 //! annotations and metadata all need the original object structure.
 pub mod annotation;
+pub mod translate;
 pub mod formfill;
 
 use skrifa::instance::{LocationRef, Size};
