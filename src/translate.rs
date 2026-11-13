@@ -16,10 +16,10 @@
 
 use torcular_content::{scan_text_spans, TextSpans};
 use torcular_syntax::lopdf::content::{Content, Operation};
-use torcular_syntax::lopdf::{dictionary, Dictionary, ObjectId, Stream};
-use torcular_syntax::{Document, Object};
+use torcular_syntax::lopdf::{dictionary, Dictionary, ObjectId, Stream, StringFormat};
+use torcular_syntax::{Document, Object, PdfFile};
 
-use crate::WriteError;
+use crate::{add_font_resource, create_subset_font, WriteError};
 
 /// What one page clone did, for the QA report.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -395,6 +395,456 @@ pub fn encode_operations(operations: Vec<Operation>) -> Result<Vec<u8>, WriteErr
         .map_err(|error| WriteError::Edit(format!("content encode: {error}")))
 }
 
+// ---------------------------------------------------------------------------
+// Typesetting v1 and the dual-page translation flow.
+// ---------------------------------------------------------------------------
+
+use skrifa::instance::{LocationRef, Size};
+use skrifa::{FontRef, GlyphId, MetadataProvider};
+use torcular_content::{document_info, Interpreter};
+use torcular_layout::{
+    build_paragraphs, DocIr, ParagraphStatus, PerturbationProvider, TranslationProvider,
+};
+
+/// Greedy typesetting options (v1: no justification, no hyphenation).
+#[derive(Clone, Copy, Debug)]
+pub struct TypesetOptions {
+    /// Line advance as a factor of the set size (1.5 CJK-ish, 1.3 Latin-ish).
+    pub line_skip: f64,
+    /// Smallest scale the search may pick; below this the paragraph
+    /// overflows (the report carries it; the original stays on the left).
+    pub scale_floor: f64,
+    /// Fraction of the region height usable by text (top/bottom padding).
+    pub usable_height: f64,
+}
+
+impl Default for TypesetOptions {
+    fn default() -> Self {
+        Self { line_skip: 1.5, scale_floor: 0.3, usable_height: 0.92 }
+    }
+}
+
+/// One typeset line, in output page points (y-up).
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypesetLine {
+    pub text: String,
+    pub x: f64,
+    pub y: f64,
+    pub size: f64,
+}
+
+/// The verdict of the scale search for one paragraph.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypesetOutput {
+    pub lines: Vec<TypesetLine>,
+    pub scale: f64,
+    /// Lines that fit inside the region at the chosen scale.
+    pub placed_lines: usize,
+    pub overflow: bool,
+}
+
+/// Character widths in per-1000-em units, cached per run.
+pub(crate) struct WidthCache<'a> {
+    font: &'a FontRef<'a>,
+    cache: std::collections::HashMap<char, f64>,
+}
+
+impl<'a> WidthCache<'a> {
+    pub fn new(font: &'a FontRef<'a>) -> Self {
+        Self { font, cache: std::collections::HashMap::new() }
+    }
+
+    /// Advance width of one character at `size` points.
+    pub fn width(&mut self, ch: char, size: f64) -> f64 {
+        let units = *self
+            .cache
+            .entry(ch)
+            .or_insert_with(|| {
+                let gid = self.font.charmap().map(ch).unwrap_or(GlyphId::NOTDEF);
+                self.font
+                    .glyph_metrics(Size::new(1000.0), LocationRef::default())
+                    .advance_width(gid)
+                    .unwrap_or(1000.0) as f64
+            });
+        units / 1000.0 * size
+    }
+}
+
+fn is_cjk_breakable(ch: char) -> bool {
+    matches!(ch as u32,
+        0x3000..=0x303F   // CJK punctuation
+        | 0x3040..=0x30FF // kana
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF // ideographs
+        | 0xAC00..=0xD7AF // hangul syllables
+        | 0xF900..=0xFAFF
+        | 0xFF00..=0xFFEF // fullwidth forms
+    )
+}
+
+/// Splits text into wrap tokens: CJK runs break per character, everything
+/// else groups into whitespace-delimited words.
+fn wrap_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut word = String::new();
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !word.is_empty() {
+                tokens.push(std::mem::take(&mut word));
+            }
+            continue;
+        }
+        if is_cjk_breakable(ch) {
+            if !word.is_empty() {
+                tokens.push(std::mem::take(&mut word));
+            }
+            tokens.push(ch.to_string());
+        } else {
+            word.push(ch);
+        }
+    }
+    if !word.is_empty() {
+        tokens.push(word);
+    }
+    tokens
+}
+
+/// Greedy line wrap at a fixed size; a single overlong token is emitted as
+/// its own line (hard-break is a later slice).
+fn wrap_lines(widths: &mut WidthCache<'_>, text: &str, max_width: f64, size: f64) -> Vec<String> {
+    let tokens = wrap_tokens(text);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut current_width = 0.0;
+    for token in tokens {
+        let token_width: f64 = token.chars().map(|ch| widths.width(ch, size)).sum();
+        let space_width = if current.is_empty() { 0.0 } else { widths.width(' ', size) };
+        if !current.is_empty() && current_width + space_width + token_width > max_width {
+            lines.push(std::mem::take(&mut current));
+            current_width = 0.0;
+        }
+        if !current.is_empty() {
+            current.push(' ');
+            current_width += space_width;
+        }
+        current.push_str(&token);
+        current_width += token_width;
+    }
+    if !current.is_empty() {
+        lines.push(current);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+/// Scale-fit search: 1.0 down by 0.05 to 0.6, then by 0.1 to the floor.
+/// Returns the wrapped lines at the first scale that fits the region height.
+pub fn typeset_paragraph(
+    font: &FontRef<'_>,
+    text: &str,
+    region_pt: [f64; 4],
+    base_size: f64,
+    options: &TypesetOptions,
+) -> TypesetOutput {
+    let mut widths = WidthCache::new(font);
+    let region_width = (region_pt[2] - region_pt[0]).max(1.0);
+    let region_height = ((region_pt[3] - region_pt[1]) * options.usable_height).max(1.0);
+    let mut scales: Vec<f64> = Vec::new();
+    let mut scale = 1.0f64;
+    while scale >= 0.6 {
+        scales.push(scale);
+        scale -= 0.05;
+        if scale < 0.6 - f64::EPSILON {
+            break;
+        }
+    }
+    let mut scale = 0.6f64;
+    while scale >= options.scale_floor {
+        scales.push(scale);
+        scale -= 0.1;
+        if scale < options.scale_floor - f64::EPSILON {
+            break;
+        }
+    }
+    for &scale in &scales {
+        let size = base_size * scale;
+        let lines = wrap_lines(&mut widths, text, region_width, size);
+        let line_advance = size * options.line_skip;
+        let needed = lines.len() as f64 * line_advance;
+        if needed <= region_height {
+            let baseline0 = region_pt[3] - size * 0.85;
+            let out_lines = lines
+                .iter()
+                .enumerate()
+                .map(|(index, line)| TypesetLine {
+                    text: line.clone(),
+                    x: region_pt[0],
+                    y: baseline0 - index as f64 * line_advance,
+                    size,
+                })
+                .collect();
+            return TypesetOutput {
+                lines: out_lines,
+                scale,
+                placed_lines: lines.len(),
+                overflow: false,
+            };
+        }
+    }
+    // Overflow: take the floor-scale wrap and keep what the height holds.
+    let scale = *scales.last().unwrap_or(&options.scale_floor);
+    let size = base_size * scale;
+    let lines = wrap_lines(&mut widths, text, region_width, size);
+    let line_advance = size * options.line_skip;
+    let capacity = ((region_height / line_advance).floor() as usize).max(1);
+    let baseline0 = region_pt[3] - size * 0.85;
+    let out_lines = lines
+        .iter()
+        .take(capacity)
+        .enumerate()
+        .map(|(index, line)| TypesetLine {
+            text: line.clone(),
+            x: region_pt[0],
+            y: baseline0 - index as f64 * line_advance,
+            size,
+        })
+        .collect();
+    TypesetOutput { lines: out_lines, scale, placed_lines: capacity, overflow: true }
+}
+
+/// Per-page and whole-run reports for the QA gate.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct TranslatePageReport {
+    pub page: u32,
+    pub removed_text_objects: usize,
+    pub removed_bytes: usize,
+    pub cloned_forms: usize,
+    pub shared_streams: usize,
+    pub unscanned_streams: usize,
+    pub paragraphs: usize,
+    pub translated: usize,
+    pub overflowed: usize,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct DualTranslateReport {
+    pub pages: Vec<TranslatePageReport>,
+    pub total_paragraphs: usize,
+    pub translated: usize,
+    pub overflowed: usize,
+    pub untranslated: usize,
+}
+
+/// The simulated-translation dual output: original pages untouched, a
+/// text-stripped clone right after each carrying the (perturbed)
+/// translation.  `font_data` must cover the output characters — it is
+/// embedded once as a subset Type0/CIDFontType2 with Identity-H and a
+/// generated ToUnicode map, shared by every clone page.
+pub fn translate_dual(
+    input: &PdfFile,
+    font_data: &[u8],
+    options: &TypesetOptions,
+    seed: u64,
+) -> Result<(Vec<u8>, DualTranslateReport), WriteError> {
+    if input.version.is_none() {
+        return Err(WriteError::NotPdf);
+    }
+    if input.was_encrypted().unwrap_or(false) {
+        return Err(WriteError::EncryptedInput);
+    }
+    let mut document = input
+        .document()
+        .map_err(|error| WriteError::Parse(error.to_string()))?;
+    let font = FontRef::new(font_data)
+        .map_err(|error| WriteError::Edit(format!("font parse failed: {error}")))?;
+
+    // Phase A: interpret every page and build the semantic paragraphs.
+    let info = document_info(&document)
+        .map_err(|error| WriteError::Edit(error.to_string()))?;
+    let mut ir = DocIr::default();
+    let mut page_meta: Vec<(ObjectId, [f64; 4])> = Vec::new();
+    for page in &info.pages {
+        let mut interpreter = Interpreter::for_page(
+            &document,
+            page.object_id,
+            page.index,
+            page.page_box.clone(),
+        );
+        interpreter
+            .run_page(&document, page.object_id)
+            .map_err(|error| WriteError::Edit(format!("page {}: {error}", page.index)))?;
+        let layout = interpreter.finish();
+        let height_pt = (page.page_box.crop.top - page.page_box.crop.bottom) as f64
+            / 1_000_000.0;
+        let paragraphs = build_paragraphs(&layout, height_pt);
+        let size = [
+            page.page_box.crop.right,
+            page.page_box.crop.top,
+        ];
+        ir.pages.push(torcular_layout::SemPage {
+            index: page.index,
+            size,
+            paragraphs,
+        });
+        let region_pt = [
+            page.page_box.crop.left as f64 / 1_000_000.0,
+            page.page_box.crop.bottom as f64 / 1_000_000.0,
+            page.page_box.crop.right as f64 / 1_000_000.0,
+            page.page_box.crop.top as f64 / 1_000_000.0,
+        ];
+        page_meta.push((page.object_id, region_pt));
+    }
+
+    // Phase B: simulated translation.
+    let mut provider = PerturbationProvider::new(seed, 15, 60);
+    ir.apply_translation(&mut provider);
+
+    // Phase C: clone every page with its text spliced out.
+    let mut clone_ids = Vec::with_capacity(page_meta.len());
+    let mut reports = Vec::with_capacity(page_meta.len());
+    for (page, (object_id, _)) in ir.pages.iter().zip(&page_meta) {
+        let cloned = clone_page_without_text(&mut document, *object_id)?;
+        reports.push(TranslatePageReport {
+            page: page.index,
+            removed_text_objects: cloned.stats.removed_text_objects,
+            removed_bytes: cloned.stats.removed_bytes,
+            cloned_forms: cloned.stats.cloned_forms,
+            shared_streams: cloned.stats.shared_streams,
+            unscanned_streams: cloned.stats.unscanned_streams,
+            paragraphs: page.paragraphs.len(),
+            ..TranslatePageReport::default()
+        });
+        clone_ids.push(cloned.page_id);
+    }
+
+    // Phase D: typeset every translated paragraph against its region.
+    let mut typeset: Vec<Vec<(Option<TypesetOutput>, torcular_layout::Rect)>> = Vec::new();
+    let mut all_texts: Vec<String> = Vec::new();
+    for (page, (_, page_region)) in ir.pages.iter().zip(&page_meta) {
+        let mut page_out = Vec::new();
+        for paragraph in &page.paragraphs {
+            let Some(translation) = &paragraph.translation else {
+                page_out.push((None, paragraph.region));
+                continue;
+            };
+            let text = translation.translatable_text();
+            let region_pt = [
+                paragraph.region.left as f64 / 1_000_000.0,
+                paragraph.region.bottom as f64 / 1_000_000.0,
+                paragraph.region.right as f64 / 1_000_000.0,
+                paragraph.region.top as f64 / 1_000_000.0,
+            ];
+            // A paragraph region is already page-space; no crop offset needed
+            // because the interpreter emits user-space geometry.
+            let _ = page_region;
+            let output = typeset_paragraph(&font, &text, region_pt, paragraph.size_pt, options);
+            for line in &output.lines {
+                all_texts.push(line.text.clone());
+            }
+            page_out.push((Some(output), paragraph.region));
+        }
+        typeset.push(page_out);
+    }
+
+    // Phase E: embed one output font, then append cover+text ops per clone.
+    let (font_id, remapper) = create_subset_font(
+        &mut document,
+        font_data,
+        all_texts.iter().map(String::as_str),
+        &font,
+        "TranslateOut",
+    )?;
+    let mut report = DualTranslateReport::default();
+    for (page_index, page_out) in typeset.iter().enumerate() {
+        let mut overflowed = 0usize;
+        let mut translated = 0usize;
+        let mut operations: Vec<Operation> = Vec::new();
+        for (output, region) in page_out.iter() {
+            let Some(output) = output else { continue };
+            translated += 1;
+            if output.overflow {
+                overflowed += 1;
+            }
+            // White cover over the source region.
+            let (x, y, w, h) = (
+                region.left as f64 / 1_000_000.0,
+                region.bottom as f64 / 1_000_000.0,
+                (region.right - region.left) as f64 / 1_000_000.0,
+                (region.top - region.bottom) as f64 / 1_000_000.0,
+            );
+            operations.push(Operation::new("q", vec![]));
+            operations.push(Operation::new(
+                "rg",
+                vec![Object::Real(1.0), Object::Real(1.0), Object::Real(1.0)],
+            ));
+            operations.push(Operation::new(
+                "re",
+                vec![
+                    Object::Real(x as f32),
+                    Object::Real(y as f32),
+                    Object::Real(w.max(0.0) as f32),
+                    Object::Real(h.max(0.0) as f32),
+                ],
+            ));
+            operations.push(Operation::new("f", vec![]));
+            operations.push(Operation::new("Q", vec![]));
+            for line in &output.lines {
+                let mut bytes = Vec::new();
+                for ch in line.text.chars() {
+                    let old_gid = font.charmap().map(ch).unwrap_or(GlyphId::NOTDEF);
+                    let gid = remapper.get(old_gid.to_u32() as u16).unwrap_or(0);
+                    bytes.extend_from_slice(&gid.to_be_bytes());
+                }
+                operations.push(Operation::new("q", vec![]));
+                operations.push(Operation::new("BT", vec![]));
+                operations.push(Operation::new(
+                    "Tf",
+                    vec![Object::Name(b"FOverlay".to_vec()), Object::Real(line.size.max(0.1) as f32)],
+                ));
+                operations.push(Operation::new(
+                    "Tm",
+                    vec![
+                        Object::Real(1.0),
+                        Object::Real(0.0),
+                        Object::Real(0.0),
+                        Object::Real(1.0),
+                        Object::Real(line.x as f32),
+                        Object::Real(line.y as f32),
+                    ],
+                ));
+                operations.push(Operation::new(
+                    "Tj",
+                    vec![Object::String(bytes, StringFormat::Hexadecimal)],
+                ));
+                operations.push(Operation::new("ET", vec![]));
+                operations.push(Operation::new("Q", vec![]));
+            }
+        }
+        let content = encode_operations(operations)?;
+        append_content_stream(&mut document, clone_ids[page_index], &content)?;
+        add_font_resource(&mut document, clone_ids[page_index], font_id)?;
+        let page_report = &mut reports[page_index];
+        page_report.translated = translated;
+        page_report.overflowed = overflowed;
+        report.pages.push(page_report.clone());
+        report.total_paragraphs += page_out.len();
+        report.translated += translated;
+        report.overflowed += overflowed;
+    }
+    report.untranslated = report.total_paragraphs.saturating_sub(report.translated);
+
+    // Full write: the clone structure is not incremental-friendly (new pages
+    // rewrite the page tree), and the model keeps the input file pristine.
+    let mut output = Vec::new();
+    document
+        .save_to(&mut output)
+        .map_err(|error| WriteError::Serialize(error.to_string()))?;
+    Ok((output, report))
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -575,6 +1025,147 @@ mod tests {
         let pages: Vec<ObjectId> = document.page_iter().collect();
         assert_eq!(pages, vec![page_id, cloned.page_id, second, cloned2.page_id]);
         assert_eq!(root_page_count(&document), 4);
+    }
+
+    #[test]
+    fn typesetting_scales_down_and_clips_overflow() {
+        let font_data =
+            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+        let font = FontRef::new(font_data).expect("font");
+        let options = TypesetOptions::default();
+
+        // A comfortable region: 300x100 pt with 12 pt text fits at scale 1.
+        let out = typeset_paragraph(&font, "Hello world, this fits.", [0.0, 0.0, 300.0, 100.0], 12.0, &options);
+        assert!(!out.overflow);
+        assert!((out.scale - 1.0).abs() < 1e-9);
+
+        // A long text in a small region must shrink; at the floor it clips.
+        let long_text = "The quick brown fox jumps over the lazy dog. ".repeat(8);
+        let out = typeset_paragraph(&font, &long_text, [0.0, 0.0, 60.0, 20.0], 12.0, &options);
+        assert!(out.overflow);
+        assert!(out.scale <= options.scale_floor + 1e-9);
+        // Placed lines never exceed what the height can hold.
+        let line_advance = out.scale * 12.0 * options.line_skip;
+        let capacity = ((20.0 * options.usable_height / line_advance).floor() as usize).max(1);
+        assert_eq!(out.placed_lines, capacity);
+        assert_eq!(out.lines.len(), capacity);
+    }
+
+    #[test]
+    fn wrap_breaks_cjk_per_character() {
+        let font_data =
+            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+        let font = FontRef::new(font_data).expect("font");
+        let mut widths = WidthCache::new(&font);
+        // 5 CJK chars at 10 pt in a 25 pt-wide region: at most 2 per line
+        // when the first char is wide enough — the point is per-char breaks.
+        let lines = wrap_lines(&mut widths, "你好世界测试", 24.0, 10.0);
+        assert!(lines.len() >= 2, "CJK must break per character: {lines:?}");
+        for line in &lines {
+            let width: f64 = line.chars().map(|ch| widths.width(ch, 10.0)).sum();
+            assert!(width <= 24.0 + 1e-6, "line {line:?} exceeds the region");
+        }
+    }
+
+    #[test]
+    fn dual_translate_produces_original_plus_clone_pairs() {
+        // A one-page document the interpreter can actually read: Helvetica
+        // standard-14 with WinAnsi text.
+        let mut document = Document::new();
+        let font_ref = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Font".into()),
+            "Subtype" => Object::Name("Type1".into()),
+            "BaseFont" => Object::Name("Helvetica".into()),
+            "Encoding" => Object::Name("WinAnsiEncoding".into()),
+        }));
+        let content = b"BT /F1 12 Tf 72 400 Td (Hello World, this is a paragraph to translate.) Tj ET\n0 0 1 rg 50 50 200 100 re f";
+        let content_id = document.add_object(Stream::new(Dictionary::new(), content.to_vec()));
+        let page_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Page".into()),
+            "MediaBox" => Object::Array(vec![Object::Integer(0), Object::Integer(0), Object::Integer(612), Object::Integer(792)]),
+            "Resources" => Object::Dictionary(dictionary! { "Font" => Object::Dictionary(dictionary! { "F1" => Object::Reference(font_ref) }) }),
+            "Contents" => Object::Reference(content_id),
+        }));
+        let kids_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Pages".into()),
+            "Kids" => Object::Array(vec![Object::Reference(page_id)]),
+            "Count" => Object::Integer(1),
+        }));
+        let catalog_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Catalog".into()),
+            "Pages" => Object::Reference(kids_id),
+        }));
+        document.trailer.set("Root", catalog_id);
+        document
+            .get_dictionary_mut(page_id)
+            .and_then(|dict| {
+                dict.set("Parent", Object::Reference(kids_id));
+                Ok(())
+            })
+            .ok();
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("save fixture");
+        let input = PdfFile::from_bytes(bytes);
+
+        let font_data =
+            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+        let (output, report) =
+            translate_dual(&input, font_data, &TypesetOptions::default(), 7)
+                .expect("dual translate");
+
+        // Report: one paragraph found, translated by the perturbation
+        // provider, nothing lost.
+        assert_eq!(report.pages.len(), 1);
+        assert_eq!(report.total_paragraphs, 1);
+        assert_eq!(report.translated, 1);
+        assert_eq!(report.pages[0].removed_text_objects, 1);
+
+        // The output document parses and has original + clone.
+        let result = PdfFile::from_bytes(output);
+        let document = result.document().expect("parse output");
+        let pages: Vec<ObjectId> = document.page_iter().collect();
+        assert_eq!(pages.len(), 2);
+
+        // Clone contents: no original WinAnsi Tj, but the embedded output
+        // font resource is present.
+        let mut clone_has_overlay = false;
+        let mut clone_has_original_text = false;
+        for id in document.get_page_contents(pages[1]) {
+            let stream = document.get_object(id).and_then(Object::as_stream).expect("stream");
+            let data = stream.get_plain_content().expect("content");
+            let text = String::from_utf8_lossy(&data);
+            if text.contains("FOverlay") {
+                clone_has_overlay = true;
+            }
+            if text.contains("(Hello World") {
+                clone_has_original_text = true;
+            }
+        }
+        assert!(clone_has_overlay, "clone carries the translation stream");
+        assert!(!clone_has_original_text, "clone must not carry the original text");
+
+        // The embedded font: a Type0 with Identity-H in the clone resources.
+        let page_dict = document.get_dictionary(pages[1]).expect("page dict");
+        let resources_id = page_dict
+            .get(b"Resources")
+            .and_then(Object::as_reference)
+            .expect("clone resources ref");
+        let resources = document.get_dictionary(resources_id).expect("resources");
+        let font_id = resources
+            .get(b"Font")
+            .and_then(Object::as_reference)
+            .or_else(|_| {
+                resources
+                    .get(b"Font")
+                    .and_then(|value| value.as_dict().map(|_| resources.get(b"Font").expect("x").clone()))
+            })
+            .expect("font entry");
+        let font_dict = match &font_id {
+            Object::Reference(id) => document.get_dictionary(*id).expect("font dict"),
+            Object::Dictionary(dict) => dict,
+            other => panic!("unexpected font value: {other:?}"),
+        };
+        assert!(!font_dict.is_empty());
     }
 
     #[test]
