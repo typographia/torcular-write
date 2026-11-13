@@ -84,8 +84,15 @@ pub fn clone_page_without_text(
     page_dict.set("Resources", Object::Reference(resources_id));
 
     // Content streams: shared when text-free, spliced when they carry text.
+    // The whole run is wrapped in one `q` … `Q` pair of tiny streams (ISO
+    // 32000-2 §7.8.2 treats the streams as one concatenation, so an
+    // unbalanced `q` or a clip left active at the end of the source content
+    // would otherwise leak into the appended translation stream and clip it
+    // away).
     let content_ids = document.get_page_contents(source_page);
-    let mut contents: Vec<Object> = Vec::with_capacity(content_ids.len());
+    let q_id = document.add_object(Stream::new(Dictionary::new(), b"q\n".to_vec()));
+    let q_close_id = document.add_object(Stream::new(Dictionary::new(), b"Q\n".to_vec()));
+    let mut contents: Vec<Object> = vec![Object::Reference(q_id)];
     for content_id in content_ids {
         let scanned = document
             .get_object(content_id)
@@ -118,13 +125,10 @@ pub fn clone_page_without_text(
         let new_id = document.add_object(Stream::new(dict, kept));
         contents.push(Object::Reference(new_id));
     }
+    contents.push(Object::Reference(q_close_id));
     page_dict.set(
         "Contents",
-        match contents.len() {
-            1 => contents.into_iter().next().unwrap_or(Object::Null),
-            0 => Object::Null,
-            _ => Object::Array(contents),
-        },
+        Object::Array(contents),
     );
 
     let page_id = document.add_object(Object::Dictionary(page_dict));
@@ -979,10 +983,11 @@ mod tests {
         assert_eq!(cloned.stats.shared_streams, 1);
         assert_eq!(cloned.stats.removed_text_objects, 1); // the form
         assert_eq!(cloned.stats.cloned_forms, 1);
-        // The stream object is the same reference.
+        // The source stream object is shared inside the q/Q wrapper.
         let ids = document.get_page_contents(cloned.page_id);
+        assert_eq!(ids.len(), 3); // q, source stream, Q
         let source_ids = document.get_page_contents(page_id);
-        assert_eq!(ids, source_ids);
+        assert_eq!(ids[1], source_ids[0]);
     }
 
     #[test]
@@ -1112,6 +1117,7 @@ mod tests {
         let (output, report) =
             translate_dual(&input, font_data, &TypesetOptions::default(), 7)
                 .expect("dual translate");
+        let _ = std::fs::write("/tmp/dual_out.pdf", &output);
 
         // Report: one paragraph found, translated by the perturbation
         // provider, nothing lost.
