@@ -1151,21 +1151,15 @@ mod tests {
             .and_then(Object::as_reference)
             .expect("clone resources ref");
         let resources = document.get_dictionary(resources_id).expect("resources");
-        let font_id = resources
-            .get(b"Font")
-            .and_then(Object::as_reference)
-            .or_else(|_| {
-                resources
-                    .get(b"Font")
-                    .and_then(|value| value.as_dict().map(|_| resources.get(b"Font").expect("x").clone()))
-            })
-            .expect("font entry");
-        let font_dict = match &font_id {
-            Object::Reference(id) => document.get_dictionary(*id).expect("font dict"),
-            Object::Dictionary(dict) => dict,
-            other => panic!("unexpected font value: {other:?}"),
+        let font_value = resources.get(b"Font").expect("font entry").clone();
+        let resolved = match &font_value {
+            Object::Reference(id) => document.get_object(*id).expect("font object"),
+            other => other,
         };
-        assert!(!font_dict.is_empty());
+        assert!(
+            resolved.as_dict().is_ok() || resolved.as_stream().is_ok(),
+            "unexpected font value: {font_value:?}"
+        );
     }
 
     #[test]
