@@ -186,7 +186,7 @@ fn translate_line_matrix(matrix: TextMatrix, tx: f64, ty: f64) -> TextMatrix {
 /// operator positions text and therefore may appear between two fragments of
 /// the same line.
 fn apply_text_positioning(operation: &Operation, state: &mut EditTextState) -> bool {
-    match operation.operator.as_str() {
+    match operation.operator.as_ref() {
         "BT" => {
             state.line_matrix = IDENTITY_MATRIX;
             true
@@ -711,7 +711,7 @@ fn edit_operations(
     let mut index = 0usize;
     while index < operations.len() {
         let mut operation = operations[index].clone();
-        match operation.operator.as_str() {
+        match operation.operator.as_ref() {
             "q" => {
                 stack.push(state.clone());
                 output.push(operation);
@@ -774,7 +774,7 @@ fn edit_operations(
                 output.push(operation);
             }
             "Tj" | "TJ" | "'" | "\"" => {
-                let line_break = matches!(operation.operator.as_str(), "'" | "\"");
+                let line_break = matches!(operation.operator.as_ref(), "'" | "\"");
                 let from_quote = operation.operator == "\"";
                 let mut line_move = Vec::new();
                 if from_quote {
@@ -808,7 +808,7 @@ fn edit_operations(
                 // one baseline before falling back to a per-operator match: a
                 // translation map built from `layout dump` is keyed by line
                 // text, not by the producer's arbitrary operator split.
-                if matches!(operation.operator.as_str(), "Tj" | "TJ") {
+                if matches!(operation.operator.as_ref(), "Tj" | "TJ") {
                     if let Some(group) = scan_show_group(operations, index, &state, &font)? {
                         if let Some((source, target, original_width)) =
                             match_show_group(&group, mapping)
@@ -1093,7 +1093,7 @@ fn scan_show_group(
     let mut index = start + 1;
 
     while index < operations.len() {
-        match operations[index].operator.as_str() {
+        match operations[index].operator.as_ref() {
             "Tj" | "TJ" => {
                 if !same_baseline(simulated.line_matrix, baseline, font.vertical) {
                     break;
@@ -1337,7 +1337,7 @@ fn decode_with_font(font: &Font, bytes: &[u8]) -> String {
 }
 
 fn show_text(operation: &Operation, font: &Font) -> Option<String> {
-    match operation.operator.as_str() {
+    match operation.operator.as_ref() {
         "Tj" | "'" => operation
             .operands
             .last()
@@ -1425,7 +1425,7 @@ fn show_width(operation: &Operation, font: &Font, state: &EditTextState) -> Opti
             bytes_width(font, bytes, state)
         }
     };
-    match operation.operator.as_str() {
+    match operation.operator.as_ref() {
         "Tj" | "'" => operation
             .operands
             .last()
@@ -1610,7 +1610,7 @@ fn replace_operation_with_bytes(
             items.push(Object::Real(adjustment as f32));
         }
     }
-    operation.operator = "TJ".to_string();
+    operation.operator = "TJ".into();
     operation.operands = vec![Object::Array(items)];
     Ok(())
 }
@@ -2392,7 +2392,7 @@ mod tests {
             parsed
                 .operations
                 .iter()
-                .filter(|op| matches!(op.operator.as_str(), "Tj" | "TJ"))
+                .filter(|op| matches!(op.operator.as_ref(), "Tj" | "TJ"))
                 .count(),
             1
         );
@@ -2741,7 +2741,7 @@ mod tests {
         let shows = parsed
             .operations
             .iter()
-            .filter(|op| matches!(op.operator.as_str(), "Tj" | "TJ"))
+            .filter(|op| matches!(op.operator.as_ref(), "Tj" | "TJ"))
             .count();
         assert_eq!(shows, 1, "the dropped operator must not paint an empty run");
     }
@@ -2772,7 +2772,7 @@ mod tests {
         let shows = parsed
             .operations
             .iter()
-            .filter(|op| matches!(op.operator.as_str(), "Tj" | "TJ"))
+            .filter(|op| matches!(op.operator.as_ref(), "Tj" | "TJ"))
             .count();
         assert_eq!(shows, 1);
         // The positioning operator stays, so a following `Td` is still
