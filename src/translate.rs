@@ -338,6 +338,12 @@ fn insert_page_after(
             WriteError::Edit("source page has no /Parent; page tree surgery refused".into())
         })?;
 
+    // Stamp the new page's /Parent now that it is known (clones copy it
+    // from their source; fresh padding pages do not have one yet).
+    if let Ok(new_dict) = document.get_dictionary_mut(new_page) {
+        new_dict.set("Parent", Object::Reference(parent_id));
+    }
+
     // Insert into the parent's Kids after the source entry.
     let parent_dict = document
         .get_dictionary_mut(parent_id)
@@ -455,6 +461,10 @@ pub struct TypesetOutput {
     pub scale: f64,
     /// Lines that fit inside the region at the chosen scale.
     pub placed_lines: usize,
+    /// Wrapped lines that did not fit; empty unless [`Self::overflow`].
+    /// The flow pass moves these to a padding page pair (left: the source
+    /// remainder, right: this translation remainder).
+    pub remainder_lines: Vec<String>,
     pub overflow: bool,
 }
 
@@ -604,6 +614,7 @@ pub fn typeset_paragraph(
                 lines: out_lines,
                 scale,
                 placed_lines: lines.len(),
+                remainder_lines: Vec::new(),
                 overflow: false,
             };
         }
@@ -626,7 +637,25 @@ pub fn typeset_paragraph(
             size,
         })
         .collect();
-    TypesetOutput { lines: out_lines, scale, placed_lines: capacity, overflow: true }
+    let remainder_lines = lines.iter().skip(capacity).cloned().collect();
+    TypesetOutput {
+        lines: out_lines,
+        scale,
+        placed_lines: capacity,
+        remainder_lines,
+        overflow: true,
+    }
+}
+
+/// One overflowed paragraph awaiting its padding page pair.
+#[derive(Clone, Debug)]
+struct PaddingJob {
+    src_page: u32,
+    paragraph_id: u32,
+    /// The continuation shown on the LEFT padding page (source language).
+    source_remainder: String,
+    /// Wrapped translation lines for the RIGHT padding page.
+    translation_remainder: Vec<String>,
 }
 
 /// Per-page and whole-run reports for the QA gate.
@@ -650,6 +679,10 @@ pub struct DualTranslateReport {
     pub translated: usize,
     pub overflowed: usize,
     pub untranslated: usize,
+    /// Padding page pairs inserted after the page pairs whose paragraphs
+    /// overflowed (two pages per job: source continuation | translation
+    /// continuation).
+    pub padding_pairs: usize,
 }
 
 /// The simulated-translation dual output: original pages untouched, a
@@ -735,8 +768,13 @@ pub fn translate_dual(
     }
 
     // Phase D: typeset every translated paragraph against its region.
+    // Overflow paragraphs queue a padding job: the pair inserted after this
+    // page pair carries the remainder (left: the source continuation, right:
+    // the translation continuation), keeping the invariant that every right
+    // page traces to its same-pair left page.
     let mut typeset: Vec<Vec<(Option<TypesetOutput>, torcular_layout::Rect)>> = Vec::new();
     let mut all_texts: Vec<String> = Vec::new();
+    let mut padding_jobs: Vec<PaddingJob> = Vec::new();
     for (page, (_, page_region)) in ir.pages.iter().zip(&page_meta) {
         let mut page_out = Vec::new();
         for paragraph in &page.paragraphs {
@@ -757,6 +795,31 @@ pub fn translate_dual(
             let output = typeset_paragraph(&font, &text, region_pt, paragraph.size_pt, options);
             for line in &output.lines {
                 all_texts.push(line.text.clone());
+            }
+            if output.overflow && !output.remainder_lines.is_empty() {
+                // The source share of the remainder is proportional (v1):
+                // the perturbed translation has no per-line source alignment,
+                // so the left padding page shows the matching share of the
+                // source paragraph, marked as a continuation.
+                let placed_chars: usize = output.lines.iter().map(|line| line.text.chars().count()).sum();
+                let total_chars = placed_chars + output.remainder_lines.iter().map(|line| line.chars().count()).sum::<usize>();
+                let source_chars: Vec<char> = paragraph.text.translatable_text().chars().collect();
+                let keep = if total_chars > 0 {
+                    ((source_chars.len() as u64 * placed_chars as u64) / total_chars.max(1) as u64) as usize
+                } else {
+                    source_chars.len()
+                };
+                let source_remainder: String = source_chars[keep.min(source_chars.len())..].iter().collect();
+                all_texts.push(source_remainder.clone());
+                for line in &output.remainder_lines {
+                    all_texts.push(line.clone());
+                }
+                padding_jobs.push(PaddingJob {
+                    src_page: page.index,
+                    paragraph_id: paragraph.id,
+                    source_remainder,
+                    translation_remainder: output.remainder_lines.clone(),
+                });
             }
             page_out.push((Some(output), paragraph.region));
         }
@@ -847,6 +910,134 @@ pub fn translate_dual(
         report.total_paragraphs += page_out.len();
         report.translated += translated;
         report.overflowed += overflowed;
+    }
+    // Phase F: padding page pairs for the overflow jobs.  Each job appends
+    // two plain pages after the last pair built so far, keeping the pairs
+    // order stable: … [orig_i | clone_i] [padL | padR] … The left page
+    // carries the source continuation, the right one the translation
+    // continuation — both drawn with the shared output font.
+    if !padding_jobs.is_empty() {
+        // The insertion anchor: the last object of the current page tree
+        // (the final clone).  New pages chain after it in order.
+        let mut anchor_page = *clone_ids.last().ok_or_else(|| {
+            WriteError::Edit("padding jobs without any cloned page".into())
+        })?;
+        let text_area = {
+            let (_, first_region) = page_meta.first().ok_or_else(|| {
+                WriteError::Edit("padding jobs without page geometry".into())
+            })?;
+            [first_region[0] + 36.0, first_region[1] + 36.0, first_region[2] - 36.0, first_region[3] - 36.0]
+        };
+        let page_size = page_meta
+            .first()
+            .map(|(_, region)| *region)
+            .unwrap_or([0.0, 0.0, 612.0, 792.0]);
+        for job in &padding_jobs {
+            let mut make_padding_page = |label: &str, body: &str, document: &mut Document| -> Result<ObjectId, WriteError> {
+                let size = page_size;
+                let mut operations: Vec<Operation> = Vec::new();
+                operations.push(Operation::new("q", vec![]));
+                operations.push(Operation::new(
+                    "BT",
+                    vec![],
+                ));
+                operations.push(Operation::new(
+                    "Tf",
+                    vec![Object::Name(b"FOverlay".to_vec()), Object::Real(9.0)],
+                ));
+                operations.push(Operation::new(
+                    "Tm",
+                    vec![
+                        Object::Real(1.0),
+                        Object::Real(0.0),
+                        Object::Real(0.0),
+                        Object::Real(1.0),
+                        Object::Real(text_area[0] as f32),
+                        Object::Real(text_area[3] as f32),
+                    ],
+                ));
+                let mut label_bytes = Vec::new();
+                for ch in label.chars() {
+                    let old_gid = font.charmap().map(ch).unwrap_or(GlyphId::NOTDEF);
+                    let gid = remapper.get(old_gid.to_u32() as u16).unwrap_or(0);
+                    label_bytes.extend_from_slice(&gid.to_be_bytes());
+                }
+                operations.push(Operation::new(
+                    "Tj",
+                    vec![Object::String(label_bytes, StringFormat::Hexadecimal)],
+                ));
+                operations.push(Operation::new("ET", vec![]));
+                operations.push(Operation::new("Q", vec![]));
+                // Body: typeset over the remaining area under the label.
+                let body_region = [text_area[0], text_area[1], text_area[2], text_area[3] - 18.0];
+                let output = typeset_paragraph(&font, body, body_region, 10.0, options);
+                for line in &output.lines {
+                    let mut bytes = Vec::new();
+                    for ch in line.text.chars() {
+                        let old_gid = font.charmap().map(ch).unwrap_or(GlyphId::NOTDEF);
+                        let gid = remapper.get(old_gid.to_u32() as u16).unwrap_or(0);
+                        bytes.extend_from_slice(&gid.to_be_bytes());
+                    }
+                    operations.push(Operation::new("q", vec![]));
+                    operations.push(Operation::new("BT", vec![]));
+                    operations.push(Operation::new(
+                        "Tf",
+                        vec![Object::Name(b"FOverlay".to_vec()), Object::Real(line.size.max(0.1) as f32)],
+                    ));
+                    operations.push(Operation::new(
+                        "Tm",
+                        vec![
+                            Object::Real(1.0),
+                            Object::Real(0.0),
+                            Object::Real(0.0),
+                            Object::Real(1.0),
+                            Object::Real(line.x as f32),
+                            Object::Real(line.y as f32),
+                        ],
+                    ));
+                    operations.push(Operation::new(
+                        "Tj",
+                        vec![Object::String(bytes, StringFormat::Hexadecimal)],
+                    ));
+                    operations.push(Operation::new("ET", vec![]));
+                    operations.push(Operation::new("Q", vec![]));
+                }
+                let content = encode_operations(operations)?;
+                let content_id = document.add_object(Stream::new(dictionary! {}, content));
+                let page_id = document.add_object(Object::Dictionary(dictionary! {
+                    "Type" => Object::Name("Page".into()),
+                    "MediaBox" => Object::Array(vec![
+                        Object::Real(size[0] as f32),
+                        Object::Real(size[1] as f32),
+                        Object::Real(size[2] as f32),
+                        Object::Real(size[3] as f32),
+                    ]),
+                    "Resources" => Object::Dictionary(dictionary! {
+                        "Font" => Object::Dictionary(dictionary! { "FOverlay" => Object::Reference(font_id) }),
+                    }),
+                    "Contents" => Object::Reference(content_id),
+                }));
+                Ok(page_id)
+            };
+
+            let left_label = format!(
+                "\u{2022} Original (continued) \u{2014} p{} para {}",
+                job.src_page, job.paragraph_id
+            );
+            let right_label = format!(
+                "\u{2022} Translation (continued) \u{2014} p{} para {}",
+                job.src_page, job.paragraph_id
+            );
+            let left_body = job.source_remainder.clone();
+            let right_body = job.translation_remainder.join(" ");
+            let left_page = make_padding_page(&left_label, &left_body, &mut document)?;
+            insert_page_after(&mut document, anchor_page, left_page)?;
+            anchor_page = left_page;
+            let right_page = make_padding_page(&right_label, &right_body, &mut document)?;
+            insert_page_after(&mut document, anchor_page, right_page)?;
+            anchor_page = right_page;
+        }
+        report.padding_pairs = padding_jobs.len();
     }
     report.untranslated = report.total_paragraphs.saturating_sub(report.translated);
 
@@ -1080,6 +1271,83 @@ mod tests {
         for line in &lines {
             let width: f64 = line.chars().map(|ch| widths.width(ch, 10.0)).sum();
             assert!(width <= 24.0 + 1e-6, "line {line:?} exceeds the region");
+        }
+    }
+
+    #[test]
+    fn overflow_creates_padding_page_pair() {
+        // Same fixture, but a scale floor of 1.0 (no shrink allowed) and a
+        // tiny usable height forces the long paragraph to overflow.
+        let mut document = Document::new();
+        let font_ref = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Font".into()),
+            "Subtype" => Object::Name("Type1".into()),
+            "BaseFont" => Object::Name("Helvetica".into()),
+            "Encoding" => Object::Name("WinAnsiEncoding".into()),
+        }));
+        let long_text = "Repeated words to overflow";
+        let content = format!(
+            "BT /F1 12 Tf 72 400 Td ({long_text}) Tj 0 -14 Td (the tiny region we force below) Tj 0 -14 Td (and more filler text on a third line) Tj ET\n0 0 1 rg 50 50 200 100 re f"
+        );
+        let content_id = document.add_object(Stream::new(Dictionary::new(), content.into_bytes()));
+        let page_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Page".into()),
+            "MediaBox" => Object::Array(vec![Object::Integer(0), Object::Integer(0), Object::Integer(400), Object::Integer(200)]),
+            "Resources" => Object::Dictionary(dictionary! { "Font" => Object::Dictionary(dictionary! { "F1" => Object::Reference(font_ref) }) }),
+            "Contents" => Object::Reference(content_id),
+        }));
+        let kids_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Pages".into()),
+            "Kids" => Object::Array(vec![Object::Reference(page_id)]),
+            "Count" => Object::Integer(1),
+        }));
+        let catalog_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Catalog".into()),
+            "Pages" => Object::Reference(kids_id),
+        }));
+        document.trailer.set("Root", catalog_id);
+        if let Ok(dict) = document.get_dictionary_mut(page_id) {
+            dict.set("Parent", Object::Reference(kids_id));
+        }
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("save fixture");
+        let input = PdfFile::from_bytes(bytes);
+
+        let font_data =
+            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+        let options = TypesetOptions { line_skip: 1.5, scale_floor: 1.0, usable_height: 0.1 };
+        let (output, report) = translate_dual(&input, font_data, &options, 11).expect("dual");
+
+        assert!(report.overflowed >= 1, "forced overflow: {}", report.overflowed);
+        assert_eq!(report.padding_pairs, report.overflowed);
+        // Page order: [orig, clone, padL, padR].
+        let result = PdfFile::from_bytes(output);
+        let out_document = result.document().expect("parse output");
+        let pages: Vec<ObjectId> = out_document.page_iter().collect();
+        assert_eq!(pages.len(), 4);
+        // The padding pair carries no original text and both carry the
+        // overlay font.
+        for index in [2usize, 3] {
+            let dict = out_document.get_dictionary(pages[index]).expect("pad page");
+            assert!(dict.get(b"Annots").is_err());
+            let contents = out_document.get_page_contents(pages[index]);
+            let text: String = contents
+                .iter()
+                .filter_map(|id| {
+                    let Ok(object) = out_document.get_object(*id) else {
+                        return None;
+                    };
+                    let Ok(stream) = object.as_stream() else {
+                        return None;
+                    };
+                    let Ok(bytes) = stream.get_plain_content() else {
+                        return None;
+                    };
+                    Some(String::from_utf8_lossy(&bytes).into_owned())
+                })
+                .collect();
+            assert!(text.contains("FOverlay"), "pad page {index} draws text");
+            assert!(!text.contains("Repeated words to overflow"), "pad page {index} must not carry original WinAnsi text");
         }
     }
 
