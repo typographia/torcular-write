@@ -1046,7 +1046,7 @@ fn fonts_from_resources(
         };
         if let Some(dict) = dict {
             fonts.insert(
-                name.clone(),
+                name.to_vec(),
                 Font::from_dict_with_search(document, dict, search),
             );
         }
