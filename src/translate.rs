@@ -647,6 +647,18 @@ pub fn typeset_paragraph(
     }
 }
 
+/// Characters the text extractor keeps: drops C0/C1 controls and
+/// word-joiners the interpreter filters, so a check sample written on the
+/// page is comparable with what extraction returns.
+fn sanitize_check_text(text: &str) -> String {
+    text.chars()
+        .filter(|ch| {
+            let code = *ch as u32;
+            !matches!(code, 0x00..=0x1F | 0x7F..=0x9F | 0xFEFF | 0x00AD)
+        })
+        .collect()
+}
+
 /// One overflowed paragraph awaiting its padding page pair.
 #[derive(Clone, Debug)]
 struct PaddingJob {
@@ -683,6 +695,26 @@ pub struct DualTranslateReport {
     /// overflowed (two pages per job: source continuation | translation
     /// continuation).
     pub padding_pairs: usize,
+    /// Per-paragraph readback checks for [`verify_dual`] (not serialized
+    /// with the QA JSON; consumers use the Association records instead).
+    #[serde(skip)]
+    pub checks: Vec<OutputCheck>,
+}
+
+/// One paragraph's readback expectation: a translation line sample that
+/// must extract from the clone page, and a source prefix that must NOT
+/// (word-shuffled translations reuse source words, so the prefix check is
+/// skipped when it cannot be discriminating).
+#[derive(Clone, Debug)]
+pub struct OutputCheck {
+    /// 1-based page number of the clone page in the OUTPUT document.
+    pub out_page: u32,
+    /// Prefix of a placed translation line.
+    pub sample: String,
+    /// Prefix of the source paragraph text.
+    pub source_prefix: String,
+    /// The source prefix is too short/shuffled-shared to check absence.
+    pub skip_leak: bool,
 }
 
 /// The simulated-translation dual output: original pages untouched, a
@@ -772,23 +804,46 @@ pub fn translate_dual(
     // page pair carries the remainder (left: the source continuation, right:
     // the translation continuation), keeping the invariant that every right
     // page traces to its same-pair left page.
-    let mut typeset: Vec<Vec<(Option<TypesetOutput>, torcular_layout::Rect)>> = Vec::new();
+    let mut typeset: Vec<Vec<(Option<TypesetOutput>, torcular_layout::Rect, u32, String)>> = Vec::new();
     let mut all_texts: Vec<String> = Vec::new();
     let mut padding_jobs: Vec<PaddingJob> = Vec::new();
     for (page, (_, page_region)) in ir.pages.iter().zip(&page_meta) {
         let mut page_out = Vec::new();
         for paragraph in &page.paragraphs {
+            // Clamp the region into the page box: mis-grouped columns can
+            // produce regions that stick out, and glyphs placed outside the
+            // page are dropped by readers and by the readback extractor.
+            let page_w = page.size[0] as f64 / 1_000_000.0;
+            let page_h = page.size[1] as f64 / 1_000_000.0;
+            let clamp_axis = |value: f64, low: f64, high: f64| value.clamp(low, high);
+            let clamped_region = torcular_layout::Rect {
+                left: clamp_axis(paragraph.region.left as f64 / 1_000_000.0, 0.0, page_w)
+                    .mul_add(1_000_000.0, 0.0) as i64,
+                bottom: clamp_axis(paragraph.region.bottom as f64 / 1_000_000.0, 0.0, page_h)
+                    .mul_add(1_000_000.0, 0.0) as i64,
+                right: clamp_axis(paragraph.region.right as f64 / 1_000_000.0, 0.0, page_w)
+                    .mul_add(1_000_000.0, 0.0) as i64,
+                top: clamp_axis(paragraph.region.top as f64 / 1_000_000.0, 0.0, page_h)
+                    .mul_add(1_000_000.0, 0.0) as i64,
+            };
+            let region_pt = [
+                clamped_region.left as f64 / 1_000_000.0,
+                clamped_region.bottom as f64 / 1_000_000.0,
+                clamped_region.right as f64 / 1_000_000.0,
+                clamped_region.top as f64 / 1_000_000.0,
+            ];
             let Some(translation) = &paragraph.translation else {
-                page_out.push((None, paragraph.region));
+                page_out.push((None, clamped_region, paragraph.id, String::new()));
                 continue;
             };
-            let text = translation.translatable_text();
-            let region_pt = [
-                paragraph.region.left as f64 / 1_000_000.0,
-                paragraph.region.bottom as f64 / 1_000_000.0,
-                paragraph.region.right as f64 / 1_000_000.0,
-                paragraph.region.top as f64 / 1_000_000.0,
-            ];
+            // Drop characters the output font cannot map: unmapped chars
+            // draw as gid 0 (no ToUnicode entry), which readers and the
+            // readback extractor drop — sometimes the whole line.
+            let text: String = translation
+                .translatable_text()
+                .chars()
+                .filter(|ch| ch.is_whitespace() || font.charmap().map(*ch).is_some())
+                .collect();
             // A paragraph region is already page-space; no crop offset needed
             // because the interpreter emits user-space geometry.
             let _ = page_region;
@@ -796,6 +851,7 @@ pub fn translate_dual(
             for line in &output.lines {
                 all_texts.push(line.text.clone());
             }
+            let _ = paragraph.id;
             if output.overflow && !output.remainder_lines.is_empty() {
                 // The source share of the remainder is proportional (v1):
                 // the perturbed translation has no per-line source alignment,
@@ -809,7 +865,11 @@ pub fn translate_dual(
                 } else {
                     source_chars.len()
                 };
-                let source_remainder: String = source_chars[keep.min(source_chars.len())..].iter().collect();
+                let source_remainder: String = source_chars[keep.min(source_chars.len())..]
+                    .iter()
+                    .copied()
+                    .filter(|ch| ch.is_whitespace() || font.charmap().map(*ch).is_some())
+                    .collect();
                 all_texts.push(source_remainder.clone());
                 for line in &output.remainder_lines {
                     all_texts.push(line.clone());
@@ -821,7 +881,7 @@ pub fn translate_dual(
                     translation_remainder: output.remainder_lines.clone(),
                 });
             }
-            page_out.push((Some(output), paragraph.region));
+            page_out.push((Some(output), clamped_region, paragraph.id, paragraph.text.translatable_text()));
         }
         typeset.push(page_out);
     }
@@ -835,15 +895,89 @@ pub fn translate_dual(
         "TranslateOut",
     )?;
     let mut report = DualTranslateReport::default();
+    let mut checks: Vec<OutputCheck> = Vec::new();
     for (page_index, page_out) in typeset.iter().enumerate() {
         let mut overflowed = 0usize;
         let mut translated = 0usize;
         let mut operations: Vec<Operation> = Vec::new();
-        for (output, region) in page_out.iter() {
+        for (output, region, _paragraph_id, source_text) in page_out.iter() {
             let Some(output) = output else { continue };
             translated += 1;
             if output.overflow {
                 overflowed += 1;
+            }
+            // Readback check: a placed translation line sample (or the first
+            // remainder line) and the source prefix for the leak check.
+            {
+                let sample_source = output
+                    .lines
+                    .first()
+                    .map(|line| line.text.as_str())
+                    .unwrap_or_else(|| output.remainder_lines.first().map(String::as_str).unwrap_or(""));
+                let sample: String = sanitize_check_text(sample_source).chars().take(24).collect();
+                // The leak probe needs a long-enough exact word run: the
+                // perturbed translation reuses source words (shuffled), and
+                // citation placeholders are drawn verbatim, so short or
+                // placeholder-dominated paragraphs cannot discriminate.
+                let words: Vec<&str> = source_text.split_whitespace().collect();
+                let skip_leak = words.len() < 8;
+                let source_prefix: String = if skip_leak {
+                    String::new()
+                } else {
+                    sanitize_check_text(
+                        &words.iter().take(5).cloned().collect::<Vec<_>>().join(" "),
+                    )
+                };
+                checks.push(OutputCheck {
+                    out_page: 0, // filled after Phase F knows the pair layout
+                    sample,
+                    source_prefix,
+                    skip_leak,
+                });
+            }
+            // Traceability link: the clone region jumps to the source page
+            // at the region top (/XYZ destination).
+            {
+                let orig_page_id = page_meta[page_index].0;
+                let rect = [
+                    region.left as f64 / 1_000_000.0,
+                    region.bottom as f64 / 1_000_000.0,
+                    region.right as f64 / 1_000_000.0,
+                    region.top as f64 / 1_000_000.0,
+                ];
+                let annot = Object::Dictionary(dictionary! {
+                    "Type" => Object::Name("Annot".into()),
+                    "Subtype" => Object::Name("Link".into()),
+                    "Rect" => Object::Array(vec![
+                        Object::Real(rect[0] as f32),
+                        Object::Real(rect[1] as f32),
+                        Object::Real(rect[2] as f32),
+                        Object::Real(rect[3] as f32),
+                    ]),
+                    "Border" => Object::Array(vec![Object::Integer(0), Object::Integer(0), Object::Integer(0)]),
+                    "F" => Object::Integer(4),
+                    "A" => Object::Dictionary(dictionary! {
+                        "S" => Object::Name("GoTo".into()),
+                        "D" => Object::Array(vec![
+                            Object::Reference(orig_page_id),
+                            Object::Name("XYZ".into()),
+                            Object::Null,
+                            Object::Real(rect[3] as f32),
+                            Object::Null,
+                        ]),
+                    }),
+                });
+                let annot_id = document.add_object(annot);
+                let clone_dict = document
+                    .get_dictionary_mut(clone_ids[page_index])
+                    .map_err(|error| WriteError::Edit(error.to_string()))?;
+                let entry = Object::Reference(annot_id);
+                match clone_dict.get_mut(b"Annots") {
+                    Ok(Object::Array(annots)) => annots.push(entry),
+                    _ => {
+                        clone_dict.set("Annots", Object::Array(vec![entry]));
+                    }
+                }
             }
             // White cover over the source region.
             let (x, y, w, h) = (
@@ -917,11 +1051,10 @@ pub fn translate_dual(
     // carries the source continuation, the right one the translation
     // continuation — both drawn with the shared output font.
     if !padding_jobs.is_empty() {
-        // The insertion anchor: the last object of the current page tree
-        // (the final clone).  New pages chain after it in order.
-        let mut anchor_page = *clone_ids.last().ok_or_else(|| {
-            WriteError::Edit("padding jobs without any cloned page".into())
-        })?;
+        // Per-page insertion anchors: each job's pair goes inline right
+        // after that page's clone (and any earlier job's pair on the same
+        // page chains after it).
+        let mut anchors = clone_ids.clone();
         let text_area = {
             let (_, first_region) = page_meta.first().ok_or_else(|| {
                 WriteError::Edit("padding jobs without page geometry".into())
@@ -933,7 +1066,7 @@ pub fn translate_dual(
             .map(|(_, region)| *region)
             .unwrap_or([0.0, 0.0, 612.0, 792.0]);
         for job in &padding_jobs {
-            let mut make_padding_page = |label: &str, body: &str, document: &mut Document| -> Result<ObjectId, WriteError> {
+            let make_padding_page = |label: &str, body: &str, document: &mut Document| -> Result<ObjectId, WriteError> {
                 let size = page_size;
                 let mut operations: Vec<Operation> = Vec::new();
                 operations.push(Operation::new("q", vec![]));
@@ -1030,15 +1163,49 @@ pub fn translate_dual(
             );
             let left_body = job.source_remainder.clone();
             let right_body = job.translation_remainder.join(" ");
+            // job.src_page is the 1-based source page number.
+            let anchor_index = job.src_page.saturating_sub(1) as usize;
             let left_page = make_padding_page(&left_label, &left_body, &mut document)?;
-            insert_page_after(&mut document, anchor_page, left_page)?;
-            anchor_page = left_page;
+            insert_page_after(&mut document, anchors[anchor_index], left_page)?;
+            anchors[anchor_index] = left_page;
             let right_page = make_padding_page(&right_label, &right_body, &mut document)?;
-            insert_page_after(&mut document, anchor_page, right_page)?;
-            anchor_page = right_page;
+            insert_page_after(&mut document, anchors[anchor_index], right_page)?;
+            anchors[anchor_index] = right_page;
         }
         report.padding_pairs = padding_jobs.len();
     }
+    // Readback page numbers: with per-page inline padding pairs, clone i
+    // (1-based source) lands on output page 2i plus two pages per padding
+    // pair inserted before it.
+    {
+        // Count jobs per page, then assign.
+        let mut jobs_per_page: std::collections::BTreeMap<u32, usize> = Default::default();
+        for job in &padding_jobs {
+            *jobs_per_page.entry(job.src_page).or_insert(0) += 1;
+        }
+        let mut accumulated = 0usize;
+        let mut check_iter = 0usize;
+        for (index, page) in ir.pages.iter().enumerate() {
+            let clone_page_number = (2 * (index + 1) + 2 * accumulated) as u32;
+            // Advance by the checks this page actually produced (translated
+            // paragraphs), not the raw paragraph count — untranslated or
+            // empty paragraphs push no check and would shift every later
+            // page number.
+            let page_checks = page
+                .paragraphs
+                .iter()
+                .filter(|paragraph| paragraph.translation.is_some())
+                .count();
+            for _ in 0..page_checks {
+                if let Some(check) = checks.get_mut(check_iter) {
+                    check.out_page = clone_page_number;
+                }
+                check_iter += 1;
+            }
+            accumulated += jobs_per_page.get(&page.index).copied().unwrap_or(0);
+        }
+    }
+    report.checks = checks;
     report.untranslated = report.total_paragraphs.saturating_sub(report.translated);
 
     // Full write: the clone structure is not incremental-friendly (new pages
@@ -1050,6 +1217,80 @@ pub fn translate_dual(
     Ok((output, report))
 }
 
+
+/// Readback gate for a dual-translation output: re-parses the bytes and
+/// checks every paragraph expectation — the translation sample extracts
+/// from the clone page, and the source prefix does not (unless the check
+/// is marked undiscriminating).  Padding pairs count toward the page
+/// total.  Fails closed: any missing sample or leaked source fails the
+/// whole document.
+pub fn verify_dual(
+    output_bytes: &[u8],
+    report: &DualTranslateReport,
+) -> Result<VerifyDualReport, WriteError> {
+    let input = PdfFile::from_bytes(output_bytes.to_vec());
+    let document = input
+        .document()
+        .map_err(|error| WriteError::Parse(error.to_string()))?;
+    let page_count = document.page_iter().count() as u32;
+    let expected_pages = report.pages.len() as u32 * 2 + report.padding_pairs as u32 * 2;
+
+    let mut missing = Vec::new();
+    let mut leaked = Vec::new();
+    let mut checked = 0usize;
+    for check in &report.checks {
+        checked += 1;
+        let Some(clone_id) = document.page_iter().nth(check.out_page.saturating_sub(1) as usize) else {
+            missing.push((check.out_page, check.sample.clone()));
+            continue;
+        };
+        let mut interpreter = Interpreter::for_page(
+            &document,
+            clone_id,
+            check.out_page.saturating_sub(1),
+            Default::default(),
+        );
+        if interpreter.run_page(&document, clone_id).is_err() {
+            missing.push((check.out_page, check.sample.clone()));
+            continue;
+        }
+        let layout = interpreter.finish();
+        let page_text = layout
+            .blocks
+            .iter()
+            .flat_map(|block| block.lines.iter().map(|line| line.text.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !page_text.contains(&check.sample) {
+            missing.push((check.out_page, check.sample.clone()));
+        }
+        if !check.skip_leak && page_text.contains(&check.source_prefix) {
+            leaked.push((check.out_page, check.source_prefix.clone()));
+        }
+    }
+    let pages_ok = page_count == expected_pages && missing.is_empty() && leaked.is_empty();
+    Ok(VerifyDualReport {
+        pages_expected: expected_pages,
+        pages_found: page_count,
+        checked,
+        missing,
+        leaked,
+        passed: pages_ok,
+    })
+}
+
+/// The verdict of [`verify_dual`].
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct VerifyDualReport {
+    pub pages_expected: u32,
+    pub pages_found: u32,
+    pub checked: usize,
+    /// (output page, missing translation sample)
+    pub missing: Vec<(u32, String)>,
+    /// (output page, leaked source prefix)
+    pub leaked: Vec<(u32, String)>,
+    pub passed: bool,
+}
 
 #[cfg(test)]
 mod tests {
@@ -1272,6 +1513,97 @@ mod tests {
             let width: f64 = line.chars().map(|ch| widths.width(ch, 10.0)).sum();
             assert!(width <= 24.0 + 1e-6, "line {line:?} exceeds the region");
         }
+    }
+
+    #[test]
+    fn verify_gate_passes_on_good_output_and_fails_on_tampered() {
+        let font_data =
+            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+        // Reuse the canonical one-page fixture by building it here.
+        let mut document = Document::new();
+        let font_ref = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Font".into()),
+            "Subtype" => Object::Name("Type1".into()),
+            "BaseFont" => Object::Name("Helvetica".into()),
+            "Encoding" => Object::Name("WinAnsiEncoding".into()),
+        }));
+        let content = b"BT /F1 12 Tf 72 400 Td (Hello World, this is a paragraph to translate.) Tj ET\n0 0 1 rg 50 50 200 100 re f";
+        let content_id = document.add_object(Stream::new(Dictionary::new(), content.to_vec()));
+        let page_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Page".into()),
+            "MediaBox" => Object::Array(vec![Object::Integer(0), Object::Integer(0), Object::Integer(612), Object::Integer(792)]),
+            "Resources" => Object::Dictionary(dictionary! { "Font" => Object::Dictionary(dictionary! { "F1" => Object::Reference(font_ref) }) }),
+            "Contents" => Object::Reference(content_id),
+        }));
+        let kids_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Pages".into()),
+            "Kids" => Object::Array(vec![Object::Reference(page_id)]),
+            "Count" => Object::Integer(1),
+        }));
+        let catalog_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Catalog".into()),
+            "Pages" => Object::Reference(kids_id),
+        }));
+        document.trailer.set("Root", catalog_id);
+        if let Ok(dict) = document.get_dictionary_mut(page_id) {
+            dict.set("Parent", Object::Reference(kids_id));
+        }
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("save");
+        let input = PdfFile::from_bytes(bytes);
+
+        let (output, report) =
+            translate_dual(&input, font_data, &TypesetOptions::default(), 7).expect("dual");
+        let verification = verify_dual(&output, &report).expect("verify runs");
+        assert!(verification.passed, "good output must pass: {verification:?}");
+        assert_eq!(verification.pages_found, 2);
+        assert_eq!(verification.checked, report.checks.len());
+        // The traceability link exists on the clone: /Annots with a GoTo
+        // action to the original page.
+        {
+            let out_document = PdfFile::from_bytes(output.clone())
+                .document()
+                .expect("parse");
+            let clone_id = out_document.page_iter().nth(1).expect("clone");
+            let dict = out_document.get_dictionary(clone_id).expect("clone dict");
+            let annots_value = dict.get(b"Annots").cloned().expect("annots");
+            let annots_object = match &annots_value {
+                Object::Reference(id) => out_document.get_object(*id).expect("annots obj").clone(),
+                other => other.clone(),
+            };
+            let annot_ids: Vec<ObjectId> = match &annots_object {
+                Object::Array(items) => items
+                    .iter()
+                    .filter_map(|item| item.as_reference().ok())
+                    .collect(),
+                Object::Dictionary(_) => match &annots_value {
+                    Object::Reference(id) => vec![*id],
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            };
+            assert!(!annot_ids.is_empty(), "at least one link annotation");
+            let annot = out_document.get_object(annot_ids[0]).expect("annot");
+            let action = annot
+                .as_dict()
+                .and_then(|dict| dict.get(b"A"))
+                .and_then(Object::as_dict)
+                .expect("GoTo action");
+            assert_eq!(action.get(b"S").and_then(Object::as_name).unwrap(), b"GoTo");
+            let dest = action.get(b"D").and_then(Object::as_array).expect("dest");
+            assert!(matches!(dest.first(), Some(Object::Reference(_))), "dest to original page");
+        }
+
+        // Tampered output: blank the clone's overlay text → verify fails.
+        let mut tampered = output.clone();
+        let needle = b"FOverlay";
+        if let Some(at) = tampered.windows(needle.len()).position(|window| window == needle) {
+            for byte in &mut tampered[at..at + needle.len()] {
+                *byte = b'X';
+            }
+        }
+        let verification = verify_dual(&tampered, &report).expect("verify runs");
+        assert!(!verification.passed, "tampered output must fail: {verification:?}");
     }
 
     #[test]
