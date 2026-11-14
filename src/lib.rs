@@ -1789,7 +1789,7 @@ fn cover_operations(cover: Option<[f32; 4]>) -> Vec<Operation> {
     ]
 }
 
-fn win_ansi_code(ch: char) -> Option<u8> {
+pub(crate) fn win_ansi_code(ch: char) -> Option<u8> {
     match ch {
         '\u{20AC}' => Some(0x80),
         '\u{201A}' => Some(0x82),

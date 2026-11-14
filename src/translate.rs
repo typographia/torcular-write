@@ -14,12 +14,12 @@
 //! objects so pages still sharing them keep theirs).  Text spans come from
 //! [`torcular_content::scan_text_spans`].
 
-use torcular_content::{scan_text_spans, TextSpans};
+use torcular_content::{page_fonts, scan_text_spans, TextSpans};
 use torcular_syntax::lopdf::content::{Content, Operation};
 use torcular_syntax::lopdf::{dictionary, Dictionary, ObjectId, Stream, StringFormat};
 use torcular_syntax::{Document, Object, PdfFile};
 
-use crate::{add_font_resource, create_subset_font, WriteError};
+use crate::{add_font_resource, create_subset_font, win_ansi_code, WriteError};
 
 /// What one page clone did, for the QA report.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -435,7 +435,8 @@ use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use torcular_content::{document_info, Interpreter};
 use torcular_layout::{
-    build_paragraphs, DocIr, ParagraphStatus, PerturbationProvider, TranslationProvider,
+    build_paragraphs, build_paragraphs_full, DocIr, ParagraphStatus, PerturbationProvider,
+    SourceLine, TranslationProvider,
 };
 
 /// Greedy typesetting options (v1: no justification, no hyphenation).
@@ -693,8 +694,12 @@ pub struct AssociationRecord {
 struct PaddingJob {
     src_page: u32,
     paragraph_id: u32,
-    /// The continuation shown on the LEFT padding page (source language).
-    source_remainder: String,
+    left_label: String,
+    right_label: String,
+    /// The continuation shown on the LEFT padding page: the paragraph's own
+    /// tail source lines, re-emitted in the original typography (original
+    /// font resource, size and baselines) rather than the output font.
+    source_tail: Vec<SourceLine>,
     /// Wrapped translation lines for the RIGHT padding page.
     translation_remainder: Vec<String>,
 }
@@ -774,6 +779,7 @@ pub fn translate_dual(
         .map_err(|error| WriteError::Edit(error.to_string()))?;
     let mut ir = DocIr::default();
     let mut page_meta: Vec<(ObjectId, [f64; 4])> = Vec::new();
+    let mut page_source_lines: Vec<Vec<Vec<SourceLine>>> = Vec::new();
     for page in &info.pages {
         let mut interpreter = Interpreter::for_page(
             &document,
@@ -787,7 +793,7 @@ pub fn translate_dual(
         let layout = interpreter.finish();
         let height_pt = (page.page_box.crop.top - page.page_box.crop.bottom) as f64
             / 1_000_000.0;
-        let paragraphs = build_paragraphs(&layout, height_pt);
+        let (paragraphs, _styles, source_lines) = build_paragraphs_full(&layout, height_pt);
         let size = [
             page.page_box.crop.right,
             page.page_box.crop.top,
@@ -804,6 +810,7 @@ pub fn translate_dual(
             page.page_box.crop.top as f64 / 1_000_000.0,
         ];
         page_meta.push((page.object_id, region_pt));
+        page_source_lines.push(source_lines);
     }
 
     // Phase B: simulated translation.
@@ -833,12 +840,19 @@ pub fn translate_dual(
     // page pair carries the remainder (left: the source continuation, right:
     // the translation continuation), keeping the invariant that every right
     // page traces to its same-pair left page.
-    let mut typeset: Vec<Vec<(Option<TypesetOutput>, torcular_layout::Rect, u32, String)>> = Vec::new();
+    let mut typeset: Vec<Vec<(Option<TypesetOutput>, torcular_layout::Rect, u32, String, Vec<SourceLine>)>> =
+        Vec::new();
     let mut all_texts: Vec<String> = Vec::new();
     let mut padding_jobs: Vec<PaddingJob> = Vec::new();
-    for (page, (_, page_region)) in ir.pages.iter().zip(&page_meta) {
+    for (page_position, (page, (_, page_region))) in
+        ir.pages.iter().zip(&page_meta).enumerate()
+    {
         let mut page_out = Vec::new();
-        for paragraph in &page.paragraphs {
+        for (paragraph_position, paragraph) in page.paragraphs.iter().enumerate() {
+            let paragraph_lines = page_source_lines
+                .get(page_position)
+                .and_then(|lines| lines.get(paragraph_position).cloned())
+                .unwrap_or_default();
             // Clamp the region into the page box: mis-grouped columns can
             // produce regions that stick out, and glyphs placed outside the
             // page are dropped by readers and by the readback extractor.
@@ -862,7 +876,7 @@ pub fn translate_dual(
                 clamped_region.top as f64 / 1_000_000.0,
             ];
             let Some(translation) = &paragraph.translation else {
-                page_out.push((None, clamped_region, paragraph.id, String::new()));
+                page_out.push((None, clamped_region, paragraph.id, String::new(), Vec::new()));
                 continue;
             };
             // Drop characters the output font cannot map: unmapped chars
@@ -880,37 +894,69 @@ pub fn translate_dual(
             for line in &output.lines {
                 all_texts.push(line.text.clone());
             }
-            let _ = paragraph.id;
             if output.overflow && !output.remainder_lines.is_empty() {
                 // The source share of the remainder is proportional (v1):
                 // the perturbed translation has no per-line source alignment,
-                // so the left padding page shows the matching share of the
-                // source paragraph, marked as a continuation.
+                // so the left padding page shows the matching tail of the
+                // paragraph's OWN source lines, re-emitted in the original
+                // typography (font resource, size and baselines).
                 let placed_chars: usize = output.lines.iter().map(|line| line.text.chars().count()).sum();
                 let total_chars = placed_chars + output.remainder_lines.iter().map(|line| line.chars().count()).sum::<usize>();
-                let source_chars: Vec<char> = paragraph.text.translatable_text().chars().collect();
                 let keep = if total_chars > 0 {
-                    ((source_chars.len() as u64 * placed_chars as u64) / total_chars.max(1) as u64) as usize
+                    ((paragraph_lines.len() as u64 * placed_chars as u64)
+                        / total_chars.max(1) as u64) as usize
                 } else {
-                    source_chars.len()
+                    paragraph_lines.len()
                 };
-                let source_remainder: String = source_chars[keep.min(source_chars.len())..]
-                    .iter()
-                    .copied()
-                    .filter(|ch| ch.is_whitespace() || font.charmap().map(*ch).is_some())
-                    .collect();
-                all_texts.push(source_remainder.clone());
+                let tail_start = keep.min(paragraph_lines.len());
+                let source_tail: Vec<SourceLine> = paragraph_lines[tail_start..].to_vec();
                 for line in &output.remainder_lines {
                     all_texts.push(line.clone());
+                }
+                // Labels must be covered by the output-font subset: push
+                // them with the job (kept ASCII-safe as well).
+                let left_label = format!(
+                    "[ Original (continued) - p{} para {} ]",
+                    page.index, paragraph.id
+                );
+                let right_label = format!(
+                    "[ Translation (continued) - p{} para {} ]",
+                    page.index, paragraph.id
+                );
+                all_texts.push(left_label.clone());
+                all_texts.push(right_label.clone());
+                if std::env::var("TORCULAR_PAD_DEBUG").is_ok() {
+                    eprintln!(
+                        "PADJOB src p{} para {} tail_lines {} body_chars {} psl_pages {} psl_paras {} pline0 {:?}",
+                        page.index,
+                        paragraph.id,
+                        source_tail.len(),
+                        text.chars().count(),
+                        page_source_lines.len(),
+                        page_source_lines.first().map(|lines| lines.len()).unwrap_or(0),
+                        page_source_lines
+                            .first()
+                            .and_then(|lines| lines.first())
+                            .and_then(|lines| lines.first())
+                            .map(|line| (line.text.clone(), line.baseline_pt))
+                    );
                 }
                 padding_jobs.push(PaddingJob {
                     src_page: page.index,
                     paragraph_id: paragraph.id,
-                    source_remainder,
+                    left_label,
+                    right_label,
+                    source_tail,
                     translation_remainder: output.remainder_lines.clone(),
                 });
             }
-            page_out.push((Some(output), clamped_region, paragraph.id, paragraph.text.translatable_text()));
+            page_out.push((
+                Some(output),
+                clamped_region,
+                paragraph.id,
+                paragraph.text.translatable_text(),
+                paragraph_lines,
+            ));
         }
         typeset.push(page_out);
     }
@@ -929,7 +975,7 @@ pub fn translate_dual(
         let mut overflowed = 0usize;
         let mut translated = 0usize;
         let mut operations: Vec<Operation> = Vec::new();
-        for (output, region, _paragraph_id, source_text) in page_out.iter() {
+        for (output, region, _paragraph_id, source_text, _paragraph_lines) in page_out.iter() {
             let Some(output) = output else { continue };
             translated += 1;
             if output.overflow {
@@ -1095,14 +1141,16 @@ pub fn translate_dual(
             .map(|(_, region)| *region)
             .unwrap_or([0.0, 0.0, 612.0, 792.0]);
         for job in &padding_jobs {
-            let make_padding_page = |label: &str, body: &str, document: &mut Document| -> Result<ObjectId, WriteError> {
+            let make_padding_page =
+                |resources_id: ObjectId,
+                 label: &str,
+                 body_ops: &[Operation],
+                 document: &mut Document|
+                 -> Result<ObjectId, WriteError> {
                 let size = page_size;
                 let mut operations: Vec<Operation> = Vec::new();
                 operations.push(Operation::new("q", vec![]));
-                operations.push(Operation::new(
-                    "BT",
-                    vec![],
-                ));
+                operations.push(Operation::new("BT", vec![]));
                 operations.push(Operation::new(
                     "Tf",
                     vec![Object::Name(b"FOverlay".to_vec()), Object::Real(9.0)],
@@ -1130,40 +1178,7 @@ pub fn translate_dual(
                 ));
                 operations.push(Operation::new("ET", vec![]));
                 operations.push(Operation::new("Q", vec![]));
-                // Body: typeset over the remaining area under the label.
-                let body_region = [text_area[0], text_area[1], text_area[2], text_area[3] - 18.0];
-                let output = typeset_paragraph(&font, body, body_region, 10.0, options);
-                for line in &output.lines {
-                    let mut bytes = Vec::new();
-                    for ch in line.text.chars() {
-                        let old_gid = font.charmap().map(ch).unwrap_or(GlyphId::NOTDEF);
-                        let gid = remapper.get(old_gid.to_u32() as u16).unwrap_or(0);
-                        bytes.extend_from_slice(&gid.to_be_bytes());
-                    }
-                    operations.push(Operation::new("q", vec![]));
-                    operations.push(Operation::new("BT", vec![]));
-                    operations.push(Operation::new(
-                        "Tf",
-                        vec![Object::Name(b"FOverlay".to_vec()), Object::Real(line.size.max(0.1) as f32)],
-                    ));
-                    operations.push(Operation::new(
-                        "Tm",
-                        vec![
-                            Object::Real(1.0),
-                            Object::Real(0.0),
-                            Object::Real(0.0),
-                            Object::Real(1.0),
-                            Object::Real(line.x as f32),
-                            Object::Real(line.y as f32),
-                        ],
-                    ));
-                    operations.push(Operation::new(
-                        "Tj",
-                        vec![Object::String(bytes, StringFormat::Hexadecimal)],
-                    ));
-                    operations.push(Operation::new("ET", vec![]));
-                    operations.push(Operation::new("Q", vec![]));
-                }
+                operations.extend(body_ops.iter().cloned());
                 let content = encode_operations(operations)?;
                 let content_id = document.add_object(Stream::new(dictionary! {}, content));
                 let page_id = document.add_object(Object::Dictionary(dictionary! {
@@ -1174,30 +1189,155 @@ pub fn translate_dual(
                         Object::Real(size[2] as f32),
                         Object::Real(size[3] as f32),
                     ]),
-                    "Resources" => Object::Dictionary(dictionary! {
-                        "Font" => Object::Dictionary(dictionary! { "FOverlay" => Object::Reference(font_id) }),
-                    }),
+                    "Resources" => Object::Reference(resources_id),
                     "Contents" => Object::Reference(content_id),
                 }));
                 Ok(page_id)
             };
 
-            let left_label = format!(
-                "\u{2022} Original (continued) \u{2014} p{} para {}",
-                job.src_page, job.paragraph_id
-            );
-            let right_label = format!(
-                "\u{2022} Translation (continued) \u{2014} p{} para {}",
-                job.src_page, job.paragraph_id
-            );
-            let left_body = job.source_remainder.clone();
-            let right_body = job.translation_remainder.join(" ");
             // job.src_page is the 1-based source page number.
             let anchor_index = job.src_page.saturating_sub(1) as usize;
-            let left_page = make_padding_page(&left_label, &left_body, &mut document)?;
+
+            // LEFT: the tail source lines re-emitted in the ORIGINAL
+            // typography — the same font resources, sizes and baselines the
+            // source page used.  Resources: a fresh dict whose /Font copies
+            // the original page's font entries (shared references) plus the
+            // output font for the label.
+            let orig_page_id = page_meta[anchor_index].0;
+            let orig_resources = document
+                .get_dictionary(orig_page_id)
+                .and_then(|dict| dict.get(b"Resources"))
+                .cloned()
+                .unwrap_or(Object::Null);
+            let mut font_entries = Dictionary::new();
+            let resolved_resources = match &orig_resources {
+                Object::Reference(id) => document.get_object(*id).ok(),
+                other => Some(other),
+            };
+            let font_dict_entries: Option<Dictionary> = resolved_resources
+                .and_then(|resolved| resolved.as_dict().ok().cloned())
+                .and_then(|resources| resources.get(b"Font").ok().cloned())
+                .and_then(|font_value| match &font_value {
+                    Object::Reference(id) => document
+                        .get_object(*id)
+                        .and_then(Object::as_dict)
+                        .ok()
+                        .cloned(),
+                    Object::Dictionary(dict) => Some(dict.clone()),
+                    _ => None,
+                });
+            if let Some(entries) = font_dict_entries {
+                for (name, value) in entries.iter() {
+                    font_entries.set(name.clone(), value.clone());
+                }
+            }
+            font_entries.set("FOverlay", Object::Reference(font_id));
+            let left_resources = Object::Dictionary(dictionary! {
+                "Font" => Object::Dictionary(font_entries),
+            });
+            let left_resources_id =
+                document.add_object(left_resources);
+
+            let mut left_body: Vec<Operation> = Vec::new();
+            let source_fonts = page_fonts(&document, orig_page_id);
+            // `line.font` carries the font's base name ("Helvetica"); the
+            // page resource key may differ ("F1") — resolve by base name.
+            for line in &job.source_tail {
+                let mut resource_name = line.font.as_bytes().to_vec();
+                let mut font_object = source_fonts.get(&resource_name);
+                if font_object.is_none_or(|font| font.base_name != line.font) {
+                    for (name, font) in source_fonts.iter() {
+                        if font.base_name == line.font {
+                            resource_name = name.clone();
+                            font_object = Some(font);
+                            break;
+                        }
+                    }
+                }
+                let Some(font_object) = font_object else {
+                    continue;
+                };
+                // Re-encode with the source font; a char the source font
+                // cannot encode again is dropped (it could not render on
+                // the source page either).
+                let Some(bytes) = font_object.encode_text(&line.text) else {
+                    continue;
+                };
+                left_body.push(Operation::new("q", vec![]));
+                left_body.push(Operation::new("BT", vec![]));
+                left_body.push(Operation::new(
+                    "Tf",
+                    vec![Object::Name(resource_name), Object::Real(line.size_pt.max(0.1) as f32)],
+                ));
+                left_body.push(Operation::new(
+                    "Tm",
+                    vec![
+                        Object::Real(1.0),
+                        Object::Real(0.0),
+                        Object::Real(0.0),
+                        Object::Real(1.0),
+                        Object::Real(line.x_pt as f32),
+                        Object::Real(line.baseline_pt as f32),
+                    ],
+                ));
+                left_body.push(Operation::new(
+                    "Tj",
+                    vec![Object::String(bytes, StringFormat::Hexadecimal)],
+                ));
+                left_body.push(Operation::new("ET", vec![]));
+                left_body.push(Operation::new("Q", vec![]));
+            }
+
+            // RIGHT: the translation remainder in the output font, stacked
+            // downward from the text-area top.
+            let mut right_body: Vec<Operation> = Vec::new();
+            let right_line_advance = 10.0 * options.line_skip;
+            for (line_index, line) in job.translation_remainder.iter().enumerate() {
+                let mut bytes = Vec::new();
+                for ch in line.chars() {
+                    let old_gid = font.charmap().map(ch).unwrap_or(GlyphId::NOTDEF);
+                    let gid = remapper.get(old_gid.to_u32() as u16).unwrap_or(0);
+                    bytes.extend_from_slice(&gid.to_be_bytes());
+                }
+                right_body.push(Operation::new("q", vec![]));
+                right_body.push(Operation::new("BT", vec![]));
+                right_body.push(Operation::new(
+                    "Tf",
+                    vec![Object::Name(b"FOverlay".to_vec()), Object::Real(10.0)],
+                ));
+                right_body.push(Operation::new(
+                    "Tm",
+                    vec![
+                        Object::Real(1.0),
+                        Object::Real(0.0),
+                        Object::Real(0.0),
+                        Object::Real(1.0),
+                        Object::Real(text_area[0] as f32),
+                        Object::Real((text_area[3] - 24.0 - line_index as f64 * right_line_advance) as f32),
+                    ],
+                ));
+                right_body.push(Operation::new(
+                    "Tj",
+                    vec![Object::String(bytes, StringFormat::Hexadecimal)],
+                ));
+                right_body.push(Operation::new("ET", vec![]));
+                right_body.push(Operation::new("Q", vec![]));
+            }
+
+            let left_page =
+                make_padding_page(left_resources_id, &job.left_label, &left_body, &mut document)?;
             insert_page_after(&mut document, anchors[anchor_index], left_page)?;
             anchors[anchor_index] = left_page;
-            let right_page = make_padding_page(&right_label, &right_body, &mut document)?;
+            let right_resources = Object::Dictionary(dictionary! {
+                "Font" => Object::Dictionary(dictionary! { "FOverlay" => Object::Reference(font_id) }),
+            });
+            let right_resources_id = document.add_object(right_resources);
+            let right_page = make_padding_page(
+                right_resources_id,
+                &job.right_label,
+                &right_body,
+                &mut document,
+            )?;
             insert_page_after(&mut document, anchors[anchor_index], right_page)?;
             anchors[anchor_index] = right_page;
         }
@@ -1991,6 +2131,7 @@ mod tests {
             include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
         let options = TypesetOptions { line_skip: 1.5, scale_floor: 1.0, usable_height: 0.1 };
         let (output, report) = translate_dual(&input, font_data, &options, 11).expect("dual");
+        let _ = std::fs::write("/tmp/dual_overflow.pdf", &output);
 
         assert!(report.overflowed >= 1, "forced overflow: {}", report.overflowed);
         assert_eq!(report.padding_pairs, report.overflowed);
