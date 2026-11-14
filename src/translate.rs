@@ -659,6 +659,24 @@ fn sanitize_check_text(text: &str) -> String {
         .collect()
 }
 
+/// One paragraph's machine-readable association record, serialized into the
+/// output's /Names /EmbeddedFiles so external tools (dual-to-mono
+/// conversion, QA) consume the pairing without re-running the IR.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct AssociationRecord {
+    pub paragraph: u32,
+    pub src_page: u32,
+    /// Source region in points [left, bottom, right, top].
+    pub src_region: [f64; 4],
+    /// 1-based output page number of the clone carrying the translation.
+    pub out_page: u32,
+    /// Clamped region on the clone, in points.
+    pub out_region: [f64; 4],
+    pub status: String,
+    pub class: String,
+    pub scale: f64,
+}
+
 /// One overflowed paragraph awaiting its padding page pair.
 #[derive(Clone, Debug)]
 struct PaddingJob {
@@ -1177,6 +1195,7 @@ pub fn translate_dual(
     // Readback page numbers: with per-page inline padding pairs, clone i
     // (1-based source) lands on output page 2i plus two pages per padding
     // pair inserted before it.
+    let mut associations: Vec<AssociationRecord> = Vec::new();
     {
         // Count jobs per page, then assign.
         let mut jobs_per_page: std::collections::BTreeMap<u32, usize> = Default::default();
@@ -1187,26 +1206,64 @@ pub fn translate_dual(
         let mut check_iter = 0usize;
         for (index, page) in ir.pages.iter().enumerate() {
             let clone_page_number = (2 * (index + 1) + 2 * accumulated) as u32;
-            // Advance by the checks this page actually produced (translated
-            // paragraphs), not the raw paragraph count — untranslated or
-            // empty paragraphs push no check and would shift every later
-            // page number.
-            let page_checks = page
-                .paragraphs
-                .iter()
-                .filter(|paragraph| paragraph.translation.is_some())
-                .count();
-            for _ in 0..page_checks {
-                if let Some(check) = checks.get_mut(check_iter) {
-                    check.out_page = clone_page_number;
-                }
-                check_iter += 1;
+            let pt = 1_000_000.0;
+            for paragraph in &page.paragraphs {
+                let status = match paragraph.status {
+                    ParagraphStatus::Translated => {
+                        // The checks vec advances only over translated
+                        // paragraphs, in the same order.
+                        let check = checks.get_mut(check_iter);
+                        check_iter += 1;
+                        if let Some(check) = check {
+                            check.out_page = clone_page_number;
+                        }
+                        "translated"
+                    }
+                    ParagraphStatus::OverflowContinued => "overflow_continued",
+                    ParagraphStatus::Untranslated => "untranslated",
+                    ParagraphStatus::Pending => "untranslated",
+                };
+                associations.push(AssociationRecord {
+                    paragraph: paragraph.id,
+                    src_page: page.index,
+                    src_region: [
+                        paragraph.region.left as f64 / pt,
+                        paragraph.region.bottom as f64 / pt,
+                        paragraph.region.right as f64 / pt,
+                        paragraph.region.top as f64 / pt,
+                    ],
+                    out_page: clone_page_number,
+                    out_region: [
+                        paragraph.region.left as f64 / pt,
+                        paragraph.region.bottom as f64 / pt,
+                        paragraph.region.right as f64 / pt,
+                        paragraph.region.top as f64 / pt,
+                    ],
+                    status: status.to_string(),
+                    class: format!("{:?}", paragraph.class).to_lowercase(),
+                    scale: paragraph.fit.map(|fit| fit.scale).unwrap_or(0.0),
+                });
             }
             accumulated += jobs_per_page.get(&page.index).copied().unwrap_or(0);
         }
     }
     report.checks = checks;
     report.untranslated = report.total_paragraphs.saturating_sub(report.translated);
+
+    // Phase G: embed the association table so external tools (dual-to-mono
+    // conversion, QA) consume the pairing without re-running the IR.
+    {
+        let payload = serde_json::json!({
+            "format": "torcular-association-v1",
+            "source_pages": ir.pages.len(),
+            "output_pages": 2 * ir.pages.len() + 2 * report.padding_pairs,
+            "padding_pairs": report.padding_pairs,
+            "associations": associations,
+        });
+        let json = serde_json::to_string(&payload)
+            .map_err(|error| WriteError::Edit(format!("association json: {error}")))?;
+        attach_association_file(&mut document, &json)?;
+    }
 
     // Full write: the clone structure is not incremental-friendly (new pages
     // rewrite the page tree), and the model keeps the input file pristine.
@@ -1217,6 +1274,177 @@ pub fn translate_dual(
     Ok((output, report))
 }
 
+
+const ASSOCIATION_FILENAME: &[u8] = b"torcular_associations.json";
+const ASSOCIATION_NAME_LITERAL: &str = "torcular_associations.json";
+
+/// Embeds the association-table JSON as an EmbeddedFile under
+/// `/Names /EmbeddedFiles`, merging into an existing name tree when the
+/// document already carries one.
+fn attach_association_file(document: &mut Document, json: &str) -> Result<(), WriteError> {
+    let file_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => Object::Name("EmbeddedFile".into()),
+            "Subtype" => Object::Name("application#2Fjson".into()),
+        },
+        json.as_bytes().to_vec(),
+    ));
+    let spec_id = document.add_object(Object::Dictionary(dictionary! {
+        "Type" => Object::Name("Filespec".into()),
+        "F" => Object::string_literal(ASSOCIATION_NAME_LITERAL),
+        "UF" => Object::string_literal(ASSOCIATION_NAME_LITERAL),
+        "Description" => Object::string_literal("Paragraph-level original-translation association table"),
+        "EF" => Object::Dictionary(dictionary! {
+            "F" => Object::Reference(file_id),
+            "UF" => Object::Reference(file_id),
+        }),
+    }));
+    let embedded_files = Object::Dictionary(dictionary! {
+        "Names" => Object::Array(vec![
+            Object::string_literal(ASSOCIATION_NAME_LITERAL),
+            Object::Reference(spec_id),
+        ]),
+    });
+    let catalog = document
+        .catalog_mut()
+        .map_err(|error| WriteError::Edit(error.to_string()))?;
+    match catalog.get_mut(b"Names") {
+        Ok(Object::Dictionary(names)) => {
+            names.set("EmbeddedFiles", embedded_files);
+        }
+        _ => {
+            catalog.set(
+                "Names",
+                Object::Dictionary(dictionary! { "EmbeddedFiles" => embedded_files }),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Reads the association-table JSON back out of a dual output.
+pub fn read_association_file(bytes: &[u8]) -> Result<serde_json::Value, WriteError> {
+    let input = PdfFile::from_bytes(bytes.to_vec());
+    let document = input
+        .document()
+        .map_err(|error| WriteError::Parse(error.to_string()))?;
+    let spec_ref = (|| {
+        let catalog = document.catalog().ok()?;
+        let names = catalog.get(b"Names").ok()?.as_dict().ok()?;
+        let embedded = names.get(b"EmbeddedFiles").ok()?.as_dict().ok()?;
+        let entries = embedded.get(b"Names").ok()?.as_array().ok()?;
+        // [key, filespec, key, filespec …]; find our key.
+        for pair in entries.chunks(2) {
+            if let [Object::String(key, _), Object::Reference(id)] = pair {
+                if key.as_slice() == ASSOCIATION_FILENAME {
+                    return Some(*id);
+                }
+            }
+        }
+        None
+    })()
+    .ok_or_else(|| WriteError::Edit("no association EmbeddedFile".into()))?;
+    let spec = document
+        .get_object(spec_ref)
+        .and_then(Object::as_dict)
+        .map_err(|error| WriteError::Edit(error.to_string()))?;
+    let file_ref = spec
+        .get(b"EF")
+        .and_then(Object::as_dict)
+        .and_then(|ef| ef.get(b"F"))
+        .and_then(Object::as_reference)
+        .map_err(|_| WriteError::Edit("association filespec has no /EF /F".into()))?;
+    let stream = document
+        .get_object(file_ref)
+        .and_then(Object::as_stream)
+        .map_err(|error| WriteError::Edit(error.to_string()))?;
+    let json_bytes = stream
+        .get_plain_content()
+        .map_err(|error| WriteError::Edit(error.to_string()))?;
+    serde_json::from_slice(&json_bytes)
+        .map_err(|error| WriteError::Edit(format!("association json parse: {error}")))
+}
+
+/// Dual-to-mono conversion: drops the original (left) pages named by the
+/// embedded association table, leaving only the clones (and padding pairs)
+/// in output order.  Link annotations on the kept pages pointed at the
+/// dropped originals and are removed with them.
+pub fn convert_dual_to_mono(dual_bytes: &[u8]) -> Result<Vec<u8>, WriteError> {
+    let association = read_association_file(dual_bytes)?;
+    let source_pages = association
+        .get("source_pages")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| WriteError::Edit("association json lacks source_pages".into()))?
+        as usize;
+    let mut input = PdfFile::from_bytes(dual_bytes.to_vec());
+    let mut document = input
+        .document()
+        .map_err(|error| WriteError::Parse(error.to_string()))?;
+
+    // Output page order: [o1, c1, o2, c2 …] with padding pairs inline —
+    // the originals are the odd positions 1, 3, 5 … up to 2·source_pages.
+    let page_ids: Vec<ObjectId> = document.page_iter().collect();
+    let originals: Vec<ObjectId> = (0..source_pages)
+        .map(|index| index * 2)
+        .filter_map(|position| page_ids.get(position).copied())
+        .collect();
+
+    // Remove from the page tree: drop each original from its parent /Kids
+    // and decrement every ancestor /Count.
+    for page_id in &originals {
+        let parent = document
+            .get_dictionary(*page_id)
+            .and_then(|dict| dict.get(b"Parent"))
+            .and_then(Object::as_reference)
+            .map_err(|_| WriteError::Edit("original page has no /Parent".into()))?;
+        let parent_dict = document
+            .get_dictionary_mut(parent)
+            .map_err(|error| WriteError::Edit(error.to_string()))?;
+        let kids = parent_dict
+            .get_mut(b"Kids")
+            .and_then(Object::as_array_mut)
+            .map_err(|_| WriteError::Edit("pages node has no /Kids".into()))?;
+        kids.retain(|kid| *kid != Object::Reference(*page_id));
+
+        let mut ancestor = Some(parent);
+        let mut guard = 0;
+        while let Some(node_id) = ancestor {
+            guard += 1;
+            if guard > 64 {
+                return Err(WriteError::Edit("page tree ancestor chain too deep".into()));
+            }
+            let dict = document
+                .get_dictionary(node_id)
+                .map_err(|error| WriteError::Edit(error.to_string()))?;
+            let parent_of_node = dict.get(b"Parent").and_then(Object::as_reference).ok();
+            if dict.get_type().is_ok_and(|kind| kind == b"Pages") {
+                let dict = document
+                    .get_dictionary_mut(node_id)
+                    .map_err(|error| WriteError::Edit(error.to_string()))?;
+                let count = dict.get(b"Count").and_then(Object::as_i64).unwrap_or(1);
+                dict.set("Count", count - 1);
+            }
+            ancestor = parent_of_node;
+        }
+    }
+
+    // Link annotations on the kept pages pointed at the dropped originals.
+    for page_id in document.page_iter().collect::<Vec<_>>() {
+        if let Ok(dict) = document.get_dictionary_mut(page_id) {
+            dict.remove(b"Annots");
+        }
+    }
+    // Drop the removed page objects themselves.
+    for page_id in originals {
+        document.objects.remove(&page_id);
+    }
+
+    let mut output = Vec::new();
+    document
+        .save_to(&mut output)
+        .map_err(|error| WriteError::Serialize(error.to_string()))?;
+    Ok(output)
+}
 
 /// Readback gate for a dual-translation output: re-parses the bytes and
 /// checks every paragraph expectation — the translation sample extracts
@@ -1604,6 +1832,90 @@ mod tests {
         }
         let verification = verify_dual(&tampered, &report).expect("verify runs");
         assert!(!verification.passed, "tampered output must fail: {verification:?}");
+    }
+
+    #[test]
+    fn association_file_embeds_and_drives_mono_conversion() {
+        let font_data =
+            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+        let mut document = Document::new();
+        let font_ref = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Font".into()),
+            "Subtype" => Object::Name("Type1".into()),
+            "BaseFont" => Object::Name("Helvetica".into()),
+            "Encoding" => Object::Name("WinAnsiEncoding".into()),
+        }));
+        let content = b"BT /F1 12 Tf 72 400 Td (Hello World, this is a paragraph to translate.) Tj ET\n0 0 1 rg 50 50 200 100 re f";
+        let content_id = document.add_object(Stream::new(Dictionary::new(), content.to_vec()));
+        let page_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Page".into()),
+            "MediaBox" => Object::Array(vec![Object::Integer(0), Object::Integer(0), Object::Integer(612), Object::Integer(792)]),
+            "Resources" => Object::Dictionary(dictionary! { "Font" => Object::Dictionary(dictionary! { "F1" => Object::Reference(font_ref) }) }),
+            "Contents" => Object::Reference(content_id),
+        }));
+        let kids_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Pages".into()),
+            "Kids" => Object::Array(vec![Object::Reference(page_id)]),
+            "Count" => Object::Integer(1),
+        }));
+        let catalog_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Catalog".into()),
+            "Pages" => Object::Reference(kids_id),
+        }));
+        document.trailer.set("Root", catalog_id);
+        if let Ok(dict) = document.get_dictionary_mut(page_id) {
+            dict.set("Parent", Object::Reference(kids_id));
+        }
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("save");
+        let input = PdfFile::from_bytes(bytes);
+
+        let (dual, report) =
+            translate_dual(&input, font_data, &TypesetOptions::default(), 7).expect("dual");
+
+        // The association file round-trips through a fresh parse.
+        let association = read_association_file(&dual).expect("association json");
+        assert_eq!(association["format"], "torcular-association-v1");
+        assert_eq!(association["source_pages"], 1);
+        let records = association["associations"].as_array().expect("records");
+        assert_eq!(records.len(), report.total_paragraphs);
+        assert_eq!(records[0]["status"], "translated");
+        assert_eq!(records[0]["out_page"], 2);
+
+        // Mono conversion drops the original and keeps the clone.
+        let mono = convert_dual_to_mono(&dual).expect("mono");
+        let mono_file = PdfFile::from_bytes(mono);
+        let mono_document = mono_file.document().expect("parse mono");
+        let pages: Vec<ObjectId> = mono_document.page_iter().collect();
+        assert_eq!(pages.len(), 1);
+        // The kept page is the clone: overlay font present, original text
+        // gone, link annotations stripped with their targets.
+        let dict = mono_document.get_dictionary(pages[0]).expect("page dict");
+        assert!(dict.get(b"Annots").is_err());
+        let text: String = mono_document
+            .get_page_contents(pages[0])
+            .iter()
+            .filter_map(|id| {
+                let object = mono_document.get_object(*id).ok()?;
+                let stream = object.as_stream().ok()?;
+                let bytes = stream.get_plain_content().ok()?;
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            })
+            .collect();
+        assert!(text.contains("FOverlay"));
+        assert!(!text.contains("(Hello World"));
+        // Root count tracked the deletion.
+        let pages_ref = mono_document
+            .catalog()
+            .and_then(|catalog| catalog.get(b"Pages"))
+            .and_then(Object::as_reference)
+            .expect("pages ref");
+        let count = mono_document
+            .get_dictionary(pages_ref)
+            .and_then(|pages| pages.get(b"Count"))
+            .and_then(Object::as_i64)
+            .expect("count");
+        assert_eq!(count, 1);
     }
 
     #[test]
