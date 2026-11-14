@@ -24,9 +24,10 @@ use crate::{add_font_resource, create_subset_font, WriteError};
 /// What one page clone did, for the QA report.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClonePageStats {
-    /// Text objects spliced out of the clone's streams, plus stray
-    /// text-show operators outside any `BT … ET` (page and cloned forms
-    /// together).
+    /// Text markings spliced out of the clone's streams: whole `BT … ET`
+    /// objects, stray show operators outside any object, show operators
+    /// inside objects that carry an inline image, page and cloned forms
+    /// together.
     pub removed_text_objects: usize,
     /// Text bytes removed (before any replacement text is appended).
     pub removed_bytes: usize,
@@ -109,13 +110,17 @@ pub fn clone_page_without_text(
         };
         let spans = scan_text_spans(&data);
         stats.kept_inline_text_objects += spans.objects_with_inline.len();
-        if spans.objects.is_empty() {
+        if spans.objects.is_empty() && spans.inline_object_show_ops.is_empty() {
             stats.shared_streams += 1;
             contents.push(Object::Reference(content_id));
             continue;
         }
-        stats.removed_text_objects += spans.objects.len();
-        stats.removed_bytes += spans.removed_bytes();
+        stats.removed_text_objects += spans.objects.len()
+            + spans.stray_show_ops.len()
+            + spans.inline_object_show_ops.len();
+        stats.removed_bytes += spans.removed_bytes()
+            + spans.stray_show_ops.iter().map(|range| range.len()).sum::<usize>()
+            + spans.inline_object_show_ops.iter().map(|range| range.len()).sum::<usize>();
         let kept = splice_out_spans(&data, &spans);
         let mut dict = Dictionary::new();
         for key in ["Type", "Subtype", "BBox", "Matrix", "Group", "Resources", "Metadata"] {
@@ -144,10 +149,13 @@ pub fn clone_page_without_text(
 /// leaving them would break the "no original text on the clone" invariant.
 pub(crate) fn splice_out_spans(data: &[u8], spans: &TextSpans) -> Vec<u8> {
     let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(
-        spans.objects.len() + spans.stray_show_ops.len(),
+        spans.objects.len()
+            + spans.stray_show_ops.len()
+            + spans.inline_object_show_ops.len(),
     );
     ranges.extend(spans.objects.iter().cloned());
     ranges.extend(spans.stray_show_ops.iter().cloned());
+    ranges.extend(spans.inline_object_show_ops.iter().cloned());
     ranges.sort_by_key(|range| range.start);
     let mut out = Vec::with_capacity(data.len().saturating_sub(spans.removed_bytes()));
     let mut at = 0usize;
@@ -273,12 +281,15 @@ fn clone_form(
         }
     }
 
-    if spans.objects.is_empty() && !nested_changed {
+    if spans.objects.is_empty() && spans.inline_object_show_ops.is_empty() && !nested_changed {
         return Ok(None);
     }
-    stats.removed_text_objects += spans.objects.len() + spans.stray_show_ops.len();
+    stats.removed_text_objects += spans.objects.len()
+        + spans.stray_show_ops.len()
+        + spans.inline_object_show_ops.len();
     stats.removed_bytes += spans.removed_bytes()
-        + spans.stray_show_ops.iter().map(|range| range.len()).sum::<usize>();
+        + spans.stray_show_ops.iter().map(|range| range.len()).sum::<usize>()
+        + spans.inline_object_show_ops.iter().map(|range| range.len()).sum::<usize>();
     stats.kept_inline_text_objects += spans.objects_with_inline.len();
     stats.cloned_forms += 1;
 
@@ -1662,14 +1673,33 @@ mod tests {
     }
 
     #[test]
-    fn clone_counts_inline_image_text_objects_as_kept() {
+    fn inline_image_objects_keep_the_image_and_lose_the_text() {
         let content = b"BT q BI /W 1 /H 1 ID \x00 EI Q (x) Tj ET";
         let (mut document, page_id) = page_with_text(content);
         let cloned = clone_page_without_text(&mut document, page_id).expect("clone");
         assert_eq!(cloned.stats.kept_inline_text_objects, 1);
-        assert_eq!(cloned.stats.removed_text_objects, 1); // the form
-        // The page stream is shared (nothing removable outside the image).
-        assert_eq!(cloned.stats.shared_streams, 1);
+        // The form plus the show op inside the inline-object.
+        assert_eq!(cloned.stats.removed_text_objects, 2);
+        assert_eq!(cloned.stats.shared_streams, 0); // spliced, not shared
+        // The clone stream keeps the image (BI..ID..EI) and drops the text.
+        let ids = document.get_page_contents(cloned.page_id);
+        let spliced = ids
+            .iter()
+            .filter_map(|id| {
+                let object = document.get_object(*id).ok()?;
+                let stream = object.as_stream().ok()?;
+                let bytes = stream.get_plain_content().ok()?;
+                if bytes.contains(&b'x') || bytes.windows(2).any(|window| window == b"BI") {
+                    Some(bytes)
+                } else {
+                    None
+                }
+            })
+            .next()
+            .expect("spliced stream with image");
+        assert!(spliced.windows(2).any(|window| window == b"BI"));
+        assert!(spliced.windows(2).any(|window| window == b"EI"));
+        assert!(!spliced.windows(2).any(|window| window == b"Tj"));
     }
 
     #[test]
@@ -2096,7 +2126,7 @@ mod tests {
         // Illegal-but-real: Tj outside any BT..ET (pdfium renders it).
         let (mut document, page_id) = page_with_text(b"100 700 Td (stray) Tj BT (inside) Tj ET");
         let cloned = clone_page_without_text(&mut document, page_id).expect("clone");
-        assert_eq!(cloned.stats.removed_text_objects, 2); // object + stray
+        assert_eq!(cloned.stats.removed_text_objects, 3); // object + stray + form
         let clone_text = page_text(&document, cloned.page_id);
         assert!(!clone_text.contains("Tj"));
     }
