@@ -179,7 +179,7 @@ fn fill_choice_field(
             .map_err(|error| format!("field: {error}"))?;
         field_dict.set(
             "V",
-            Object::String(export.as_bytes().to_vec(), StringFormat::Literal),
+            Object::String(export.as_bytes().to_vec().into(), StringFormat::Literal),
         );
         // `/I` is zero-based into `/Opt` and is written with `/V`.
         field_dict.set("I", Object::Array(vec![Object::Integer(index as i64)]));
@@ -373,13 +373,13 @@ fn write_text_value(
 ) -> Result<(), String> {
     let ascii = value.chars().all(|ch| (32..=126).contains(&(ch as u8)));
     let value_object = if ascii {
-        Object::String(value.as_bytes().to_vec(), StringFormat::Literal)
+        Object::String(value.as_bytes().to_vec().into(), StringFormat::Literal)
     } else {
         let mut units = vec![0xFE, 0xFF];
         for unit in value.encode_utf16() {
             units.extend_from_slice(&unit.to_be_bytes());
         }
-        Object::String(units, StringFormat::Hexadecimal)
+        Object::String(units.into(), StringFormat::Hexadecimal)
     };
     {
         let field = document
@@ -898,7 +898,7 @@ fn write_choice_value(
             .map_err(|error| format!("field: {error}"))?;
         field.set(
             "V",
-            Object::String(export.as_bytes().to_vec(), StringFormat::Literal),
+            Object::String(export.as_bytes().to_vec().into(), StringFormat::Literal),
         );
         field.set("I", Object::Array(vec![Object::Integer(index as i64)]));
     }
@@ -2228,7 +2228,7 @@ mod tests {
                 "Type" => Object::Name(b"Annot".to_vec().into()),
                 "Subtype" => Object::Name(b"Widget".to_vec().into()),
                 "FT" => Object::Name(b"Ch".to_vec().into()),
-                "T" => Object::String(b"color".to_vec(), StringFormat::Literal),
+                "T" => Object::String(b"color".to_vec().into(), StringFormat::Literal),
                 "Rect" => vec![
                     Object::Integer(50),
                     Object::Integer(200),
@@ -2237,9 +2237,9 @@ mod tests {
                 ],
                 "P" => Object::Reference(page_id),
                 "Opt" => vec![
-                    Object::String(b"red".to_vec(), StringFormat::Literal),
-                    Object::String(b"green".to_vec(), StringFormat::Literal),
-                    Object::String(b"blue".to_vec(), StringFormat::Literal),
+                    Object::String(b"red".to_vec().into(), StringFormat::Literal),
+                    Object::String(b"green".to_vec().into(), StringFormat::Literal),
+                    Object::String(b"blue".to_vec().into(), StringFormat::Literal),
                 ],
                 "AP" => dictionary! {
                     "N" => dictionary! {
@@ -2257,7 +2257,7 @@ mod tests {
                 "Type" => Object::Name(b"Annot".to_vec().into()),
                 "Subtype" => Object::Name(b"Widget".to_vec().into()),
                 "FT" => Object::Name(b"Btn".to_vec().into()),
-                "T" => Object::String(b"subscribe".to_vec(), StringFormat::Literal),
+                "T" => Object::String(b"subscribe".to_vec().into(), StringFormat::Literal),
                 "Rect" => vec![
                     Object::Integer(200),
                     Object::Integer(200),
@@ -2286,7 +2286,7 @@ mod tests {
                 Object::Reference(choice_id),
                 Object::Reference(checkbox_id),
             ],
-            "DA" => Object::String(b"/Helv 10 Tf 0 g".to_vec(), StringFormat::Literal),
+            "DA" => Object::String(b"/Helv 10 Tf 0 g".to_vec().into(), StringFormat::Literal),
             "DR" => Object::Reference(dr_id),
         });
         doc.objects.insert(
@@ -2344,7 +2344,7 @@ mod tests {
                 "Type" => Object::Name(b"Annot".to_vec().into()),
                 "Subtype" => Object::Name(b"Widget".to_vec().into()),
                 "FT" => Object::Name(b"Tx".to_vec().into()),
-                "T" => Object::String(b"name".to_vec(), StringFormat::Literal),
+                "T" => Object::String(b"name".to_vec().into(), StringFormat::Literal),
                 "Rect" => vec![
                     Object::Integer(50),
                     Object::Integer(200),
@@ -2356,7 +2356,7 @@ mod tests {
         );
         let acroform_id = doc.add_object(dictionary! {
             "Fields" => vec![Object::Reference(field_id)],
-            "DA" => Object::String(da.as_bytes().to_vec(), StringFormat::Literal),
+            "DA" => Object::String(da.as_bytes().to_vec().into(), StringFormat::Literal),
             "DR" => Object::Reference(dr_id),
         });
         doc.objects.insert(
@@ -2653,7 +2653,7 @@ mod tests {
         let field = document.get_dictionary_mut(field_id).unwrap();
         field.set(
             "DA",
-            Object::String(b"/F2 8 Tf 0 g".to_vec(), StringFormat::Literal),
+            Object::String(b"/F2 8 Tf 0 g".to_vec().into(), StringFormat::Literal),
         );
         field.set(
             "DR",
@@ -2785,11 +2785,11 @@ mod tests {
                 "Type" => Object::Name(b"Annot".to_vec().into()),
                 "Subtype" => Object::Name(b"Widget".to_vec().into()),
                 "FT" => Object::Name(b"Btn".to_vec().into()),
-                "T" => Object::String(b"pick".to_vec(), StringFormat::Literal),
+                "T" => Object::String(b"pick".to_vec().into(), StringFormat::Literal),
                 "Ff" => Object::Integer(32768),
                 "Opt" => vec![
-                    Object::String(b"One".to_vec(), StringFormat::Literal),
-                    Object::String(b"Two".to_vec(), StringFormat::Literal),
+                    Object::String(b"One".to_vec().into(), StringFormat::Literal),
+                    Object::String(b"Two".to_vec().into(), StringFormat::Literal),
                 ],
                 "Kids" => vec![
                     Object::Reference(widget_one),
@@ -2925,7 +2925,7 @@ mod tests {
         let (field_id, _) = find_fillable_field(&document, "name").unwrap();
         document.get_dictionary_mut(field_id).unwrap().set(
             "V",
-            Object::String(b"stale value".to_vec(), StringFormat::Literal),
+            Object::String(b"stale value".to_vec().into(), StringFormat::Literal),
         );
 
         assert!(torcular_content::forms::document_needs_appearances(
@@ -3081,7 +3081,7 @@ mod tests {
                 "Type" => Object::Name(b"Annot".to_vec().into()),
                 "Subtype" => Object::Name(b"Widget".to_vec().into()),
                 "FT" => Object::Name(field_type.as_bytes().to_vec().into()),
-                "T" => Object::String(name.as_bytes().to_vec(), StringFormat::Literal),
+                "T" => Object::String(name.as_bytes().to_vec().into(), StringFormat::Literal),
                 "Rect" => vec![
                     Object::Integer(50),
                     Object::Integer(200),
@@ -3093,7 +3093,7 @@ mod tests {
             if let Some(value) = value {
                 dict.set(
                     "V",
-                    Object::String(value.as_bytes().to_vec(), StringFormat::Literal),
+                    Object::String(value.as_bytes().to_vec().into(), StringFormat::Literal),
                 );
             }
             if field_type == "Ch" {
@@ -3112,7 +3112,7 @@ mod tests {
                 let calculate = doc.add_object(dictionary! {
                     "S" => "JavaScript",
                     "JS" => Object::String(
-                        format!("event.value = '{name}';").into_bytes(),
+                        format!("event.value = '{name}';").into_bytes().into(),
                         StringFormat::Literal,
                     ),
                 });
@@ -3120,14 +3120,14 @@ mod tests {
                 if name == "a" {
                     let format = doc.add_object(dictionary! {
                         "S" => "JavaScript",
-                        "JS" => Object::String(b"event.value = 'formatted';".to_vec(), StringFormat::Literal),
+                        "JS" => Object::String(b"event.value = 'formatted';".to_vec().into(), StringFormat::Literal),
                     });
                     actions.set("F", Object::Reference(format));
                 }
                 if name == "b" {
                     let validate = doc.add_object(dictionary! {
                         "S" => "JavaScript",
-                        "JS" => Object::String(b"event.rc = false;".to_vec(), StringFormat::Literal),
+                        "JS" => Object::String(b"event.rc = false;".to_vec().into(), StringFormat::Literal),
                     });
                     actions.set("V", Object::Reference(validate));
                 }
@@ -3143,7 +3143,7 @@ mod tests {
             .collect();
         let acroform_id = doc.add_object(dictionary! {
             "Fields" => annots.clone(),
-            "DA" => Object::String(b"/Helv 10 Tf 0 g".to_vec(), StringFormat::Literal),
+            "DA" => Object::String(b"/Helv 10 Tf 0 g".to_vec().into(), StringFormat::Literal),
             "DR" => Object::Reference(dr_id),
             "CO" => Object::Array(order),
         });

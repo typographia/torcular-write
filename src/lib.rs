@@ -1596,14 +1596,14 @@ fn replace_operation_with_bytes(
     if chunks.len() > 1 {
         let per_gap = adjustment / (chunks.len() - 1) as f64;
         for (index, chunk) in chunks.iter().enumerate() {
-            items.push(Object::String(chunk.to_vec(), StringFormat::Hexadecimal));
+            items.push(Object::String(chunk.to_vec().into(), StringFormat::Hexadecimal));
             if index + 1 < chunks.len() && per_gap.abs() > 1e-4 {
                 items.push(Object::Real(per_gap as f32));
             }
         }
     } else {
         items.push(Object::String(
-            chunks[0].to_vec(),
+            chunks[0].to_vec().into(),
             StringFormat::Hexadecimal,
         ));
         if adjustment.abs() > 1e-4 {
@@ -1755,7 +1755,7 @@ fn overlay_content_cjk(
                 Object::Real(item.y),
             ],
         ),
-        Operation::new("Tj", vec![Object::String(bytes, StringFormat::Hexadecimal)]),
+        Operation::new("Tj", vec![Object::String(bytes.into(), StringFormat::Hexadecimal)]),
         Operation::new("ET", vec![]),
         Operation::new("Q", vec![]),
     ]);
@@ -2430,7 +2430,7 @@ mod tests {
     fn vertical_condensing_inserts_a_negative_tj_adjustment() {
         let mut operation = Operation::new(
             "Tj",
-            vec![Object::String(vec![0, 1], StringFormat::Hexadecimal)],
+            vec![Object::String(vec![0, 1].into(), StringFormat::Hexadecimal)],
         );
         replace_operation_with_bytes(
             &mut operation,

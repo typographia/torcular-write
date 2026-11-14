@@ -93,7 +93,7 @@ pub fn create_free_text_annotation(
                 spec.font_size,
                 spec.text_color[0]
             )
-            .into_bytes(),
+            .into_bytes().into(),
             StringFormat::Literal,
         ),
         "AP" => dictionary! {
