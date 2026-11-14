@@ -319,7 +319,7 @@ fn fill_button_field(
         let field_dict = document
             .get_dictionary_mut(field_id)
             .map_err(|error| format!("field: {error}"))?;
-        field_dict.set("V", Object::Name(field_value.as_bytes().to_vec()));
+        field_dict.set("V", Object::Name(field_value.as_bytes().to_vec().into()));
     }
     for (index, (widget_id, on_state, _)) in controls.iter().enumerate() {
         if let Ok(dict) = document.get_dictionary_mut(*widget_id) {
@@ -328,7 +328,7 @@ fn fill_button_field(
             } else {
                 "Off"
             };
-            dict.set("AS", Object::Name(state.as_bytes().to_vec()));
+            dict.set("AS", Object::Name(state.as_bytes().to_vec().into()));
         }
     }
     Ok(field_id)
@@ -1583,8 +1583,8 @@ fn generate_widget_appearance(
 
     let appearance_id = document.add_object(Stream::new(
         dictionary! {
-            "Type" => Object::Name(b"XObject".to_vec()),
-            "Subtype" => Object::Name(b"Form".to_vec()),
+            "Type" => Object::Name(b"XObject".to_vec().into()),
+            "Subtype" => Object::Name(b"Form".to_vec().into()),
             "BBox" => vec![
                 Object::Integer(0),
                 Object::Integer(0),
@@ -1851,8 +1851,8 @@ fn composite_appearance(
     // Register the form XObject in the page resources, carrying the
     // appearance's own font resources (the /DA font).
     let mut form_dict = dictionary! {
-        "Type" => Object::Name(b"XObject".to_vec()),
-        "Subtype" => Object::Name(b"Form".to_vec()),
+        "Type" => Object::Name(b"XObject".to_vec().into()),
+        "Subtype" => Object::Name(b"Form".to_vec().into()),
         "BBox" => bbox.iter().map(|v| (*v as f64).into()).collect::<Vec<Object>>(),
     };
     if matrix.len() == 6 {
@@ -2225,9 +2225,9 @@ mod tests {
         doc.objects.insert(
             choice_id,
             Object::Dictionary(dictionary! {
-                "Type" => Object::Name(b"Annot".to_vec()),
-                "Subtype" => Object::Name(b"Widget".to_vec()),
-                "FT" => Object::Name(b"Ch".to_vec()),
+                "Type" => Object::Name(b"Annot".to_vec().into()),
+                "Subtype" => Object::Name(b"Widget".to_vec().into()),
+                "FT" => Object::Name(b"Ch".to_vec().into()),
                 "T" => Object::String(b"color".to_vec(), StringFormat::Literal),
                 "Rect" => vec![
                     Object::Integer(50),
@@ -2254,9 +2254,9 @@ mod tests {
         doc.objects.insert(
             checkbox_id,
             Object::Dictionary(dictionary! {
-                "Type" => Object::Name(b"Annot".to_vec()),
-                "Subtype" => Object::Name(b"Widget".to_vec()),
-                "FT" => Object::Name(b"Btn".to_vec()),
+                "Type" => Object::Name(b"Annot".to_vec().into()),
+                "Subtype" => Object::Name(b"Widget".to_vec().into()),
+                "FT" => Object::Name(b"Btn".to_vec().into()),
                 "T" => Object::String(b"subscribe".to_vec(), StringFormat::Literal),
                 "Rect" => vec![
                     Object::Integer(200),
@@ -2274,9 +2274,9 @@ mod tests {
             }),
         );
         let font_id = doc.add_object(dictionary! {
-            "Type" => Object::Name(b"Font".to_vec()),
-            "Subtype" => Object::Name(b"Type1".to_vec()),
-            "BaseFont" => Object::Name(b"Helvetica".to_vec()),
+            "Type" => Object::Name(b"Font".to_vec().into()),
+            "Subtype" => Object::Name(b"Type1".to_vec().into()),
+            "BaseFont" => Object::Name(b"Helvetica".to_vec().into()),
         });
         let dr_id = doc.add_object(dictionary! {
             "Font" => dictionary! { "Helv" => Object::Reference(font_id) },
@@ -2292,7 +2292,7 @@ mod tests {
         doc.objects.insert(
             page_id,
             Object::Dictionary(dictionary! {
-                "Type" => Object::Name(b"Page".to_vec()),
+                "Type" => Object::Name(b"Page".to_vec().into()),
                 "Parent" => Object::Reference(pages_id),
                 "Contents" => Object::Reference(content_id),
                 "Annots" => vec![
@@ -2304,13 +2304,13 @@ mod tests {
         doc.objects.insert(
             pages_id,
             Object::Dictionary(dictionary! {
-                "Type" => Object::Name(b"Pages".to_vec()),
+                "Type" => Object::Name(b"Pages".to_vec().into()),
                 "Kids" => vec![Object::Reference(page_id)],
                 "Count" => Object::Integer(1),
             }),
         );
         let catalog_id = doc.add_object(dictionary! {
-            "Type" => Object::Name(b"Catalog".to_vec()),
+            "Type" => Object::Name(b"Catalog".to_vec().into()),
             "Pages" => Object::Reference(pages_id),
             "AcroForm" => Object::Reference(acroform_id),
         });
@@ -2326,9 +2326,9 @@ mod tests {
         let pages_id = doc.new_object_id();
         let page_id = doc.new_object_id();
         let font_id = doc.add_object(dictionary! {
-            "Type" => Object::Name(b"Font".to_vec()),
-            "Subtype" => Object::Name(b"Type1".to_vec()),
-            "BaseFont" => Object::Name(b"Helvetica".to_vec()),
+            "Type" => Object::Name(b"Font".to_vec().into()),
+            "Subtype" => Object::Name(b"Type1".to_vec().into()),
+            "BaseFont" => Object::Name(b"Helvetica".to_vec().into()),
         });
         let dr_id = doc.add_object(dictionary! {
             "Font" => dictionary! { "Helv" => Object::Reference(font_id) },
@@ -2341,9 +2341,9 @@ mod tests {
         doc.objects.insert(
             field_id,
             Object::Dictionary(dictionary! {
-                "Type" => Object::Name(b"Annot".to_vec()),
-                "Subtype" => Object::Name(b"Widget".to_vec()),
-                "FT" => Object::Name(b"Tx".to_vec()),
+                "Type" => Object::Name(b"Annot".to_vec().into()),
+                "Subtype" => Object::Name(b"Widget".to_vec().into()),
+                "FT" => Object::Name(b"Tx".to_vec().into()),
                 "T" => Object::String(b"name".to_vec(), StringFormat::Literal),
                 "Rect" => vec![
                     Object::Integer(50),
@@ -2362,7 +2362,7 @@ mod tests {
         doc.objects.insert(
             page_id,
             Object::Dictionary(dictionary! {
-                "Type" => Object::Name(b"Page".to_vec()),
+                "Type" => Object::Name(b"Page".to_vec().into()),
                 "Parent" => Object::Reference(pages_id),
                 "Contents" => Object::Reference(content_id),
                 "Annots" => vec![Object::Reference(field_id)],
@@ -2374,13 +2374,13 @@ mod tests {
         doc.objects.insert(
             pages_id,
             Object::Dictionary(dictionary! {
-                "Type" => Object::Name(b"Pages".to_vec()),
+                "Type" => Object::Name(b"Pages".to_vec().into()),
                 "Kids" => vec![Object::Reference(page_id)],
                 "Count" => Object::Integer(1),
             }),
         );
         let catalog_id = doc.add_object(dictionary! {
-            "Type" => Object::Name(b"Catalog".to_vec()),
+            "Type" => Object::Name(b"Catalog".to_vec().into()),
             "Pages" => Object::Reference(pages_id),
             "AcroForm" => Object::Reference(acroform_id),
         });
@@ -2646,9 +2646,9 @@ mod tests {
             id
         };
         let font_id = document.add_object(dictionary! {
-            "Type" => Object::Name(b"Font".to_vec()),
-            "Subtype" => Object::Name(b"Type1".to_vec()),
-            "BaseFont" => Object::Name(b"Courier".to_vec()),
+            "Type" => Object::Name(b"Font".to_vec().into()),
+            "Subtype" => Object::Name(b"Type1".to_vec().into()),
+            "BaseFont" => Object::Name(b"Courier".to_vec().into()),
         });
         let field = document.get_dictionary_mut(field_id).unwrap();
         field.set(
@@ -2738,8 +2738,8 @@ mod tests {
         let appearance = || {
             Stream::new(
                 dictionary! {
-                    "Type" => Object::Name(b"XObject".to_vec()),
-                    "Subtype" => Object::Name(b"Form".to_vec()),
+                    "Type" => Object::Name(b"XObject".to_vec().into()),
+                    "Subtype" => Object::Name(b"Form".to_vec().into()),
                     "BBox" => vec![0.into(), 0.into(), 10.into(), 10.into()],
                 },
                 b"0 0 10 10 re f".to_vec(),
@@ -2752,8 +2752,8 @@ mod tests {
         doc.objects.insert(
             widget_one,
             Object::Dictionary(dictionary! {
-                "Type" => Object::Name(b"Annot".to_vec()),
-                "Subtype" => Object::Name(b"Widget".to_vec()),
+                "Type" => Object::Name(b"Annot".to_vec().into()),
+                "Subtype" => Object::Name(b"Widget".to_vec().into()),
                 "Parent" => Object::Reference(field_id),
                 "Rect" => vec![10.into(), 10.into(), 30.into(), 30.into()],
                 "AP" => Object::Dictionary(dictionary! {
@@ -2767,8 +2767,8 @@ mod tests {
         doc.objects.insert(
             widget_two,
             Object::Dictionary(dictionary! {
-                "Type" => Object::Name(b"Annot".to_vec()),
-                "Subtype" => Object::Name(b"Widget".to_vec()),
+                "Type" => Object::Name(b"Annot".to_vec().into()),
+                "Subtype" => Object::Name(b"Widget".to_vec().into()),
                 "Parent" => Object::Reference(field_id),
                 "Rect" => vec![40.into(), 10.into(), 60.into(), 30.into()],
                 "AP" => Object::Dictionary(dictionary! {
@@ -2782,9 +2782,9 @@ mod tests {
         doc.objects.insert(
             field_id,
             Object::Dictionary(dictionary! {
-                "Type" => Object::Name(b"Annot".to_vec()),
-                "Subtype" => Object::Name(b"Widget".to_vec()),
-                "FT" => Object::Name(b"Btn".to_vec()),
+                "Type" => Object::Name(b"Annot".to_vec().into()),
+                "Subtype" => Object::Name(b"Widget".to_vec().into()),
+                "FT" => Object::Name(b"Btn".to_vec().into()),
                 "T" => Object::String(b"pick".to_vec(), StringFormat::Literal),
                 "Ff" => Object::Integer(32768),
                 "Opt" => vec![
@@ -2802,7 +2802,7 @@ mod tests {
         doc.objects.insert(
             page_id,
             Object::Dictionary(dictionary! {
-                "Type" => Object::Name(b"Page".to_vec()),
+                "Type" => Object::Name(b"Page".to_vec().into()),
                 "Parent" => Object::Reference(pages_id),
                 "Contents" => Object::Reference(content_id),
                 "Annots" => vec![
@@ -2814,7 +2814,7 @@ mod tests {
         doc.objects.insert(
             pages_id,
             Object::Dictionary(dictionary! {
-                "Type" => Object::Name(b"Pages".to_vec()),
+                "Type" => Object::Name(b"Pages".to_vec().into()),
                 "Kids" => vec![Object::Reference(page_id)],
                 "Count" => Object::Integer(1),
             }),
@@ -2823,7 +2823,7 @@ mod tests {
             "Fields" => vec![Object::Reference(field_id)],
         });
         let catalog_id = doc.add_object(dictionary! {
-            "Type" => Object::Name(b"Catalog".to_vec()),
+            "Type" => Object::Name(b"Catalog".to_vec().into()),
             "Pages" => Object::Reference(pages_id),
             "AcroForm" => Object::Reference(acroform_id),
         });
@@ -3061,9 +3061,9 @@ mod tests {
         let pages_id = doc.new_object_id();
         let page_id = doc.new_object_id();
         let font_id = doc.add_object(dictionary! {
-            "Type" => Object::Name(b"Font".to_vec()),
-            "Subtype" => Object::Name(b"Type1".to_vec()),
-            "BaseFont" => Object::Name(b"Helvetica".to_vec()),
+            "Type" => Object::Name(b"Font".to_vec().into()),
+            "Subtype" => Object::Name(b"Type1".to_vec().into()),
+            "BaseFont" => Object::Name(b"Helvetica".to_vec().into()),
         });
         let dr_id = doc.add_object(dictionary! {
             "Font" => dictionary! { "Helv" => Object::Reference(font_id) },
@@ -3078,9 +3078,9 @@ mod tests {
             ("p", "Btn", None, true),
         ] {
             let mut dict = dictionary! {
-                "Type" => Object::Name(b"Annot".to_vec()),
-                "Subtype" => Object::Name(b"Widget".to_vec()),
-                "FT" => Object::Name(field_type.as_bytes().to_vec()),
+                "Type" => Object::Name(b"Annot".to_vec().into()),
+                "Subtype" => Object::Name(b"Widget".to_vec().into()),
+                "FT" => Object::Name(field_type.as_bytes().to_vec().into()),
                 "T" => Object::String(name.as_bytes().to_vec(), StringFormat::Literal),
                 "Rect" => vec![
                     Object::Integer(50),
@@ -3150,7 +3150,7 @@ mod tests {
         doc.objects.insert(
             page_id,
             Object::Dictionary(dictionary! {
-                "Type" => Object::Name(b"Page".to_vec()),
+                "Type" => Object::Name(b"Page".to_vec().into()),
                 "Parent" => Object::Reference(pages_id),
                 "Contents" => Object::Reference(content_id),
                 "Annots" => Object::Array(annots),
@@ -3159,13 +3159,13 @@ mod tests {
         doc.objects.insert(
             pages_id,
             Object::Dictionary(dictionary! {
-                "Type" => Object::Name(b"Pages".to_vec()),
+                "Type" => Object::Name(b"Pages".to_vec().into()),
                 "Kids" => vec![Object::Reference(page_id)],
                 "Count" => Object::Integer(1),
             }),
         );
         let catalog_id = doc.add_object(dictionary! {
-            "Type" => Object::Name(b"Catalog".to_vec()),
+            "Type" => Object::Name(b"Catalog".to_vec().into()),
             "Pages" => Object::Reference(pages_id),
             "AcroForm" => Object::Reference(acroform_id),
         });
@@ -3256,8 +3256,8 @@ mod tests {
         let (field_id, _) = find_fillable_field(&document, "name").unwrap();
         let appearance_id = document.add_object(Stream::new(
             dictionary! {
-                "Type" => Object::Name(b"XObject".to_vec()),
-                "Subtype" => Object::Name(b"Form".to_vec()),
+                "Type" => Object::Name(b"XObject".to_vec().into()),
+                "Subtype" => Object::Name(b"Form".to_vec().into()),
                 "BBox" => vec![0.into(), 0.into(), 100.into(), 20.into()],
                 "Matrix" => vec![2.into(), 0.into(), 0.into(), 2.into(), 10.into(), 10.into()],
             },
@@ -3297,8 +3297,8 @@ mod tests {
         let (field_id, _) = find_fillable_field(&document, "name").unwrap();
         let appearance_id = document.add_object(Stream::new(
             dictionary! {
-                "Type" => Object::Name(b"XObject".to_vec()),
-                "Subtype" => Object::Name(b"Form".to_vec()),
+                "Type" => Object::Name(b"XObject".to_vec().into()),
+                "Subtype" => Object::Name(b"Form".to_vec().into()),
                 "BBox" => vec![5.into(), 5.into(), 5.into(), 5.into()],
             },
             b"0 0 1 1 re f".to_vec(),

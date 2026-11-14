@@ -69,10 +69,10 @@ pub fn create_free_text_annotation(
     // The standard Helvetica face for the default appearance; annotations
     // render with the viewer's Helvetica, matching pdfium's behaviour.
     let font_id = document.add_object(dictionary! {
-        "Type" => Object::Name(b"Font".to_vec()),
-        "Subtype" => Object::Name(b"Type1".to_vec()),
-        "BaseFont" => Object::Name(b"Helvetica".to_vec()),
-        "Encoding" => Object::Name(b"WinAnsiEncoding".to_vec()),
+        "Type" => Object::Name(b"Font".to_vec().into()),
+        "Subtype" => Object::Name(b"Type1".to_vec().into()),
+        "BaseFont" => Object::Name(b"Helvetica".to_vec().into()),
+        "Encoding" => Object::Name(b"WinAnsiEncoding".to_vec().into()),
     });
 
     let width = spec.rect[2] - spec.rect[0];
@@ -83,8 +83,8 @@ pub fn create_free_text_annotation(
     ));
 
     let mut annot = dictionary! {
-        "Type" => Object::Name(b"Annot".to_vec()),
-        "Subtype" => Object::Name(b"FreeText".to_vec()),
+        "Type" => Object::Name(b"Annot".to_vec().into()),
+        "Subtype" => Object::Name(b"FreeText".to_vec().into()),
         "Rect" => spec.rect.iter().map(|v| (*v as f64).into()).collect::<Vec<Object>>(),
         "F" => Object::Integer(4), // Print: the annotation paints on screen and paper.
         "DA" => Object::String(
@@ -144,8 +144,8 @@ fn appearance_resources(font_id: ObjectId) -> Dictionary {
 /// the content correctly.
 fn appearance_dictionary(width: f32, height: f32, resources: Dictionary) -> Dictionary {
     dictionary! {
-        "Type" => Object::Name(b"XObject".to_vec()),
-        "Subtype" => Object::Name(b"Form".to_vec()),
+        "Type" => Object::Name(b"XObject".to_vec().into()),
+        "Subtype" => Object::Name(b"Form".to_vec().into()),
         "BBox" => vec![
             Object::Integer(0),
             Object::Integer(0),
@@ -319,20 +319,20 @@ mod tests {
         doc.objects.insert(
             page_id,
             Object::Dictionary(dictionary! {
-                "Type" => Object::Name(b"Page".to_vec()),
+                "Type" => Object::Name(b"Page".to_vec().into()),
                 "Parent" => Object::Reference(pages_id),
             }),
         );
         doc.objects.insert(
             pages_id,
             Object::Dictionary(dictionary! {
-                "Type" => Object::Name(b"Pages".to_vec()),
+                "Type" => Object::Name(b"Pages".to_vec().into()),
                 "Kids" => vec![Object::Reference(page_id)],
                 "Count" => Object::Integer(1),
             }),
         );
         let catalog_id = doc.add_object(dictionary! {
-            "Type" => Object::Name(b"Catalog".to_vec()),
+            "Type" => Object::Name(b"Catalog".to_vec().into()),
             "Pages" => Object::Reference(pages_id),
         });
         doc.trailer.set("Root", catalog_id);

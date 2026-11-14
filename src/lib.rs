@@ -1283,7 +1283,7 @@ fn append_replacement(
         output.push(Operation::new(
             "Tf",
             vec![
-                Object::Name(show_name.expect("checked above").to_vec()),
+                Object::Name(show_name.expect("checked above").to_vec().into()),
                 Object::Real(display_size as f32),
             ],
         ));
@@ -1310,7 +1310,7 @@ fn append_replacement(
         output.push(Operation::new(
             "Tf",
             vec![
-                Object::Name(restore_name.expect("checked above").to_vec()),
+                Object::Name(restore_name.expect("checked above").to_vec().into()),
                 Object::Real(state.size as f32),
             ],
         ));
@@ -1740,7 +1740,7 @@ fn overlay_content_cjk(
         Operation::new(
             "Tf",
             vec![
-                Object::Name(b"FOverlay".to_vec()),
+                Object::Name(b"FOverlay".to_vec().into()),
                 Object::Real(item.size.max(0.1)),
             ],
         ),
@@ -1841,7 +1841,7 @@ fn overlay_content(item: &OverlayText) -> Result<Vec<u8>, WriteError> {
         Operation::new(
             "Tf",
             vec![
-                Object::Name(b"FOverlay".to_vec()),
+                Object::Name(b"FOverlay".to_vec().into()),
                 Object::Real(item.size.max(0.1)),
             ],
         ),
