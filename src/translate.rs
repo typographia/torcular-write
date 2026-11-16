@@ -765,6 +765,10 @@ pub enum TranslateMock {
     Zh,
     /// The legacy perturbation scramble (word shuffle + expansion).
     Perturb,
+    /// Character +1 saturation shift (ASCII within ASCII up to 0x7F,
+    /// non-ASCII within Unicode up to char::MAX): identical lengths and
+    /// spacing, so layout comparison is exact.
+    Shift,
 }
 
 pub fn translate_dual(
@@ -830,6 +834,7 @@ pub fn translate_dual(
     let mut provider: Box<dyn torcular_layout::TranslationProvider> = match mock {
         TranslateMock::Zh => Box::new(torcular_layout::MockZhProvider::default()),
         TranslateMock::Perturb => Box::new(PerturbationProvider::new(seed, 15, 60)),
+        TranslateMock::Shift => Box::new(torcular_layout::ShiftMockProvider::default()),
     };
     ir.apply_translation(provider.as_mut());
 
