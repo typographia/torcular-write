@@ -1265,6 +1265,11 @@ pub fn translate_dual(
         // the same citation string is both a translated paragraph's source
         // and another paragraph's verbatim body) cannot be attributed to a
         // splice failure.  Probes hitting the placed-text union are off.
+        // Built whitespace-collapsed: cell-anchored emission places each
+        // cell segment as its own line at the same baseline, so a row's
+        // words are separate `lines` entries — a probe prefix spanning
+        // cells only matches after whitespace collapsing (the same
+        // collapsing the comparison below applies).
         let mut placed_original = String::new();
         for (output, _, _, _, _, _) in page_out.iter() {
             if let Some(output) = output {
@@ -1274,7 +1279,23 @@ pub fn translate_dual(
                 }
             }
         }
-        page_placed_original.push(placed_original);
+        let collapsed_placed = {
+            let mut out = String::with_capacity(placed_original.len());
+            let mut in_space = false;
+            for ch in placed_original.chars() {
+                if ch.is_whitespace() {
+                    if !in_space {
+                        out.push(' ');
+                        in_space = true;
+                    }
+                } else {
+                    out.push(ch);
+                    in_space = false;
+                }
+            }
+            out
+        };
+        page_placed_original.push(collapsed_placed);
         typeset.push(page_out);
         verbatim_flags.push(page_verbatim);
     }
