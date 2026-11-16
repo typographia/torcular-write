@@ -110,7 +110,17 @@ pub fn clone_page_without_text(
         };
         let spans = scan_text_spans(&data);
         stats.kept_inline_text_objects += spans.objects_with_inline.len();
-        if spans.op_spans.is_empty() && spans.inline_object_show_ops.is_empty() {
+        // Stray show operators count too: a page whose /Contents array
+        // splits one text object across streams (§7.8.2 concatenation —
+        // BT opens in one stream, the TJ bodies continue in the next)
+        // leaves every later stream with bare `TJ` bodies.  Those streams
+        // have no BT..ET of their own, but sharing them unmodified keeps
+        // the whole paragraph's original text on the clone (45 leaks on
+        // one document in the corpus sweep).
+        if spans.op_spans.is_empty()
+            && spans.inline_object_show_ops.is_empty()
+            && spans.stray_show_ops.is_empty()
+        {
             stats.shared_streams += 1;
             contents.push(Object::Reference(content_id));
             continue;
@@ -289,6 +299,7 @@ fn clone_form(
 
     if spans.op_spans.is_empty()
         && spans.inline_object_show_ops.is_empty()
+        && spans.stray_show_ops.is_empty()
         && !nested_changed
     {
         return Ok(None);
