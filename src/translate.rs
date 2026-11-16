@@ -1094,10 +1094,11 @@ pub fn translate_dual(
     // check-numbering pass must advance over them as well — a counter that
     // only follows Translated mis-assigns every later check's out_page.
     let mut verbatim_flags: Vec<Vec<bool>> = Vec::new();
-    // Per page: the union of placed overlay text (translations, verbatim
-    // re-emissions, kept placeholders) — original characters on the clone
-    // are legitimate exactly when they appear in here.
-    let mut page_placed_original: Vec<String> = Vec::new();
+    // Per page: per-line token streams of the placed overlay text
+    // (translations, verbatim re-emissions, kept placeholders) —
+    // original characters on the clone are legitimate exactly when they
+    // appear inside one of these lines.
+    let mut page_placed_original: Vec<Vec<String>> = Vec::new();
     let mut all_texts: Vec<String> = Vec::new();
     let mut padding_jobs: Vec<PaddingJob> = Vec::new();
     for (page_position, (page, (_, page_region))) in
@@ -1307,32 +1308,62 @@ pub fn translate_dual(
         // words are separate `lines` entries — a probe prefix spanning
         // cells only matches after whitespace collapsing (the same
         // collapsing the comparison below applies).
-        let mut placed_original = String::new();
+        // Per-VISUAL-ROW token streams (alphanumeric only).  Cell-anchored
+        // emission places each cell segment as its own output line at the
+        // same baseline, so a probe spanning cells ("Mode 1 Mode 2 …"
+        // across one table row) only matches after gluing the row back
+        // together; gluing across ROWS instead manufactures substrings no
+        // line has (axis ticks "…9 0" + "1 2 3 4…" inventing "01234").
+        // Matching the comparison below: a formula-keep paragraph's probe
+        // prefix carries the formula's parentheses and math symbols,
+        // which the placed line spells differently once the extractor has
+        // normalised spacing — Jones 1990's "((¬ E1) ∨ E2) ⇒" probes
+        // against a placed "¬ E1 ∨ E2".
+        // Per-VISUAL-ROW token streams (alphanumeric only).  Cell-anchored
+        // emission places each cell segment as its own output line at the
+        // same baseline, so a probe spanning cells ("Mode 1 Mode 2 …"
+        // across one table row) only matches after gluing the row back
+        // together; gluing across ROWS instead manufactures substrings no
+        // line has (axis ticks "…9 0" + "1 2 3 4…" inventing "01234").
+        // Matching the comparison below: a formula-keep paragraph's probe
+        // prefix carries the formula's parentheses and math symbols, which
+        // the placed line spells differently once the extractor has
+        // normalised spacing — Jones 1990's "((¬ E1) ∨ E2) ⇒" probes
+        // against a placed "¬ E1 ∨ E2".
+        let mut flat: Vec<(i64, String)> = Vec::new();
         for (output, _, _, _, _, _) in page_out.iter() {
             if let Some(output) = output {
                 for line in &output.lines {
-                    placed_original.push_str(&line.text);
-                    placed_original.push('\n');
+                    let y_key = (line.y * 1000.0).round() as i64;
+                    match flat.last_mut() {
+                        Some((row_y, row_text)) if *row_y == y_key => {
+                            row_text.push_str(&line.text);
+                        }
+                        _ => flat.push((y_key, line.text.clone())),
+                    }
                 }
             }
         }
-        let collapsed_placed = {
-            let mut out = String::with_capacity(placed_original.len());
-            let mut in_space = false;
-            for ch in placed_original.chars() {
-                if ch.is_whitespace() {
-                    if !in_space {
-                        out.push(' ');
-                        in_space = true;
-                    }
-                } else {
-                    out.push(ch);
-                    in_space = false;
-                }
+        flat.sort_by_key(|(y, _)| *y);
+        let mut rows: Vec<String> = Vec::new();
+        let mut current_y: Option<i64> = None;
+        for (y_key, text) in flat {
+            match (current_y, rows.last_mut()) {
+                (Some(previous), Some(row)) if previous == y_key => row.push_str(&text),
+                _ => rows.push(text),
             }
-            out
-        };
-        page_placed_original.push(collapsed_placed);
+            current_y = Some(y_key);
+        }
+        let placed_tokens: Vec<String> = rows
+            .into_iter()
+            .map(|row| {
+                row.chars()
+                    .filter(|ch| ch.is_alphanumeric())
+                    .collect::<String>()
+            })
+            .filter(|tokens: &String| !tokens.is_empty())
+            .collect();
+        page_placed_original.push(placed_tokens);
         typeset.push(page_out);
         verbatim_flags.push(page_verbatim);
     }
@@ -1381,8 +1412,14 @@ pub fn translate_dual(
                 let probe_prefix = sanitize_check_text(
                     &words.iter().take(5).cloned().collect::<Vec<_>>().join(" "),
                 );
-                let skip_leak = words.len() < 8
-                    || page_placed_original[page_index].contains(&probe_prefix);
+                let probe_tokens: String = probe_prefix
+                    .chars()
+                    .filter(|ch| ch.is_alphanumeric())
+                    .collect();
+                let skip_leak = probe_tokens.len() < 8
+                    || page_placed_original[page_index]
+                        .iter()
+                        .any(|line| line.contains(&probe_tokens));
                 let source_prefix: String = if skip_leak {
                     String::new()
                 } else {
@@ -2054,34 +2091,34 @@ pub fn verify_dual(
             .flat_map(|block| block.lines.iter().map(|line| line.text.as_str()))
             .collect::<Vec<_>>()
             .join("\n");
-        // Whitespace-collapsed comparison: line-anchored emission scales
-        // glyph advances to the source line's ink width, and the extractor
-        // synthesises word spaces on large advances (pdf.js chunk
-        // semantics), so the extracted spacing can differ from the placed
-        // string while the content is intact.  The invariant is content
-        // presence, not spacing rhythm.
-        let collapsed = |text: &str| {
-            let mut out = String::with_capacity(text.len());
-            let mut in_space = false;
-            for ch in text.chars() {
-                if ch.is_whitespace() {
-                    if !in_space {
-                        out.push(' ');
-                        in_space = true;
-                    }
-                } else {
-                    out.push(ch);
-                    in_space = false;
-                }
-            }
-            out
+        // Token-stream comparison: keep only alphanumeric characters.
+        // Three probe hazards all reduce to this — (1) advance scaling
+        // makes the extractor synthesise word spaces on stretched lines;
+        // (2) the output font maps dash/bullet/NBSP variant sets to ONE
+        // glyph, so extraction returns whichever character the subset's
+        // ToUnicode interned first (a Lancet '–' extracted as '‒', a
+        // bullet as '‧', NBSP as space); (3) comma-to-dash shift pairs
+        // pick up synthetic spaces.  The invariant is alphanumeric
+        // content presence, not spacing or punctuation rhythm.
+        let tokens = |text: &str| {
+            text.chars()
+                .filter(|ch| ch.is_alphanumeric())
+                .collect::<String>()
         };
-        let page_text = fold_glyph_variants(&collapsed(&page_text));
-        if !page_text.contains(&fold_glyph_variants(&collapsed(&check.sample))) {
+        let page_lines: Vec<String> = page_text
+            .lines()
+            .map(|line| tokens(line))
+            .filter(|line| !line.is_empty())
+            .collect();
+        let sample_tokens = tokens(&check.sample);
+        let page_glued = page_lines.concat();
+        if !sample_tokens.is_empty() && !page_glued.contains(&sample_tokens) {
             missing.push((check.out_page, check.sample.clone()));
         }
+        let prefix_tokens = tokens(&check.source_prefix);
         if !check.skip_leak
-            && page_text.contains(&fold_glyph_variants(&collapsed(&check.source_prefix)))
+            && prefix_tokens.len() >= 8
+            && page_lines.iter().any(|line| line.contains(&prefix_tokens))
         {
             leaked.push((check.out_page, check.source_prefix.clone()));
         }
