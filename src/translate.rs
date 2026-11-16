@@ -69,7 +69,7 @@ pub fn clone_page_without_text(
 
     // Page-level attributes the clone inherits verbatim.
     let mut page_dict = Dictionary::new();
-    page_dict.set("Type", Object::Name(b"Page".to_vec()));
+    page_dict.set("Type", Object::Name(b"Page".to_vec().into()));
     for key in ["MediaBox", "CropBox", "Rotate", "UserUnit"] {
         if let Ok(value) = source_dict.get(key.as_bytes()) {
             page_dict.set(key, value.clone());
@@ -1088,7 +1088,7 @@ pub fn translate_dual(
                 operations.push(Operation::new("BT", vec![]));
                 operations.push(Operation::new(
                     "Tf",
-                    vec![Object::Name(b"FOverlay".to_vec()), Object::Real(line.size.max(0.1) as f32)],
+                    vec![Object::Name(b"FOverlay".to_vec().into()), Object::Real(line.size.max(0.1) as f32)],
                 ));
                 operations.push(Operation::new(
                     "Tm",
@@ -1103,7 +1103,7 @@ pub fn translate_dual(
                 ));
                 operations.push(Operation::new(
                     "Tj",
-                    vec![Object::String(bytes, StringFormat::Hexadecimal)],
+                    vec![Object::String(bytes.into(), StringFormat::Hexadecimal)],
                 ));
                 operations.push(Operation::new("ET", vec![]));
                 operations.push(Operation::new("Q", vec![]));
@@ -1153,7 +1153,7 @@ pub fn translate_dual(
                 operations.push(Operation::new("BT", vec![]));
                 operations.push(Operation::new(
                     "Tf",
-                    vec![Object::Name(b"FOverlay".to_vec()), Object::Real(9.0)],
+                    vec![Object::Name(b"FOverlay".to_vec().into()), Object::Real(9.0)],
                 ));
                 operations.push(Operation::new(
                     "Tm",
@@ -1174,7 +1174,7 @@ pub fn translate_dual(
                 }
                 operations.push(Operation::new(
                     "Tj",
-                    vec![Object::String(label_bytes, StringFormat::Hexadecimal)],
+                    vec![Object::String(label_bytes.into(), StringFormat::Hexadecimal)],
                 ));
                 operations.push(Operation::new("ET", vec![]));
                 operations.push(Operation::new("Q", vec![]));
@@ -1245,9 +1245,9 @@ pub fn translate_dual(
             for line in &job.source_tail {
                 let mut resource_name = line.font.as_bytes().to_vec();
                 let mut font_object = source_fonts.get(&resource_name);
-                if font_object.is_none_or(|font| font.base_name != line.font) {
+                if font_object.is_none_or(|font| font.base_name.as_ref() != line.font.as_str()) {
                     for (name, font) in source_fonts.iter() {
-                        if font.base_name == line.font {
+                        if font.base_name.as_ref() == line.font.as_str() {
                             resource_name = name.clone();
                             font_object = Some(font);
                             break;
@@ -1267,7 +1267,7 @@ pub fn translate_dual(
                 left_body.push(Operation::new("BT", vec![]));
                 left_body.push(Operation::new(
                     "Tf",
-                    vec![Object::Name(resource_name), Object::Real(line.size_pt.max(0.1) as f32)],
+                    vec![Object::Name(resource_name.into()), Object::Real(line.size_pt.max(0.1) as f32)],
                 ));
                 left_body.push(Operation::new(
                     "Tm",
@@ -1282,7 +1282,7 @@ pub fn translate_dual(
                 ));
                 left_body.push(Operation::new(
                     "Tj",
-                    vec![Object::String(bytes, StringFormat::Hexadecimal)],
+                    vec![Object::String(bytes.into(), StringFormat::Hexadecimal)],
                 ));
                 left_body.push(Operation::new("ET", vec![]));
                 left_body.push(Operation::new("Q", vec![]));
@@ -1303,7 +1303,7 @@ pub fn translate_dual(
                 right_body.push(Operation::new("BT", vec![]));
                 right_body.push(Operation::new(
                     "Tf",
-                    vec![Object::Name(b"FOverlay".to_vec()), Object::Real(10.0)],
+                    vec![Object::Name(b"FOverlay".to_vec().into()), Object::Real(10.0)],
                 ));
                 right_body.push(Operation::new(
                     "Tm",
@@ -1318,7 +1318,7 @@ pub fn translate_dual(
                 ));
                 right_body.push(Operation::new(
                     "Tj",
-                    vec![Object::String(bytes, StringFormat::Hexadecimal)],
+                    vec![Object::String(bytes.into(), StringFormat::Hexadecimal)],
                 ));
                 right_body.push(Operation::new("ET", vec![]));
                 right_body.push(Operation::new("Q", vec![]));
