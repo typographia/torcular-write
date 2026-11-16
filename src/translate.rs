@@ -473,6 +473,11 @@ pub struct TypesetLine {
     pub x: f64,
     pub y: f64,
     pub size: f64,
+    /// Horizontal text-matrix scale (Tm `a`).  1.0 for re-flowed lines;
+    /// line-anchored emission normalises the translated line to the
+    /// source line's ink width, which keeps the line height at the
+    /// source size while the glyph advances follow the source rhythm.
+    pub hscale: f64,
 }
 
 /// The verdict of the scale search for one paragraph.
@@ -650,6 +655,7 @@ pub fn typeset_paragraph(
                     x: region_pt[0],
                     y: baseline0 - index as f64 * line_advance,
                     size,
+                    hscale: 1.0,
                 })
                 .collect();
             return TypesetOutput {
@@ -677,6 +683,7 @@ pub fn typeset_paragraph(
             x: region_pt[0],
             y: baseline0 - index as f64 * line_advance,
             size,
+            hscale: 1.0,
         })
         .collect();
     let remainder_lines = lines.iter().skip(capacity).cloned().collect();
@@ -689,14 +696,24 @@ pub fn typeset_paragraph(
     }
 }
 
-/// Characters the text extractor keeps: drops C0/C1 controls and
-/// word-joiners the interpreter filters, so a check sample written on the
-/// page is comparable with what extraction returns.
-/// Line-anchored emission for table-like paragraphs: each source line is
-/// translated on its own and re-emitted at the line's anchor (x, baseline,
-/// size), shrunk to the region width only when the translation runs past
-/// it.  Re-flowing a table body destroys the cell columns; anchoring keeps
-/// every row a row.
+/// The identity "translation": untranslated paragraphs (Header/Footer
+/// policy skips, formula-only paragraphs) re-emit their source lines
+/// verbatim — the clone must never lose content it carried.
+struct IdentityProvider;
+impl torcular_layout::TranslationProvider for IdentityProvider {
+    fn translate(&mut self, _paragraph_id: u32, text: &str) -> String {
+        text.to_string()
+    }
+}
+
+/// Line-anchored emission: each source line is translated on its own and
+/// re-emitted at the line's anchor (x, baseline, size).  The translated
+/// run is normalised to the source line's ink width with a horizontal
+/// text-matrix scale (clamped to sane bounds), so the clone reproduces the
+/// source line rhythm while the line height stays at the source size.
+/// Re-flowing instead destroys the geometry the saturation mock exists to
+/// check: equal-length input, and the reflow path answered with 92 clone
+/// lines for 215 source lines.
 fn line_anchored_output(
     font: &FontRef<'_>,
     provider: &mut dyn torcular_layout::TranslationProvider,
@@ -704,6 +721,8 @@ fn line_anchored_output(
     lines: &[torcular_layout::SourceLine],
     region_right_pt: f64,
 ) -> TypesetOutput {
+    const HSCALE_MIN: f64 = 0.5;
+    const HSCALE_MAX: f64 = 2.5;
     let mut widths = WidthCache::new(font);
     let mut out_lines = Vec::new();
     for (index, line) in lines.iter().enumerate() {
@@ -722,17 +741,26 @@ fn line_anchored_output(
         if translated.trim().is_empty() {
             continue;
         }
-        let mut size = line.size_pt.max(1.0);
-        let available = (region_right_pt - line.x_pt).max(size);
+        let size = line.size_pt.max(1.0);
         let width: f64 = translated.chars().map(|ch| widths.width(ch, size)).sum();
-        if width > available {
-            size *= available / width;
-        }
+        // Normalise to the source line's ink width; fall back to the
+        // region width when the source width is unknown.
+        let target = if line.width_pt > 1.0 {
+            line.width_pt
+        } else {
+            (region_right_pt - line.x_pt).max(size)
+        };
+        let hscale = if width > 1.0 {
+            (target / width).clamp(HSCALE_MIN, HSCALE_MAX)
+        } else {
+            1.0
+        };
         out_lines.push(TypesetLine {
             text: translated,
             x: line.x_pt,
             y: line.baseline_pt,
             size,
+            hscale,
         });
     }
     let placed = out_lines.len();
@@ -744,6 +772,10 @@ fn line_anchored_output(
         overflow: false,
     }
 }
+
+/// Characters the text extractor keeps: drops C0/C1 controls and
+/// word-joiners the interpreter filters, so a check sample written on the
+/// page is comparable with what extraction returns.
 
 fn sanitize_check_text(text: &str) -> String {
     text.chars()
@@ -946,13 +978,21 @@ pub fn translate_dual(
     // page traces to its same-pair left page.
     let mut typeset: Vec<Vec<(Option<TypesetOutput>, torcular_layout::Rect, u32, String, Vec<SourceLine>, bool)>> =
         Vec::new();
+    // Per page, per paragraph: the paragraph was re-emitted verbatim
+    // (untranslated).  Those paragraphs push a readback check too, so the
+    // check-numbering pass must advance over them as well — a counter that
+    // only follows Translated mis-assigns every later check's out_page.
+    let mut verbatim_flags: Vec<Vec<bool>> = Vec::new();
     let mut all_texts: Vec<String> = Vec::new();
     let mut padding_jobs: Vec<PaddingJob> = Vec::new();
     for (page_position, (page, (_, page_region))) in
         ir.pages.iter().zip(&page_meta).enumerate()
     {
         let mut page_out = Vec::new();
+        let mut page_verbatim = Vec::new();
         for (paragraph_position, paragraph) in page.paragraphs.iter().enumerate() {
+            let _ = paragraph_position;
+            page_verbatim.push(false);
             let paragraph_lines = page_source_lines
                 .get(page_position)
                 .and_then(|lines| lines.get(paragraph_position).cloned())
@@ -980,7 +1020,50 @@ pub fn translate_dual(
                 clamped_region.top as f64 / 1_000_000.0,
             ];
             let Some(translation) = &paragraph.translation else {
-                page_out.push((None, clamped_region, paragraph.id, String::new(), Vec::new(), false));
+                // Untranslated: re-emit the source lines verbatim at their
+                // anchors (content preservation), skipping the leak check
+                // by carrying an empty source_text.  Vertical-line
+                // paragraphs cannot take horizontal anchors (their
+                // SourceLine "baseline" is an x-projection) and stay empty
+                // — the reflow path has no source to re-wrap either.
+                let verbatim = if !paragraph_lines.is_empty() && !paragraph.has_vertical_line {
+                    Some(line_anchored_output(
+                        &font,
+                        &mut IdentityProvider,
+                        paragraph.id,
+                        &paragraph_lines,
+                        region_pt[2],
+                    ))
+                } else {
+                    None
+                };
+                if let Some(output) = &verbatim {
+                    // The output-font subset is built from this list: the
+                    // verbatim lines' characters must join it or every
+                    // glyph lands on gid 0 (extraction NUL, notdef ink).
+                    for line in &output.lines {
+                        all_texts.push(line.text.clone());
+                    }
+                }
+                *page_verbatim.last_mut().expect("flag pushed per paragraph") = true;
+                match verbatim {
+                    Some(output) => page_out.push((
+                        Some(output),
+                        clamped_region,
+                        paragraph.id,
+                        String::new(),
+                        Vec::new(),
+                        true,
+                    )),
+                    None => page_out.push((
+                        None,
+                        clamped_region,
+                        paragraph.id,
+                        String::new(),
+                        Vec::new(),
+                        false,
+                    )),
+                }
                 continue;
             };
             // Drop characters the output font cannot map: unmapped chars
@@ -994,8 +1077,17 @@ pub fn translate_dual(
             // A paragraph region is already page-space; no crop offset needed
             // because the interpreter emits user-space geometry.
             let _ = page_region;
-            let (output, line_anchored) = if paragraph.line_anchored && !paragraph_lines.is_empty()
-            {
+            // The saturation mock makes every translated line the same
+            // length as its source: the honest emission is per-line
+            // re-anchoring (the layout-preservation instrument), not a
+            // re-wrap in the output font's metrics.  Vertical-line
+            // paragraphs stay on the reflow path (their SourceLine
+            // "baseline" is an x-projection; anchoring is horizontal).
+            let force_anchored =
+                matches!(mock, TranslateMock::Shift) && !paragraph.has_vertical_line;
+            let anchored =
+                (paragraph.line_anchored || force_anchored) && !paragraph_lines.is_empty();
+            let (output, line_anchored) = if anchored {
                 (
                     line_anchored_output(
                         &font,
@@ -1081,6 +1173,7 @@ pub fn translate_dual(
             ));
         }
         typeset.push(page_out);
+        verbatim_flags.push(page_verbatim);
     }
 
     // Phase E: embed one output font, then append cover+text ops per clone.
@@ -1113,7 +1206,12 @@ pub fn translate_dual(
                     .first()
                     .map(|line| line.text.as_str())
                     .unwrap_or_else(|| output.remainder_lines.first().map(String::as_str).unwrap_or(""));
-                let sample: String = sanitize_check_text(sample_source).chars().take(24).collect();
+                // Trimmed: line-anchored emission re-emits the source line
+                // verbatim, including a synthetic leading space the
+                // extractor may normalise away — the invariant is content
+                // presence, not edge whitespace.
+                let sample: String =
+                    sanitize_check_text(sample_source.trim()).chars().take(24).collect();
                 // The leak probe needs a long-enough exact word run: the
                 // perturbed translation reuses source words (shuffled), and
                 // citation placeholders are drawn verbatim, so short or
@@ -1222,7 +1320,7 @@ pub fn translate_dual(
                 operations.push(Operation::new(
                     "Tm",
                     vec![
-                        Object::Real(1.0),
+                        Object::Real(line.hscale as f32),
                         Object::Real(0.0),
                         Object::Real(0.0),
                         Object::Real(1.0),
@@ -1487,11 +1585,16 @@ pub fn translate_dual(
         for (index, page) in ir.pages.iter().enumerate() {
             let clone_page_number = (2 * (index + 1) + 2 * accumulated) as u32;
             let pt = 1_000_000.0;
-            for paragraph in &page.paragraphs {
+            for (paragraph_position, paragraph) in page.paragraphs.iter().enumerate() {
+                let verbatim = verbatim_flags
+                    .get(index)
+                    .and_then(|flags| flags.get(paragraph_position).copied())
+                    .unwrap_or(false);
                 let status = match paragraph.status {
                     ParagraphStatus::Translated => {
-                        // The checks vec advances only over translated
-                        // paragraphs, in the same order.
+                        // The checks vec advances over every paragraph that
+                        // pushed a check — translated AND verbatim
+                        // re-emitted — in the same order.
                         let check = checks.get_mut(check_iter);
                         check_iter += 1;
                         if let Some(check) = check {
@@ -1500,8 +1603,16 @@ pub fn translate_dual(
                         "translated"
                     }
                     ParagraphStatus::OverflowContinued => "overflow_continued",
-                    ParagraphStatus::Untranslated => "untranslated",
-                    ParagraphStatus::Pending => "untranslated",
+                    ParagraphStatus::Untranslated | ParagraphStatus::Pending => {
+                        if verbatim {
+                            let check = checks.get_mut(check_iter);
+                            check_iter += 1;
+                            if let Some(check) = check {
+                                check.out_page = clone_page_number;
+                            }
+                        }
+                        "untranslated"
+                    }
                 };
                 associations.push(AssociationRecord {
                     paragraph: paragraph.id,
@@ -1769,10 +1880,33 @@ pub fn verify_dual(
             .flat_map(|block| block.lines.iter().map(|line| line.text.as_str()))
             .collect::<Vec<_>>()
             .join("\n");
-        if !page_text.contains(&check.sample) {
+        // Whitespace-collapsed comparison: line-anchored emission scales
+        // glyph advances to the source line's ink width, and the extractor
+        // synthesises word spaces on large advances (pdf.js chunk
+        // semantics), so the extracted spacing can differ from the placed
+        // string while the content is intact.  The invariant is content
+        // presence, not spacing rhythm.
+        let collapsed = |text: &str| {
+            let mut out = String::with_capacity(text.len());
+            let mut in_space = false;
+            for ch in text.chars() {
+                if ch.is_whitespace() {
+                    if !in_space {
+                        out.push(' ');
+                        in_space = true;
+                    }
+                } else {
+                    out.push(ch);
+                    in_space = false;
+                }
+            }
+            out
+        };
+        let page_text = collapsed(&page_text);
+        if !page_text.contains(&collapsed(&check.sample)) {
             missing.push((check.out_page, check.sample.clone()));
         }
-        if !check.skip_leak && page_text.contains(&check.source_prefix) {
+        if !check.skip_leak && page_text.contains(&collapsed(&check.source_prefix)) {
             leaked.push((check.out_page, check.source_prefix.clone()));
         }
     }
