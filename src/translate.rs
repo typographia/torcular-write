@@ -110,7 +110,7 @@ pub fn clone_page_without_text(
         };
         let spans = scan_text_spans(&data);
         stats.kept_inline_text_objects += spans.objects_with_inline.len();
-        if spans.objects.is_empty() && spans.inline_object_show_ops.is_empty() {
+        if spans.op_spans.is_empty() && spans.inline_object_show_ops.is_empty() {
             stats.shared_streams += 1;
             contents.push(Object::Reference(content_id));
             continue;
@@ -142,18 +142,24 @@ pub fn clone_page_without_text(
     Ok(ClonedPage { page_id, stats })
 }
 
-/// Removes the scanned text-object ranges and stray text-show operators
-/// from decoded stream bytes.  Objects flagged with inline images are not in
-/// `spans.objects` and stay.  Stray `Tj`/`TJ`/`'`/`"` outside any `BT … ET`
-/// are illegal but real (pdfium renders them, several producers emit them) —
-/// leaving them would break the "no original text on the clone" invariant.
+/// Removes the scanned text-operator ranges (inside `BT … ET` objects) and
+/// stray text-show operators from decoded stream bytes.  The enclosing
+/// `BT … ET` objects and every non-text operator inside them stay: real
+/// producers set fill colours and draw rule rectangles inside text objects
+/// (a LaTeX table header sets the next row-band gray just before `ET`), and
+/// pdfium executes those — deleting the whole object erased live graphics
+/// from the clone.  Objects flagged with inline images are not in
+/// `spans.op_spans`; their show operators are listed separately and stay
+/// removed here.  Stray `Tj`/`TJ`/`'`/`"` outside any `BT … ET` are illegal
+/// but real (pdfium renders them, several producers emit them) — leaving
+/// them would break the "no original text on the clone" invariant.
 pub(crate) fn splice_out_spans(data: &[u8], spans: &TextSpans) -> Vec<u8> {
     let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(
-        spans.objects.len()
+        spans.op_spans.len()
             + spans.stray_show_ops.len()
             + spans.inline_object_show_ops.len(),
     );
-    ranges.extend(spans.objects.iter().cloned());
+    ranges.extend(spans.op_spans.iter().cloned());
     ranges.extend(spans.stray_show_ops.iter().cloned());
     ranges.extend(spans.inline_object_show_ops.iter().cloned());
     ranges.sort_by_key(|range| range.start);
@@ -281,7 +287,10 @@ fn clone_form(
         }
     }
 
-    if spans.objects.is_empty() && spans.inline_object_show_ops.is_empty() && !nested_changed {
+    if spans.op_spans.is_empty()
+        && spans.inline_object_show_ops.is_empty()
+        && !nested_changed
+    {
         return Ok(None);
     }
     stats.removed_text_objects += spans.objects.len()
@@ -546,8 +555,12 @@ fn wrap_tokens(text: &str) -> Vec<String> {
     tokens
 }
 
-/// Greedy line wrap at a fixed size; a single overlong token is emitted as
-/// its own line (hard-break is a later slice).
+/// Greedy line wrap at a fixed size.  A token wider than the line is
+/// hard-broken per character (digit runs, URLs, unspaced scripts, or a
+/// translation that removed all whitespace): an unbroken overlong token
+/// would overflow the region horizontally — the CLCE dual run showed whole
+/// paragraphs laid out as 500-pt single lines after the shift mock mapped
+/// every space to `!`.
 fn wrap_lines(widths: &mut WidthCache<'_>, text: &str, max_width: f64, size: f64) -> Vec<String> {
     let tokens = wrap_tokens(text);
     let mut lines = Vec::new();
@@ -555,6 +568,23 @@ fn wrap_lines(widths: &mut WidthCache<'_>, text: &str, max_width: f64, size: f64
     let mut current_width = 0.0;
     for token in tokens {
         let token_width: f64 = token.chars().map(|ch| widths.width(ch, size)).sum();
+        if token_width > max_width {
+            // Hard-break: flush the current line, then chunk the token.
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+                current_width = 0.0;
+            }
+            for ch in token.chars() {
+                let ch_width = widths.width(ch, size);
+                if current_width + ch_width > max_width {
+                    lines.push(std::mem::take(&mut current));
+                    current_width = 0.0;
+                }
+                current.push(ch);
+                current_width += ch_width;
+            }
+            continue;
+        }
         let space_width = if current.is_empty() { 0.0 } else { widths.width(' ', size) };
         if !current.is_empty() && current_width + space_width + token_width > max_width {
             lines.push(std::mem::take(&mut current));
@@ -662,6 +692,59 @@ pub fn typeset_paragraph(
 /// Characters the text extractor keeps: drops C0/C1 controls and
 /// word-joiners the interpreter filters, so a check sample written on the
 /// page is comparable with what extraction returns.
+/// Line-anchored emission for table-like paragraphs: each source line is
+/// translated on its own and re-emitted at the line's anchor (x, baseline,
+/// size), shrunk to the region width only when the translation runs past
+/// it.  Re-flowing a table body destroys the cell columns; anchoring keeps
+/// every row a row.
+fn line_anchored_output(
+    font: &FontRef<'_>,
+    provider: &mut dyn torcular_layout::TranslationProvider,
+    paragraph_id: u32,
+    lines: &[torcular_layout::SourceLine],
+    region_right_pt: f64,
+) -> TypesetOutput {
+    let mut widths = WidthCache::new(font);
+    let mut out_lines = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        if line.text.trim().is_empty() {
+            continue;
+        }
+        let key = paragraph_id
+            .wrapping_mul(16)
+            .wrapping_add(index as u32 + 1);
+        let translated = provider.translate(key, &line.text);
+        // Same output-font filter as the reflow path.
+        let translated: String = translated
+            .chars()
+            .filter(|ch| ch.is_whitespace() || font.charmap().map(*ch).is_some())
+            .collect();
+        if translated.trim().is_empty() {
+            continue;
+        }
+        let mut size = line.size_pt.max(1.0);
+        let available = (region_right_pt - line.x_pt).max(size);
+        let width: f64 = translated.chars().map(|ch| widths.width(ch, size)).sum();
+        if width > available {
+            size *= available / width;
+        }
+        out_lines.push(TypesetLine {
+            text: translated,
+            x: line.x_pt,
+            y: line.baseline_pt,
+            size,
+        });
+    }
+    let placed = out_lines.len();
+    TypesetOutput {
+        lines: out_lines,
+        scale: 1.0,
+        placed_lines: placed,
+        remainder_lines: Vec::new(),
+        overflow: false,
+    }
+}
+
 fn sanitize_check_text(text: &str) -> String {
     text.chars()
         .filter(|ch| {
@@ -861,7 +944,7 @@ pub fn translate_dual(
     // page pair carries the remainder (left: the source continuation, right:
     // the translation continuation), keeping the invariant that every right
     // page traces to its same-pair left page.
-    let mut typeset: Vec<Vec<(Option<TypesetOutput>, torcular_layout::Rect, u32, String, Vec<SourceLine>)>> =
+    let mut typeset: Vec<Vec<(Option<TypesetOutput>, torcular_layout::Rect, u32, String, Vec<SourceLine>, bool)>> =
         Vec::new();
     let mut all_texts: Vec<String> = Vec::new();
     let mut padding_jobs: Vec<PaddingJob> = Vec::new();
@@ -897,7 +980,7 @@ pub fn translate_dual(
                 clamped_region.top as f64 / 1_000_000.0,
             ];
             let Some(translation) = &paragraph.translation else {
-                page_out.push((None, clamped_region, paragraph.id, String::new(), Vec::new()));
+                page_out.push((None, clamped_region, paragraph.id, String::new(), Vec::new(), false));
                 continue;
             };
             // Drop characters the output font cannot map: unmapped chars
@@ -911,7 +994,24 @@ pub fn translate_dual(
             // A paragraph region is already page-space; no crop offset needed
             // because the interpreter emits user-space geometry.
             let _ = page_region;
-            let output = typeset_paragraph(&font, &text, region_pt, paragraph.size_pt, options);
+            let (output, line_anchored) = if paragraph.line_anchored && !paragraph_lines.is_empty()
+            {
+                (
+                    line_anchored_output(
+                        &font,
+                        provider.as_mut(),
+                        paragraph.id,
+                        &paragraph_lines,
+                        region_pt[2],
+                    ),
+                    true,
+                )
+            } else {
+                (
+                    typeset_paragraph(&font, &text, region_pt, paragraph.size_pt, options),
+                    false,
+                )
+            };
             for line in &output.lines {
                 all_texts.push(line.text.clone());
             }
@@ -977,6 +1077,7 @@ pub fn translate_dual(
                 paragraph.id,
                 paragraph.text.translatable_text(),
                 paragraph_lines,
+                line_anchored,
             ));
         }
         typeset.push(page_out);
@@ -996,7 +1097,9 @@ pub fn translate_dual(
         let mut overflowed = 0usize;
         let mut translated = 0usize;
         let mut operations: Vec<Operation> = Vec::new();
-        for (output, region, _paragraph_id, source_text, _paragraph_lines) in page_out.iter() {
+        for (output, region, _paragraph_id, source_text, _paragraph_lines, line_anchored) in
+            page_out.iter()
+        {
             let Some(output) = output else { continue };
             translated += 1;
             if output.overflow {
@@ -1075,29 +1178,34 @@ pub fn translate_dual(
                     }
                 }
             }
-            // White cover over the source region.
-            let (x, y, w, h) = (
-                region.left as f64 / 1_000_000.0,
-                region.bottom as f64 / 1_000_000.0,
-                (region.right - region.left) as f64 / 1_000_000.0,
-                (region.top - region.bottom) as f64 / 1_000_000.0,
-            );
-            operations.push(Operation::new("q", vec![]));
-            operations.push(Operation::new(
-                "rg",
-                vec![Object::Real(1.0), Object::Real(1.0), Object::Real(1.0)],
-            ));
-            operations.push(Operation::new(
-                "re",
-                vec![
-                    Object::Real(x as f32),
-                    Object::Real(y as f32),
-                    Object::Real(w.max(0.0) as f32),
-                    Object::Real(h.max(0.0) as f32),
-                ],
-            ));
-            operations.push(Operation::new("f", vec![]));
-            operations.push(Operation::new("Q", vec![]));
+            // White cover over the source region.  Line-anchored paragraphs
+            // skip it: the op-level surgery already removed their text, and
+            // a region-wide cover would erase exactly the table rules and
+            // row bands the anchoring exists to keep.
+            if !line_anchored {
+                let (x, y, w, h) = (
+                    region.left as f64 / 1_000_000.0,
+                    region.bottom as f64 / 1_000_000.0,
+                    (region.right - region.left) as f64 / 1_000_000.0,
+                    (region.top - region.bottom) as f64 / 1_000_000.0,
+                );
+                operations.push(Operation::new("q", vec![]));
+                operations.push(Operation::new(
+                    "rg",
+                    vec![Object::Real(1.0), Object::Real(1.0), Object::Real(1.0)],
+                ));
+                operations.push(Operation::new(
+                    "re",
+                    vec![
+                        Object::Real(x as f32),
+                        Object::Real(y as f32),
+                        Object::Real(w.max(0.0) as f32),
+                        Object::Real(h.max(0.0) as f32),
+                    ],
+                ));
+                operations.push(Operation::new("f", vec![]));
+                operations.push(Operation::new("Q", vec![]));
+            }
             for line in &output.lines {
                 let mut bytes = Vec::new();
                 for ch in line.text.chars() {
