@@ -756,11 +756,23 @@ pub struct OutputCheck {
 /// translation.  `font_data` must cover the output characters — it is
 /// embedded once as a subset Type0/CIDFontType2 with Identity-H and a
 /// generated ToUnicode map, shared by every clone page.
+/// Which mock translation service [`translate_dual`] uses (the real MT
+/// service is not wired yet).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TranslateMock {
+    /// Readable EN→中文 dictionary mock (default): known words translate,
+    /// unknown words pass through — layout QA with visible coverage.
+    Zh,
+    /// The legacy perturbation scramble (word shuffle + expansion).
+    Perturb,
+}
+
 pub fn translate_dual(
     input: &PdfFile,
     font_data: &[u8],
     options: &TypesetOptions,
     seed: u64,
+    mock: TranslateMock,
 ) -> Result<(Vec<u8>, DualTranslateReport), WriteError> {
     if input.version.is_none() {
         return Err(WriteError::NotPdf);
@@ -813,9 +825,13 @@ pub fn translate_dual(
         page_source_lines.push(source_lines);
     }
 
-    // Phase B: simulated translation.
-    let mut provider = PerturbationProvider::new(seed, 15, 60);
-    ir.apply_translation(&mut provider);
+    // Phase B: mock translation (no service wired; `mock` selects the
+    // readable EN→中文 dictionary or the legacy perturbation scramble).
+    let mut provider: Box<dyn torcular_layout::TranslationProvider> = match mock {
+        TranslateMock::Zh => Box::new(torcular_layout::MockZhProvider::default()),
+        TranslateMock::Perturb => Box::new(PerturbationProvider::new(seed, 15, 60)),
+    };
+    ir.apply_translation(provider.as_mut());
 
     // Phase C: clone every page with its text spliced out.
     let mut clone_ids = Vec::with_capacity(page_meta.len());
@@ -1951,7 +1967,7 @@ mod tests {
         let input = PdfFile::from_bytes(bytes);
 
         let (output, report) =
-            translate_dual(&input, font_data, &TypesetOptions::default(), 7).expect("dual");
+            translate_dual(&input, font_data, &TypesetOptions::default(), 7, TranslateMock::Perturb).expect("dual");
         let verification = verify_dual(&output, &report).expect("verify runs");
         assert!(verification.passed, "good output must pass: {verification:?}");
         assert_eq!(verification.pages_found, 2);
@@ -2041,7 +2057,7 @@ mod tests {
         let input = PdfFile::from_bytes(bytes);
 
         let (dual, report) =
-            translate_dual(&input, font_data, &TypesetOptions::default(), 7).expect("dual");
+            translate_dual(&input, font_data, &TypesetOptions::default(), 7, TranslateMock::Perturb).expect("dual");
 
         // The association file round-trips through a fresh parse.
         let association = read_association_file(&dual).expect("association json");
@@ -2130,7 +2146,7 @@ mod tests {
         let font_data =
             include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
         let options = TypesetOptions { line_skip: 1.5, scale_floor: 1.0, usable_height: 0.1 };
-        let (output, report) = translate_dual(&input, font_data, &options, 11).expect("dual");
+        let (output, report) = translate_dual(&input, font_data, &options, 11, TranslateMock::Perturb).expect("dual");
         let _ = std::fs::write("/tmp/dual_overflow.pdf", &output);
 
         assert!(report.overflowed >= 1, "forced overflow: {}", report.overflowed);
@@ -2209,7 +2225,7 @@ mod tests {
         let font_data =
             include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
         let (output, report) =
-            translate_dual(&input, font_data, &TypesetOptions::default(), 7)
+            translate_dual(&input, font_data, &TypesetOptions::default(), 7, TranslateMock::Perturb)
                 .expect("dual translate");
         let _ = std::fs::write("/tmp/dual_out.pdf", &output);
 
