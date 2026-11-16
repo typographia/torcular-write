@@ -238,17 +238,9 @@ fn cloned_xobject_dict(
                 Object::Reference(id) => Some(*id),
                 _ => None,
             };
-            if let Some(key) = key {
-                visited.entry(key).or_insert(None);
-            }
             if let Some(cloned) =
                 clone_form(document, &resolved, depth + 1, stats, visited, key)?
             {
-                if let Some(key) = key {
-                    if let Object::Reference(new_id) = &cloned {
-                        visited.insert(key, Some(*new_id));
-                    }
-                }
                 out.set(name.clone(), cloned);
                 changed = true;
             }
@@ -293,11 +285,15 @@ fn clone_form(
     // anywhere beneath it and shares as-is.  (Depth-limit failures are
     // not memoized — their outcome is path-dependent.)
     if let Some(key) = key {
-        if let Some(existing) = visited.get(&key) {
-            return Ok(match existing {
-                Some(new_id) => Some(Object::Reference(*new_id)),
-                None => None,
-            });
+        // A populated entry short-circuits; the writes happen at the two
+        // terminal sites below (no-text share / fresh clone).  Never
+        // pre-insert: a placeholder None here would poison the very call
+        // that is about to compute the real outcome.
+        if let Some(Some(new_id)) = visited.get(&key) {
+            return Ok(Some(Object::Reference(*new_id)));
+        }
+        if visited.contains_key(&key) {
+            return Ok(None); // known text-free: share as-is
         }
     }
     if depth > 8 {
@@ -337,6 +333,9 @@ fn clone_form(
         && spans.stray_show_ops.is_empty()
         && !nested_changed
     {
+        if let Some(key) = key {
+            visited.insert(key, None);
+        }
         return Ok(None);
     }
     stats.removed_text_objects += spans.objects.len()
@@ -359,6 +358,9 @@ fn clone_form(
     }
     let kept = splice_out_spans(&data, &spans);
     let id = document.add_object(Stream::new(dict, kept));
+    if let Some(key) = key {
+        visited.insert(key, Some(id));
+    }
     Ok(Some(Object::Reference(id)))
 }
 
