@@ -729,6 +729,41 @@ fn line_anchored_output(
         if line.text.trim().is_empty() {
             continue;
         }
+        // Cell segments (table rows): translate and place each segment at
+        // its own anchor, so per-cell columns survive the round trip.
+        if !line.segments.is_empty() {
+            for (segment_index, segment) in line.segments.iter().enumerate() {
+                if segment.text.trim().is_empty() {
+                    continue;
+                }
+                let key = paragraph_id
+                    .wrapping_mul(256)
+                    .wrapping_add(index as u32 * 16 + segment_index as u32 + 1);
+                let translated = provider.translate(key, &segment.text);
+                let translated: String = translated
+                    .chars()
+                    .filter(|ch| *ch == ' ' || font.charmap().map(*ch).is_some())
+                    .collect();
+                if translated.trim().is_empty() {
+                    continue;
+                }
+                let size = line.size_pt.max(1.0);
+                let width: f64 = translated.chars().map(|ch| widths.width(ch, size)).sum();
+                let hscale = if width > 1.0 && segment.width_pt > 1.0 {
+                    (segment.width_pt / width).clamp(HSCALE_MIN, HSCALE_MAX)
+                } else {
+                    1.0
+                };
+                out_lines.push(TypesetLine {
+                    text: translated,
+                    x: segment.x_pt,
+                    y: line.baseline_pt,
+                    size,
+                    hscale,
+                });
+            }
+            continue;
+        }
         let key = paragraph_id
             .wrapping_mul(16)
             .wrapping_add(index as u32 + 1);
@@ -736,7 +771,7 @@ fn line_anchored_output(
         // Same output-font filter as the reflow path.
         let translated: String = translated
             .chars()
-            .filter(|ch| ch.is_whitespace() || font.charmap().map(*ch).is_some())
+            .filter(|ch| *ch == ' ' || font.charmap().map(*ch).is_some())
             .collect();
         if translated.trim().is_empty() {
             continue;
@@ -771,6 +806,34 @@ fn line_anchored_output(
         remainder_lines: Vec::new(),
         overflow: false,
     }
+}
+
+/// Folds glyph-equivalent character variants to one representative.
+/// Fonts legitimately map several characters to ONE glyph (Noto's dash
+/// set U+2010..U+2015 shares glyphs; bullets U+2022/U+2023/U+2027 share
+/// one), and a ToUnicode entry is per glyph — extraction can only return
+/// whichever character was interned first.  The readback probe compares
+/// content presence, so both sides fold before comparison: the Lancet
+/// corpus wrote '–' (U+2013) and extraction answered '‒' (U+2012) for
+/// the same placed glyph.
+fn fold_glyph_variants(text: &str) -> String {
+    text.chars()
+        .map(|ch| match ch {
+            '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{2E3A}' | '\u{2E3B}' | '\u{FE58}'
+            | '\u{FF0D}' | '\u{2011}' => '-',
+            '\u{2022}' | '\u{2023}' | '\u{2025}' | '\u{2027}' | '\u{00B7}' | '\u{30FB}'
+            | '\u{FF65}' | '\u{2E31}' => '\u{00B7}',
+            '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{2039}' | '\u{203A}' => '\'',
+            '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' | '\u{00AB}' | '\u{00BB}' => '"',
+            '\u{2026}' => '.',
+            '\u{FB00}' => 'f', // ﬀ — ligature folding keeps one char per source char
+            '\u{FB01}' => 'f', // ﬁ
+            '\u{FB02}' => 'f', // ﬂ
+            '\u{FB03}' => 'f', // ﬃ
+            '\u{FB04}' => 'f', // ﬄ
+            other => other,
+        })
+        .collect()
 }
 
 /// Characters the text extractor keeps: drops C0/C1 controls and
@@ -983,6 +1046,10 @@ pub fn translate_dual(
     // check-numbering pass must advance over them as well — a counter that
     // only follows Translated mis-assigns every later check's out_page.
     let mut verbatim_flags: Vec<Vec<bool>> = Vec::new();
+    // Per page: the union of placed overlay text (translations, verbatim
+    // re-emissions, kept placeholders) — original characters on the clone
+    // are legitimate exactly when they appear in here.
+    let mut page_placed_original: Vec<String> = Vec::new();
     let mut all_texts: Vec<String> = Vec::new();
     let mut padding_jobs: Vec<PaddingJob> = Vec::new();
     for (page_position, (page, (_, page_region))) in
@@ -990,6 +1057,7 @@ pub fn translate_dual(
     {
         let mut page_out = Vec::new();
         let mut page_verbatim = Vec::new();
+
         for (paragraph_position, paragraph) in page.paragraphs.iter().enumerate() {
             let _ = paragraph_position;
             page_verbatim.push(false);
@@ -1045,7 +1113,13 @@ pub fn translate_dual(
                         all_texts.push(line.text.clone());
                     }
                 }
-                *page_verbatim.last_mut().expect("flag pushed per paragraph") = true;
+                // Flag the numbering pass only when a check will exist: the Some arm
+                // emits text and Phase E pushes a readback check for it; the
+                // None arm (vertical lines, empty sources) emits nothing and
+                // must NOT consume a slot.
+                if verbatim.is_some() {
+                    *page_verbatim.last_mut().expect("flag pushed per paragraph") = true;
+                }
                 match verbatim {
                     Some(output) => page_out.push((
                         Some(output),
@@ -1072,7 +1146,7 @@ pub fn translate_dual(
             let text: String = translation
                 .translatable_text()
                 .chars()
-                .filter(|ch| ch.is_whitespace() || font.charmap().map(*ch).is_some())
+                .filter(|ch| *ch == ' ' || font.charmap().map(*ch).is_some())
                 .collect();
             // A paragraph region is already page-space; no crop offset needed
             // because the interpreter emits user-space geometry.
@@ -1172,6 +1246,24 @@ pub fn translate_dual(
                 line_anchored,
             ));
         }
+        // Leak-probe attribution: the clone legitimately carries ORIGINAL
+        // text — verbatim re-emissions of untranslated paragraphs and kept
+        // placeholders inside translated ones.  A source prefix that
+        // already appears in the page's placed text (this Lancet corpus
+        // page pairs the English references with their Chinese re-set, so
+        // the same citation string is both a translated paragraph's source
+        // and another paragraph's verbatim body) cannot be attributed to a
+        // splice failure.  Probes hitting the placed-text union are off.
+        let mut placed_original = String::new();
+        for (output, _, _, _, _, _) in page_out.iter() {
+            if let Some(output) = output {
+                for line in &output.lines {
+                    placed_original.push_str(&line.text);
+                    placed_original.push('\n');
+                }
+            }
+        }
+        page_placed_original.push(placed_original);
         typeset.push(page_out);
         verbatim_flags.push(page_verbatim);
     }
@@ -1217,13 +1309,15 @@ pub fn translate_dual(
                 // citation placeholders are drawn verbatim, so short or
                 // placeholder-dominated paragraphs cannot discriminate.
                 let words: Vec<&str> = source_text.split_whitespace().collect();
-                let skip_leak = words.len() < 8;
+                let probe_prefix = sanitize_check_text(
+                    &words.iter().take(5).cloned().collect::<Vec<_>>().join(" "),
+                );
+                let skip_leak = words.len() < 8
+                    || page_placed_original[page_index].contains(&probe_prefix);
                 let source_prefix: String = if skip_leak {
                     String::new()
                 } else {
-                    sanitize_check_text(
-                        &words.iter().take(5).cloned().collect::<Vec<_>>().join(" "),
-                    )
+                    probe_prefix
                 };
                 checks.push(OutputCheck {
                     out_page: 0, // filled after Phase F knows the pair layout
@@ -1308,8 +1402,19 @@ pub fn translate_dual(
                 let mut bytes = Vec::new();
                 for ch in line.text.chars() {
                     let old_gid = font.charmap().map(ch).unwrap_or(GlyphId::NOTDEF);
-                    let gid = remapper.get(old_gid.to_u32() as u16).unwrap_or(0);
-                    bytes.extend_from_slice(&gid.to_be_bytes());
+                    // Never place notdef: GlyphRemapper maps old gid 0 to
+                    // new gid 0, so an unmapped char passes every Some()
+                    // check and paints a black box extracting as NUL (an
+                    // Elsevier mockup line carried a broken-ToUnicode
+                    // whitespace through exactly this hole).
+                    if old_gid != GlyphId::NOTDEF {
+                        if let Some(gid) = remapper.get(old_gid.to_u32() as u16) {
+                            bytes.extend_from_slice(&gid.to_be_bytes());
+                        }
+                    }
+                }
+                if bytes.is_empty() {
+                    continue;
                 }
                 operations.push(Operation::new("q", vec![]));
                 operations.push(Operation::new("BT", vec![]));
@@ -1902,11 +2007,13 @@ pub fn verify_dual(
             }
             out
         };
-        let page_text = collapsed(&page_text);
-        if !page_text.contains(&collapsed(&check.sample)) {
+        let page_text = fold_glyph_variants(&collapsed(&page_text));
+        if !page_text.contains(&fold_glyph_variants(&collapsed(&check.sample))) {
             missing.push((check.out_page, check.sample.clone()));
         }
-        if !check.skip_leak && page_text.contains(&collapsed(&check.source_prefix)) {
+        if !check.skip_leak
+            && page_text.contains(&fold_glyph_variants(&collapsed(&check.source_prefix)))
+        {
             leaked.push((check.out_page, check.source_prefix.clone()));
         }
     }
