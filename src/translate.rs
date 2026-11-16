@@ -82,7 +82,8 @@ pub fn clone_page_without_text(
     // Resources: a fresh indirect object so later steps can add the output
     // font without touching anything the source page still points at.
     let resources_value = source_dict.get(b"Resources").cloned().unwrap_or(Object::Null);
-    let resources_id = clone_resources(document, &resources_value, &mut stats)?;
+    let mut visited: std::collections::HashMap<ObjectId, Option<ObjectId>> = Default::default();
+    let resources_id = clone_resources(document, &resources_value, &mut stats, &mut visited)?;
     page_dict.set("Resources", Object::Reference(resources_id));
 
     // Content streams: shared when text-free, spliced when they carry text.
@@ -197,12 +198,13 @@ fn clone_resources(
     document: &mut Document,
     resources: &Object,
     stats: &mut ClonePageStats,
+    visited: &mut std::collections::HashMap<ObjectId, Option<ObjectId>>,
 ) -> Result<ObjectId, WriteError> {
     let mut dict = resolve_object(document, resources)
         .and_then(|resolved| resolved.as_dict().ok().cloned())
         .unwrap_or_default();
     let xobject_value = dict.get(b"XObject").ok();
-    if let Some(xobjects) = cloned_xobject_dict(document, xobject_value, 0, stats)? {
+    if let Some(xobjects) = cloned_xobject_dict(document, xobject_value, 0, stats, visited)? {
         dict.set("XObject", Object::Dictionary(xobjects));
     }
     Ok(document.add_object(Object::Dictionary(dict)))
@@ -216,6 +218,7 @@ fn cloned_xobject_dict(
     value: Option<&Object>,
     depth: usize,
     stats: &mut ClonePageStats,
+    visited: &mut std::collections::HashMap<ObjectId, Option<ObjectId>>,
 ) -> Result<Option<Dictionary>, WriteError> {
     let Some(value) = value else {
         return Ok(None);
@@ -231,7 +234,21 @@ fn cloned_xobject_dict(
             continue;
         };
         if is_form_xobject(&resolved) {
-            if let Some(cloned) = clone_form(document, &resolved, depth + 1, stats)? {
+            let key = match entry {
+                Object::Reference(id) => Some(*id),
+                _ => None,
+            };
+            if let Some(key) = key {
+                visited.entry(key).or_insert(None);
+            }
+            if let Some(cloned) =
+                clone_form(document, &resolved, depth + 1, stats, visited, key)?
+            {
+                if let Some(key) = key {
+                    if let Object::Reference(new_id) = &cloned {
+                        visited.insert(key, Some(*new_id));
+                    }
+                }
                 out.set(name.clone(), cloned);
                 changed = true;
             }
@@ -264,7 +281,25 @@ fn clone_form(
     form: &Object,
     depth: usize,
     stats: &mut ClonePageStats,
+    visited: &mut std::collections::HashMap<ObjectId, Option<ObjectId>>,
+    key: Option<ObjectId>,
 ) -> Result<Option<Object>, WriteError> {
+    // Shared forms resolve ONCE: a resource graph where several parents
+    // reference the same form (a Gartner deck's nested XObject tree hung
+    // the corpus sweep at 100% CPU inside cloned_xobject_dict) must not
+    // re-scan the subtree per reference — that is exponential in the
+    // sharing depth.  Memoize by the entry's object id: Some(new id) =
+    // reference the text-stripped clone, None = the form has no text
+    // anywhere beneath it and shares as-is.  (Depth-limit failures are
+    // not memoized — their outcome is path-dependent.)
+    if let Some(key) = key {
+        if let Some(existing) = visited.get(&key) {
+            return Ok(match existing {
+                Some(new_id) => Some(Object::Reference(*new_id)),
+                None => None,
+            });
+        }
+    }
     if depth > 8 {
         return Ok(None);
     }
@@ -287,7 +322,7 @@ fn clone_form(
         if let Some(resources_dict) = resources_dict {
             let xobject_value = resources_dict.get(b"XObject").ok();
             if let Some(xobjects) =
-                cloned_xobject_dict(document, xobject_value, depth, stats)?
+                cloned_xobject_dict(document, xobject_value, depth, stats, visited)?
             {
                 let mut new_resources = resources_dict.clone();
                 new_resources.set("XObject", Object::Dictionary(xobjects));
