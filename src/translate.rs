@@ -637,6 +637,10 @@ pub struct TypesetLine {
     /// exactly this width — the embedded face's advances can differ ~2%
     /// from the PDF /Widths, and the drift accumulates into word gaps.
     pub advance_pt: f64,
+    /// Per-glyph replay data for whitespace-free original-face runs: each
+    /// glyph carries its own x/y, so intra-run kerning and off-baseline
+    /// glyphs reproduce exactly.
+    pub glyphs: Vec<torcular_layout::SourceGlyph>,
 }
 
 /// The verdict of the scale search for one paragraph.
@@ -817,6 +821,7 @@ pub fn typeset_cell(
             italic: false,
             bold: false,
             advance_pt: 0.0,
+            glyphs: Vec::new(),
         })
         .collect();
     let remainder_lines: Vec<String> = lines.iter().skip(placed).cloned().collect();
@@ -880,6 +885,7 @@ pub fn typeset_paragraph(
                     italic: false,
             bold: false,
             advance_pt: 0.0,
+            glyphs: Vec::new(),
                 })
                 .collect();
             return TypesetOutput {
@@ -913,6 +919,7 @@ pub fn typeset_paragraph(
             italic: false,
             bold: false,
             advance_pt: 0.0,
+            glyphs: Vec::new(),
         })
         .collect();
     let remainder_lines = lines.iter().skip(capacity).cloned().collect();
@@ -984,6 +991,90 @@ fn push_original_text(
     }
     let _ = operations;
     Some((operations_out, natural_units))
+}
+
+/// Appends the show operations that replay `glyphs` at their exact page
+/// positions through `font`: one `Tm` + `Tj` per glyph, using each glyph's
+/// own x AND y.  This reproduces intra-run kerning, the source's glyph
+/// order and off-baseline glyphs (formula subscripts) exactly; a glyph
+/// whose encode/decode round-trip changes its text aborts the replay and
+/// the caller falls back to the run-level path.
+fn push_original_glyphs(
+    operations: &mut Vec<Operation>,
+    font: &Font,
+    glyphs: &[torcular_layout::SourceGlyph],
+    fallback_y: f64,
+) -> bool {
+    if glyphs.is_empty() {
+        return false;
+    }
+    let code_len = font.code_len.max(1);
+    let step = usize::from(code_len);
+    let mut emitted = false;
+    for glyph in glyphs {
+        let Some(pieces) = font.encode_text_pieces(&glyph.text) else {
+            return false;
+        };
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut decoded = String::new();
+        for piece in pieces {
+            match piece {
+                TextPiece::Codes(codes) => {
+                    if codes.is_empty() {
+                        continue;
+                    }
+                    if codes.len() % step != 0 {
+                        return false;
+                    }
+                    for chunk in codes.chunks(step) {
+                        let mut code = 0u32;
+                        for byte in chunk {
+                            code = (code << 8) | u32::from(*byte);
+                        }
+                        match font.decode_text(code, code_len) {
+                            torcular_content::DecodedText::Char(ch) => decoded.push(ch),
+                            torcular_content::DecodedText::Shared(text) => {
+                                decoded.push_str(&text)
+                            }
+                            torcular_content::DecodedText::Owned(text) => {
+                                decoded.push_str(&text)
+                            }
+                        }
+                    }
+                    bytes.extend_from_slice(&codes);
+                }
+                TextPiece::Gap(_) => decoded.push(' '),
+            }
+        }
+        if decoded != glyph.text {
+            return false;
+        }
+        if bytes.is_empty() {
+            continue;
+        }
+        let y = if glyph.y_pt > 0.0 {
+            glyph.y_pt
+        } else {
+            fallback_y
+        };
+        operations.push(Operation::new(
+            "Tm",
+            vec![
+                Object::Real(1.0),
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(1.0),
+                Object::Real(glyph.x_pt as f32),
+                Object::Real(y as f32),
+            ],
+        ));
+        operations.push(Operation::new(
+            "Tj",
+            vec![Object::String(bytes.into(), StringFormat::Hexadecimal)],
+        ));
+        emitted = true;
+    }
+    emitted
 }
 
 /// Synthetic oblique shear applied when a translated line that was
@@ -1126,6 +1217,13 @@ fn line_anchored_output(
                                 italic: font_name_is_italic(&run.font),
                                 bold: font_name_is_bold(&run.font),
                                 advance_pt: run.advance_pt,
+                                glyphs: if keep_face
+                                    && !run.text.chars().any(char::is_whitespace)
+                                {
+                                    run.glyphs.clone()
+                                } else {
+                                    Vec::new()
+                                },
                             });
                         }
                     } else {
@@ -1140,6 +1238,7 @@ fn line_anchored_output(
                             italic: font_name_is_italic(&line.font),
                             bold: font_name_is_bold(&line.font),
                             advance_pt: 0.0,
+                            glyphs: Vec::new(),
                         });
                     }
                     continue;
@@ -1172,6 +1271,7 @@ fn line_anchored_output(
                     italic: font_name_is_italic(&line.font),
                     bold: font_name_is_bold(&line.font),
                     advance_pt: 0.0,
+                    glyphs: Vec::new(),
                 });
             }
             continue;
@@ -1179,7 +1279,8 @@ fn line_anchored_output(
         let key = paragraph_id
             .wrapping_mul(16)
             .wrapping_add(index as u32 + 1);
-        let mut translated = provider.translate(key, &line.text);
+        let source_text = line.translation_text();
+        let mut translated = provider.translate(key, source_text);
         if !verbatim {
             translated = translated
                 .chars()
@@ -1227,6 +1328,13 @@ fn line_anchored_output(
                         italic: font_name_is_italic(&run.font),
                         bold: font_name_is_bold(&run.font),
                         advance_pt: run.advance_pt,
+                        glyphs: if keep_face
+                            && !run.text.chars().any(char::is_whitespace)
+                        {
+                            run.glyphs.clone()
+                        } else {
+                            Vec::new()
+                        },
                     });
                 }
             } else {
@@ -1241,6 +1349,7 @@ fn line_anchored_output(
                     italic: font_name_is_italic(&line.font),
                     bold: font_name_is_bold(&line.font),
                     advance_pt: 0.0,
+                    glyphs: Vec::new(),
                 });
             }
             continue;
@@ -1265,6 +1374,62 @@ fn line_anchored_output(
                 size *= ratio / HSCALE_MIN;
             }
         }
+        // Inline style spans: emit the translated text as AS MANY pieces as
+        // the source line had styles, each at its cumulative x with the
+        // span's bold/italic flags.  Span indices scale by character count,
+        // which is exact for the saturation mock (length-preserving) and
+        // proportionate for length-changing providers.
+        if !line.style_spans.is_empty() {
+            let source_len = source_text.chars().count().max(1);
+            let target_len = translated.chars().count();
+            let scale_index = |index: u32| -> usize {
+                let scaled = (f64::from(index) * target_len as f64 / source_len as f64).round();
+                (scaled as usize).min(target_len)
+            };
+            // Complete partition of the translated text: gaps inherit the
+            // preceding span's style (word spaces between spans).
+            let mut pieces: Vec<(usize, usize, bool, bool)> = Vec::new();
+            let mut cursor = 0usize;
+            for span in &line.style_spans {
+                let start = scale_index(span.start).max(cursor);
+                let end = scale_index(span.end).max(start);
+                if start > cursor {
+                    let style = pieces.last().copied().unwrap_or((0, 0, false, false));
+                    pieces.push((cursor, start, style.2, style.3));
+                }
+                if end > start {
+                    pieces.push((start, end, span.bold, span.italic));
+                }
+                cursor = end.max(cursor);
+            }
+            if cursor < target_len {
+                let style = pieces.last().copied().unwrap_or((0, 0, false, false));
+                pieces.push((cursor, target_len, style.2, style.3));
+            }
+            let mut x = line.x_pt;
+            for (start, end, bold, italic) in pieces {
+                let piece: String = translated.chars().skip(start).take(end - start).collect();
+                if piece.is_empty() {
+                    continue;
+                }
+                let piece_width: f64 = piece.chars().map(|ch| widths.width(ch, size)).sum();
+                out_lines.push(TypesetLine {
+                    text: piece,
+                    x,
+                    y: line.baseline_pt,
+                    size,
+                    hscale,
+                    font: String::new(),
+                    fill_rgb: line.fill_rgb,
+                    italic,
+                    bold,
+                    advance_pt: 0.0,
+                    glyphs: Vec::new(),
+                });
+                x += piece_width * hscale;
+            }
+            continue;
+        }
         out_lines.push(TypesetLine {
             text: translated,
             x: line.x_pt,
@@ -1276,6 +1441,7 @@ fn line_anchored_output(
             italic: font_name_is_italic(&line.font),
             bold: font_name_is_bold(&line.font),
             advance_pt: 0.0,
+            glyphs: Vec::new(),
         });
     }
     let placed = out_lines.len();
@@ -1951,7 +2117,13 @@ fn translate_dual_core(
                     .lines
                     .first()
                     .map(|line| line.text.as_str())
-                    .unwrap_or_else(|| output.remainder_lines.first().map(String::as_str).unwrap_or(""));
+                    .unwrap_or_else(|| {
+                        output
+                            .remainder_lines
+                            .first()
+                            .map(String::as_str)
+                            .unwrap_or("")
+                    });
                 // Trimmed: line-anchored emission re-emits the source line
                 // verbatim, including a synthetic leading space the
                 // extractor may normalise away — the invariant is content
@@ -2173,6 +2345,32 @@ fn translate_dual_core(
                             // encoding would change the readback text); the
                             // run's size/baseline already came from the
                             // source run either way.
+                            // Whitespace-free original-face runs replay
+                            // glyph by glyph (exact kerning); anything else
+                            // goes through the run-level path with the
+                            // advance fit below.
+                            if !line.glyphs.is_empty()
+                                && push_original_glyphs(
+                                    &mut show,
+                                    font_object,
+                                    &line.glyphs,
+                                    line.y,
+                                )
+                            {
+                                operations.push(Operation::new("q", vec![]));
+                                operations.push(Operation::new("BT", vec![]));
+                                operations.push(Operation::new(
+                                    "Tf",
+                                    vec![
+                                        Object::Name(resource_name.into()),
+                                        Object::Real(line.size.max(0.1) as f32),
+                                    ],
+                                ));
+                                operations.extend(show);
+                                operations.push(Operation::new("ET", vec![]));
+                                operations.push(Operation::new("Q", vec![]));
+                                continue;
+                            }
                             let encoded = if font_object.encodes_text_faithfully(&line.text) {
                                 push_original_text(&mut show, font_object, &line.text)
                             } else {
@@ -3245,6 +3443,84 @@ mod tests {
         }
         let verification = verify_dual(&tampered, &report).expect("verify runs");
         assert!(!verification.passed, "tampered output must fail: {verification:?}");
+    }
+
+    /// A line that mixes a regular and an oblique run in ONE text object:
+    /// the translated clone must emit the italic span with the synthetic
+    /// shear and the regular span upright, positioned sequentially.
+    #[test]
+    fn inline_style_spans_keep_italic_within_a_translated_line() {
+        let font_data =
+            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+        let mut document = Document::new();
+        let regular = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Font".into()),
+            "Subtype" => Object::Name("Type1".into()),
+            "BaseFont" => Object::Name("Helvetica".into()),
+            "Encoding" => Object::Name("WinAnsiEncoding".into()),
+        }));
+        let italic = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Font".into()),
+            "Subtype" => Object::Name("Type1".into()),
+            "BaseFont" => Object::Name("Helvetica-Oblique".into()),
+            "Encoding" => Object::Name("WinAnsiEncoding".into()),
+        }));
+        let content = b"BT /F1 12 Tf 72 400 Td (This is a regular lead-in and the ) Tj /F2 12 Tf (italic emphasis) Tj /F1 12 Tf ( goes on.) Tj ET";
+        let content_id = document.add_object(Stream::new(Dictionary::new(), content.to_vec()));
+        let page_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Page".into()),
+            "MediaBox" => Object::Array(vec![Object::Integer(0), Object::Integer(0), Object::Integer(612), Object::Integer(792)]),
+            "Resources" => Object::Dictionary(dictionary! { "Font" => Object::Dictionary(dictionary! { "F1" => Object::Reference(regular), "F2" => Object::Reference(italic) }) }),
+            "Contents" => Object::Reference(content_id),
+        }));
+        let kids_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Pages".into()),
+            "Kids" => Object::Array(vec![Object::Reference(page_id)]),
+            "Count" => Object::Integer(1),
+        }));
+        let catalog_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Catalog".into()),
+            "Pages" => Object::Reference(kids_id),
+        }));
+        document.trailer.set("Root", catalog_id);
+        if let Ok(dict) = document.get_dictionary_mut(page_id) {
+            dict.set("Parent", Object::Reference(kids_id));
+        }
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("save");
+        let input = PdfFile::from_bytes(bytes);
+
+        let (output, report) = translate_dual(
+            &input,
+            font_data,
+            &TypesetOptions::default(),
+            7,
+            TranslateMock::Shift,
+        )
+        .expect("dual");
+        assert!(
+            verify_dual(&output, &report).expect("verify runs").passed,
+            "inline-style output must verify"
+        );
+        let out_document = Document::load_mem(&output).expect("parse");
+        let clone_id = out_document.page_iter().nth(1).expect("clone page");
+        let parsed =
+            Content::decode(&out_document.get_page_content(clone_id)).expect("decode");
+        let shears: Vec<f32> = parsed
+            .operations
+            .iter()
+            .filter(|operation| operation.operator == "Tm")
+            .filter_map(|operation| operation.operands.get(2))
+            .filter_map(|object| object.as_float().ok())
+            .collect();
+        assert!(
+            shears.iter().any(|value| (value - SYNTHETIC_ITALIC_SHEAR as f32).abs() < 1e-4),
+            "the italic span must be sheared: {shears:?}"
+        );
+        assert!(
+            shears.iter().any(|value| value.abs() < 1e-6),
+            "the regular spans must stay upright: {shears:?}"
+        );
     }
 
     /// A 2x2 table with a multi-line cell, plus a hand-written cell grid:
