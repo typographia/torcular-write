@@ -796,11 +796,10 @@ fn line_anchored_output(
                     .wrapping_mul(256)
                     .wrapping_add(index as u32 * 16 + segment_index as u32 + 1);
                 let mut translated = provider.translate(key, &segment.text);
-                // Verbatim lines keep EVERY character, and prefer per-run
-                // typography pieces whenever the output font cannot encode
-                // a run whole (the filter would drop those characters);
-                // otherwise the plain FOverlay emission that the whole
-                // corpus verified.
+                // Verbatim and run-font lines keep EVERY character: they
+                // are re-emitted in their own fonts (whose encodings
+                // already cover them) at their own advances, reproducing
+                // the source width without any normalisation.
                 if !verbatim {
                     translated = translated
                         .chars()
@@ -813,6 +812,10 @@ fn line_anchored_output(
                 let mut size = line.size_pt.max(1.0);
                 let mut hscale = 1.0;
                 if verbatim {
+                    // Per-run typography pieces: each piece carries the
+                    // font that encodes it — weight, size and position all
+                    // follow the source run.  A piece the output font can
+                    // encode whole may use the plain output font.
                     if !line.runs_typography.is_empty() {
                         for run in &line.runs_typography {
                             if run.text.trim().is_empty() {
@@ -871,7 +874,7 @@ fn line_anchored_output(
                     y: line.baseline_pt,
                     size,
                     hscale,
-                    font: line.font.clone(),
+                    font: String::new(),
                 });
             }
             continue;
@@ -891,9 +894,8 @@ fn line_anchored_output(
         }
         let mut size = line.size_pt.max(1.0);
         if verbatim {
-            // Per-run typography pieces when the output font cannot
-            // encode a run whole; otherwise the plain FOverlay emission
-            // the whole corpus verified.
+            // Per-run typography pieces: each piece carries the font that
+            // encodes it (weight/size/position follow the source run).
             if !line.runs_typography.is_empty() {
                 for run in &line.runs_typography {
                     if run.text.trim().is_empty() {
@@ -955,7 +957,7 @@ fn line_anchored_output(
             y: line.baseline_pt,
             size,
             hscale,
-            font: line.font.clone(),
+            font: String::new(),
         });
     }
     let placed = out_lines.len();
