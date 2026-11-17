@@ -7,6 +7,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+unicode-normalization = "0.1.25"
 torcular-syntax = { path = "../torcular-syntax" }
 torcular-content = { path = "../torcular-content" }
 torcular-layout = { path = "../torcular-layout" }

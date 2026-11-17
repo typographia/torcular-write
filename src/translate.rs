@@ -15,6 +15,7 @@
 //! [`torcular_content::scan_text_spans`].
 
 use torcular_content::{page_fonts, scan_text_spans, TextSpans};
+use unicode_normalization::UnicodeNormalization;
 use torcular_syntax::lopdf::content::{Content, Operation};
 use torcular_syntax::lopdf::{dictionary, Dictionary, ObjectId, Stream, StringFormat};
 use torcular_syntax::{Document, Object, PdfFile};
@@ -1471,6 +1472,7 @@ pub fn translate_dual(
             .into_iter()
             .map(|row| {
                 row.chars()
+                    .flat_map(|ch| ch.nfkc())
                     .filter(|ch| ch.is_alphanumeric())
                     .collect::<String>()
             })
@@ -2275,8 +2277,12 @@ pub fn verify_dual(
         // bullet as '‧', NBSP as space); (3) comma-to-dash shift pairs
         // pick up synthetic spaces.  The invariant is alphanumeric
         // content presence, not spacing or punctuation rhythm.
+        // NFKC first: the placed text can carry compatibility codepoints
+        // the source spelled differently (a CJK font whose ToUnicode maps
+        // to Kangxi radicals — 使 U+7528 placed, ⽤ U+2F64 extracted).
         let tokens = |text: &str| {
             text.chars()
+                .flat_map(|ch| ch.nfkc())
                 .filter(|ch| ch.is_alphanumeric())
                 .collect::<String>()
         };
