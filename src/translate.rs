@@ -20,7 +20,7 @@ use torcular_syntax::lopdf::content::{Content, Operation};
 use torcular_syntax::lopdf::{dictionary, Dictionary, ObjectId, Stream, StringFormat};
 use torcular_syntax::{Document, Object, PdfFile};
 
-use crate::{add_font_resource, create_subset_font, win_ansi_code, WriteError};
+use crate::{add_font_resource, add_named_font_resource, create_subset_font, win_ansi_code, WriteError};
 
 /// What one page clone did, for the QA report.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -531,6 +531,9 @@ pub struct TypesetLine {
     /// source line's ink width, which keeps the line height at the
     /// source size while the glyph advances follow the source rhythm.
     pub hscale: f64,
+    /// sRGB fill of the source line (style continuation) — the emission
+    /// sets the fill colour before the show op.  Black skips the op.
+    pub fill_rgb: [u8; 3],
 }
 
 /// The verdict of the scale search for one paragraph.
@@ -710,6 +713,7 @@ pub fn typeset_paragraph(
                     size,
                     hscale: 1.0,
                     font: String::new(),
+                    fill_rgb: [0, 0, 0],
                 })
                 .collect();
             return TypesetOutput {
@@ -739,6 +743,7 @@ pub fn typeset_paragraph(
             size,
             hscale: 1.0,
             font: String::new(),
+            fill_rgb: [0, 0, 0],
         })
         .collect();
     let remainder_lines = lines.iter().skip(capacity).cloned().collect();
@@ -837,6 +842,7 @@ fn line_anchored_output(
                                 size,
                                 hscale,
                                 font,
+                                fill_rgb: line.fill_rgb,
                             });
                         }
                     } else {
@@ -847,6 +853,7 @@ fn line_anchored_output(
                             size,
                             hscale,
                             font: line.font.clone(),
+                            fill_rgb: line.fill_rgb,
                         });
                     }
                     continue;
@@ -875,6 +882,7 @@ fn line_anchored_output(
                     size,
                     hscale,
                     font: String::new(),
+                    fill_rgb: line.fill_rgb,
                 });
             }
             continue;
@@ -917,6 +925,7 @@ fn line_anchored_output(
                         size,
                         hscale: 1.0,
                         font,
+                        fill_rgb: line.fill_rgb,
                     });
                 }
             } else {
@@ -927,6 +936,7 @@ fn line_anchored_output(
                     size,
                     hscale: 1.0,
                     font: line.font.clone(),
+                    fill_rgb: line.fill_rgb,
                 });
             }
             continue;
@@ -958,6 +968,7 @@ fn line_anchored_output(
             size,
             hscale,
             font: String::new(),
+            fill_rgb: line.fill_rgb,
         });
     }
     let placed = out_lines.len();
@@ -1118,6 +1129,21 @@ pub fn translate_dual(
     seed: u64,
     mock: TranslateMock,
 ) -> Result<(Vec<u8>, DualTranslateReport), WriteError> {
+    translate_dual_with_bold(input, font_data, None, options, seed, mock)
+}
+
+/// `translate_dual` with an optional BOLD companion output font: paragraphs
+/// whose source runs were set in a bold face (headings, emphasised body
+/// text — detected by the source font's base name) re-emit in the bold
+/// companion, keeping the source's weight contrast.
+pub fn translate_dual_with_bold(
+    input: &PdfFile,
+    font_data: &[u8],
+    bold_font_data: Option<&[u8]>,
+    options: &TypesetOptions,
+    seed: u64,
+    mock: TranslateMock,
+) -> Result<(Vec<u8>, DualTranslateReport), WriteError> {
     if input.version.is_none() {
         return Err(WriteError::NotPdf);
     }
@@ -1201,8 +1227,17 @@ pub fn translate_dual(
     // page pair carries the remainder (left: the source continuation, right:
     // the translation continuation), keeping the invariant that every right
     // page traces to its same-pair left page.
-    let mut typeset: Vec<Vec<(Option<TypesetOutput>, torcular_layout::Rect, u32, String, Vec<SourceLine>, bool)>> =
-        Vec::new();
+    let mut typeset: Vec<
+        Vec<(
+            Option<TypesetOutput>,
+            torcular_layout::Rect,
+            u32,
+            String,
+            Vec<SourceLine>,
+            bool,
+            bool,
+        )>,
+    > = Vec::new();
     // Per page, per paragraph: the paragraph was re-emitted verbatim
     // (untranslated).  Those paragraphs push a readback check too, so the
     // check-numbering pass must advance over them as well — a counter that
@@ -1281,6 +1316,10 @@ pub fn translate_dual(
                 // emits text and Phase E pushes a readback check for it; the
                 // None arm (vertical lines, empty sources) emits nothing and
                 // must NOT consume a slot.
+                // Flag the numbering pass only when a check will exist: the
+                // Some arm emits text and Phase E pushes a readback check
+                // for it; the None arm (vertical lines, empty sources)
+                // emits nothing and must NOT consume a slot.
                 if verbatim.is_some() {
                     *page_verbatim.last_mut().expect("flag pushed per paragraph") = true;
                 }
@@ -1292,6 +1331,7 @@ pub fn translate_dual(
                         String::new(),
                         Vec::new(),
                         true,
+                        false,
                     )),
                     None => page_out.push((
                         None,
@@ -1299,6 +1339,7 @@ pub fn translate_dual(
                         paragraph.id,
                         String::new(),
                         Vec::new(),
+                        false,
                         false,
                     )),
                 }
@@ -1402,6 +1443,13 @@ pub fn translate_dual(
                     translation_remainder: output.remainder_lines.clone(),
                 });
             }
+            // Style continuation: a paragraph whose source runs were set
+            // in a bold face (headings, emphasised body text) re-emits in
+            // the bold companion output font.
+            let bold = paragraph_lines
+                .first()
+                .map(|line| line.font.to_lowercase().contains("bold"))
+                .unwrap_or(false);
             page_out.push((
                 Some(output),
                 clamped_region,
@@ -1409,6 +1457,7 @@ pub fn translate_dual(
                 paragraph.text.translatable_text(),
                 paragraph_lines,
                 line_anchored,
+                bold,
             ));
         }
         // Leak-probe attribution: the clone legitimately carries ORIGINAL
@@ -1447,7 +1496,7 @@ pub fn translate_dual(
         // normalised spacing — Jones 1990's "((¬ E1) ∨ E2) ⇒" probes
         // against a placed "¬ E1 ∨ E2".
         let mut flat: Vec<(i64, String)> = Vec::new();
-        for (output, _, _, _, _, _) in page_out.iter() {
+        for (output, _, _, _, _, _, _) in page_out.iter() {
             if let Some(output) = output {
                 for line in &output.lines {
                     let y_key = (line.y * 1000.0).round() as i64;
@@ -1485,7 +1534,18 @@ pub fn translate_dual(
         verbatim_flags.push(page_verbatim);
     }
 
-    // Phase E: embed one output font, then append cover+text ops per clone.
+    // Phase E: embed the output font(s), then append cover+text ops per
+    // clone.  Paragraphs whose source runs were set in a bold face
+    // (headings, emphasised body text — detected by the source font's
+    // base name) re-emit in the BOLD companion, keeping the source's
+    // weight contrast that a single regular output font would flatten.
+    let (bold_font_ref, bold_font_data_vec) = match bold_font_data {
+        Some(data) => match FontRef::new(data) {
+            Ok(bold_font) => (Some(bold_font), Some(data.to_vec())),
+            Err(_) => (None, None),
+        },
+        None => (None, None),
+    };
     let (font_id, remapper) = create_subset_font(
         &mut document,
         font_data,
@@ -1493,13 +1553,26 @@ pub fn translate_dual(
         &font,
         "TranslateOut",
     )?;
+    let (bold_font_id, remapper_bold) = match (&bold_font_ref, &bold_font_data_vec) {
+        (Some(bold_font), Some(data)) => {
+            let (id, remapper) = create_subset_font(
+                &mut document,
+                data,
+                all_texts.iter().map(String::as_str),
+                bold_font,
+                "TranslateOut-Bold",
+            )?;
+            (Some(id), Some(remapper))
+        }
+        _ => (None, None),
+    };
     let mut report = DualTranslateReport::default();
     let mut checks: Vec<OutputCheck> = Vec::new();
     for (page_index, page_out) in typeset.iter().enumerate() {
         let mut overflowed = 0usize;
         let mut translated = 0usize;
         let mut operations: Vec<Operation> = Vec::new();
-        for (output, region, _paragraph_id, source_text, _paragraph_lines, line_anchored) in
+        for (output, region, _paragraph_id, source_text, _paragraph_lines, line_anchored, bold) in
             page_out.iter()
         {
             let Some(output) = output else { continue };
@@ -1632,6 +1705,15 @@ pub fn translate_dual(
             } else {
                 None
             };
+            let (font_name, remapper): (&[u8], &subsetter::GlyphRemapper) =
+                if *bold && bold_font_id.is_some() {
+                    (
+                        b"FOverlayBold",
+                        remapper_bold.as_ref().expect("bold companion present"),
+                    )
+                } else {
+                    (b"FOverlay", &remapper)
+                };
             for line in &output.lines {
                 if let Some(clone_fonts) = &clone_fonts {
                     if !line.font.is_empty() {
@@ -1702,10 +1784,21 @@ pub fn translate_dual(
                     continue;
                 }
                 operations.push(Operation::new("q", vec![]));
+                if line.fill_rgb != [0, 0, 0] {
+                    let [r, g, b] = line.fill_rgb;
+                    operations.push(Operation::new(
+                        "rg",
+                        vec![
+                            Object::Real(f32::from(r) / 255.0),
+                            Object::Real(f32::from(g) / 255.0),
+                            Object::Real(f32::from(b) / 255.0),
+                        ],
+                    ));
+                }
                 operations.push(Operation::new("BT", vec![]));
                 operations.push(Operation::new(
                     "Tf",
-                    vec![Object::Name(b"FOverlay".to_vec().into()), Object::Real(line.size.max(0.1) as f32)],
+                    vec![Object::Name(font_name.to_vec().into()), Object::Real(line.size.max(0.1) as f32)],
                 ));
                 operations.push(Operation::new(
                     "Tm",
@@ -1729,6 +1822,14 @@ pub fn translate_dual(
         let content = encode_operations(operations)?;
         append_content_stream(&mut document, clone_ids[page_index], &content)?;
         add_font_resource(&mut document, clone_ids[page_index], font_id)?;
+        if let Some(bold_id) = bold_font_id {
+            add_named_font_resource(
+                &mut document,
+                clone_ids[page_index],
+                b"FOverlayBold",
+                bold_id,
+            )?;
+        }
         let page_report = &mut reports[page_index];
         page_report.translated = translated;
         page_report.overflowed = overflowed;
