@@ -580,11 +580,13 @@ pub fn encode_operations(operations: Vec<Operation>) -> Result<Vec<u8>, WriteErr
 
 use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
+use torcular_content::interp::page_rules;
 use torcular_content::{document_info, Interpreter};
 use torcular_layout::{
-    build_paragraphs, build_paragraphs_full, build_paragraphs_full_with_grids, DocIr,
-    ParagraphStatus, PerturbationProvider,
-    SourceLine, TranslationProvider,
+    apply_cell_grids, build_paragraphs, build_paragraphs_full, grid_from_rules_and_text, DocIr,
+    PageRules,
+    ParagraphStatus, PerturbationProvider, SemClass, SourceLine, TableGrid,
+    TranslationProvider,
 };
 
 /// Greedy typesetting options (v1: no justification, no hyphenation).
@@ -1939,7 +1941,7 @@ fn translate_dual_core(
         interpreter
             .run_page(&document, page.object_id)
             .map_err(|error| WriteError::Edit(format!("page {}: {error}", page.index)))?;
-        let layout = interpreter.finish();
+        let (layout, display_list) = interpreter.finish_page();
         let height_pt = (page.page_box.crop.top - page.page_box.crop.bottom) as f64
             / 1_000_000.0;
         // PageInfo.index is 1-based; grids are indexed by page order.
@@ -1947,8 +1949,49 @@ fn translate_dual_core(
             .and_then(|grids| grids.get((page.index as usize).saturating_sub(1)))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let (paragraphs, _styles, source_lines) =
-            build_paragraphs_full_with_grids(&layout, height_pt, page_grids);
+        let (paragraphs, _styles, source_lines) = build_paragraphs_full(&layout, height_pt);
+        // Table structure is DETERMINISTIC in a born-digital PDF: the page
+        // draws the grid as vector rules, so a ruled table's cells are
+        // recoverable without a structure model.  An explicit grid (the
+        // SLANet path) wins when supplied; otherwise derive one per
+        // table-shaped paragraph from the rules that cross its region.
+        let rules = page_rules(&display_list);
+        let mut combined_grids: Vec<TableGrid> = page_grids.to_vec();
+        if combined_grids.is_empty() && !rules.is_empty() {
+            for (paragraph, lines) in paragraphs.iter().zip(&source_lines) {
+                if lines.len() < 2 {
+                    continue;
+                }
+                if matches!(
+                    paragraph.class,
+                    SemClass::Abandon | SemClass::Formula | SemClass::Header | SemClass::Footer
+                ) {
+                    continue;
+                }
+                if let Some(grid) = grid_from_rules_and_text(paragraph.region, &rules, lines) {
+                    combined_grids.push(grid);
+                }
+            }
+        }
+        if std::env::var_os("TORCULAR_DEBUG_GRID").is_some() && !combined_grids.is_empty() {
+            for grid in &combined_grids {
+                eprintln!(
+                    "auto-grid page {} cells {} region [{:.1},{:.1},{:.1},{:.1}]",
+                    page.index,
+                    grid.cells.len(),
+                    grid.region.left as f64 / 1e6,
+                    grid.region.bottom as f64 / 1e6,
+                    grid.region.right as f64 / 1e6,
+                    grid.region.top as f64 / 1e6
+                );
+            }
+        }
+        let (paragraphs, source_lines) = if combined_grids.is_empty() {
+            (paragraphs, source_lines)
+        } else {
+            let mut placeholders = 0;
+            apply_cell_grids(&combined_grids, paragraphs, source_lines, &mut placeholders)
+        };
         let size = [
             page.page_box.crop.right,
             page.page_box.crop.top,
