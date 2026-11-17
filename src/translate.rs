@@ -1202,6 +1202,15 @@ fn push_original_glyphs(
     let y = if first.1 > 0.0 { first.1 } else { fallback_y };
     let mut items: Vec<Object> = Vec::with_capacity(encoded.len() * 2);
     for (index, (x_pt, _, bytes, natural_units)) in encoded.iter().enumerate() {
+        // TJ numbers move the pen AFTER the preceding string: emit the
+        // glyph's string first, then the adjustment toward the next
+        // glyph.  Pushing the adjustment before the string moved every
+        // internal word gap one glyph to the LEFT ("const int" became
+        // "cons tint"; monospace code listings made it visible).
+        items.push(Object::String(
+            bytes.clone().into(),
+            StringFormat::Hexadecimal,
+        ));
         if index + 1 < encoded.len() {
             let next_x = encoded[index + 1].0;
             let dx_units = (next_x - x_pt) / size * 1000.0;
@@ -1210,10 +1219,6 @@ fn push_original_glyphs(
                 items.push(Object::Real(-(adjustment as f32)));
             }
         }
-        items.push(Object::String(
-            bytes.clone().into(),
-            StringFormat::Hexadecimal,
-        ));
     }
     operations.push(Operation::new(
         "Tm",
@@ -1379,6 +1384,156 @@ fn run_is_math_font(name: &str, text: &str) -> bool {
     false
 }
 
+/// Strip a PDF subset prefix (`ABCDEF+`) from a PostScript name.  The
+/// layout IR sometimes carries the full `/BaseFont` name while the loaded
+/// clone font exposes the stripped base name (or vice versa); resolution
+/// must treat them as the same face.
+fn strip_subset_prefix(name: &str) -> &str {
+    let bytes = name.as_bytes();
+    if bytes.len() > 7
+        && bytes[6] == b'+'
+        && bytes[..6].iter().all(u8::is_ascii_uppercase)
+    {
+        &name[7..]
+    } else {
+        name
+    }
+}
+
+fn font_names_match(declared: &str, base: &str) -> bool {
+    declared == base || strip_subset_prefix(declared) == strip_subset_prefix(base)
+}
+
+/// Monospace families: code listings, program output, identifiers.  The
+/// layout IR carries the base font name (not the descriptor's FixedPitch
+/// flag), and these families are fixed-pitch by construction.
+fn font_name_is_monospace(font: &str) -> bool {
+    let font = font.to_ascii_lowercase();
+    [
+        "courier",
+        "mono",
+        "consol",
+        "menlo",
+        "inconsolata",
+        "typewriter",
+        "cmtt",
+        "lmtt",
+        "nimbusmon",
+        "freemono",
+        "source code",
+        "sourcecode",
+        "fira code",
+        "fira mono",
+        "jetbrains",
+        "iosevka",
+        "cascadia",
+        "anonymous pro",
+        "roboto mono",
+        "ibm plex mono",
+        "space mono",
+        "andale",
+    ]
+    .iter()
+    .any(|fragment| font.contains(fragment))
+}
+
+/// Does the text carry enough code syntax to be program content?  A
+/// Courier novel is monospace but has no signal characters; a code line
+/// has several (braces, operators, semicolons, preprocessor markers).
+fn looks_like_code(text: &str) -> bool {
+    let mut signals = 0usize;
+    let mut total = 0usize;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        total += 1;
+        if matches!(
+            ch,
+            '{' | '}'
+                | '['
+                | ']'
+                | '('
+                | ')'
+                | ';'
+                | '='
+                | '<'
+                | '>'
+                | '#'
+                | '&'
+                | '|'
+                | '+'
+                | '*'
+                | '/'
+                | '\\'
+                | '_'
+                | '"'
+                | '$'
+                | '%'
+                | '^'
+                | '~'
+                | '`'
+        ) {
+            signals += 1;
+        }
+    }
+    total > 0 && signals >= 2 && signals * 20 >= total
+}
+
+/// Monospace share of a line's non-space characters (0..=1).
+fn line_monospace_ratio(line: &torcular_layout::SourceLine) -> f64 {
+    let mut mono = 0usize;
+    let mut total = 0usize;
+    for run in &line.runs_typography {
+        let count = run.text.chars().filter(|ch| !ch.is_whitespace()).count();
+        if count == 0 {
+            continue;
+        }
+        total += count;
+        if font_name_is_monospace(&run.font) {
+            mono += count;
+        }
+    }
+    if total == 0 {
+        0.0
+    } else {
+        mono as f64 / total as f64
+    }
+}
+
+/// A line is program content when at least 60 % of its ink is set in a
+/// monospace face AND the text carries code syntax.
+fn line_is_code(line: &torcular_layout::SourceLine) -> bool {
+    let mut text = String::new();
+    for run in &line.runs_typography {
+        text.push_str(&run.text);
+    }
+    line_monospace_ratio(line) >= 0.6 && looks_like_code(&text)
+}
+
+/// A cell paragraph is program content when its aggregated text is mostly
+/// monospace and code-like.  The cell grid must not re-flow it (a listing's
+/// internal line grid and syntax colours are content).
+fn lines_are_code(lines: &[torcular_layout::SourceLine]) -> bool {
+    let mut mono = 0usize;
+    let mut total = 0usize;
+    let mut text = String::new();
+    for line in lines {
+        for run in &line.runs_typography {
+            let count = run.text.chars().filter(|ch| !ch.is_whitespace()).count();
+            if count == 0 {
+                continue;
+            }
+            total += count;
+            if font_name_is_monospace(&run.font) {
+                mono += count;
+            }
+            text.push_str(&run.text);
+        }
+    }
+    total >= 4 && mono * 5 >= total * 3 && looks_like_code(&text)
+}
+
 /// Math typeface name fragments (lowercase substring match), mirroring the
 /// layout's formula detector: these faces carry formula content, so their
 /// runs keep the ORIGINAL font and replay per-glyph positions.
@@ -1491,6 +1646,7 @@ fn line_anchored_output(
     lines: &[torcular_layout::SourceLine],
     region_right_pt: f64,
     verbatim: bool,
+    code: bool,
 ) -> TypesetOutput {
     const HSCALE_MIN: f64 = 0.5;
     const HSCALE_MAX: f64 = 2.5;
@@ -1503,7 +1659,11 @@ fn line_anchored_output(
         // A MATH-dominant line is a formula, i.e. content: it is re-emitted
         // verbatim even when its paragraph is translated (matching the
         // SegText placeholder policy, which line anchoring used to bypass).
-        let verbatim = verbatim || line_is_formula(line);
+        // `code` is the PARAGRAPH/CELL context: a listing's brace-only
+        // line ("extern \"C\" {") is not code-like on its own, but it
+        // belongs to the listing and must stay verbatim.
+        let line_code = code || line_is_code(line);
+        let verbatim = verbatim || line_is_formula(line) || line_code;
         // Cell segments (table rows): translate and place each segment at
         // its own anchor, so per-cell columns survive the round trip.
         // A prose line that carries inline MATH must go the span-aware
@@ -1687,20 +1847,6 @@ fn line_anchored_output(
                             if run.text.trim().is_empty() {
                                 continue;
                             }
-                            // Verbatim re-emission keeps the run's own SIZE
-                            // and BASELINE (a formula's sub-/superscripts are
-                            // separate runs); the FACE: math faces stay
-                            // original (glyph-level kerning replays exactly),
-                            // other encodable runs use the output font — its
-                            // natural advances are what the extractor's
-                            // synthetic-space heuristic expects, while a
-                            // drifting original advance glues words together.
-                            // Every run keeps its own baseline/size when it
-                            // differs MATERIALLY: a formula's subscripts are
-                            // often set in the BODY face at a smaller size
-                            // and lower baseline (ArialMT 6 pt), and
-                            // flattening them moves the glyphs into the
-                            // main line.
                             let run_shifted = run.baseline_pt > 0.0
                                 && (run.baseline_pt - line.baseline_pt).abs()
                                     > (size * 0.15).max(0.5);
@@ -1710,8 +1856,10 @@ fn line_anchored_output(
                                 .text
                                 .chars()
                                 .all(|ch| ch == ' ' || font.charmap().map(ch).is_some());
-                            let keep_face =
-                                !encodable || run_is_math_font(&run.font, &run.text);
+                            let keep_face = line_code
+                                || !encodable
+                                || run_is_math_font(&run.font, &run.text)
+                                || font_name_is_monospace(&run.font);
                             out_lines.push(TypesetLine {
                                 text: run.text.clone(),
                                 x: run.x_pt,
@@ -1827,7 +1975,10 @@ fn line_anchored_output(
                         .text
                         .chars()
                         .all(|ch| ch == ' ' || font.charmap().map(ch).is_some());
-                    let keep_face = !encodable || run_is_math_font(&run.font, &run.text);
+                    let keep_face = line_code
+                        || !encodable
+                        || run_is_math_font(&run.font, &run.text)
+                        || font_name_is_monospace(&run.font);
                     out_lines.push(TypesetLine {
                         text: run.text.clone(),
                         x: run.x_pt,
@@ -1921,6 +2072,7 @@ fn line_anchored_output(
         // line-level span/segment paths below.
         if !verbatim && !line.words.is_empty() {
             let tokens: Vec<&str> = translated.split_whitespace().collect();
+            let mono_ratio = line_monospace_ratio(line);
             // The source words and the span text must split identically,
             // and every style-span boundary must fall on a word boundary;
             // otherwise an intra-word style change would be flattened by
@@ -1978,7 +2130,11 @@ fn line_anchored_output(
                     } else {
                         line.baseline_pt
                     };
-                    if run_is_math_font(&word.font, &word.text) && !word.glyphs.is_empty() {
+                    let inline_code = font_name_is_monospace(&word.font)
+                        && (mono_ratio < 0.6 || looks_like_code(&word.text));
+                    if (run_is_math_font(&word.font, &word.text) || inline_code)
+                        && !word.glyphs.is_empty()
+                    {
                         out_lines.push(TypesetLine {
                             text: word.text.clone(),
                             x: word.x_pt,
@@ -2639,6 +2795,7 @@ fn translate_dual_core(
                         &paragraph_lines,
                         region_pt[2],
                         true,
+                        lines_are_code(&paragraph_lines),
                     ))
                 } else {
                     None
@@ -2720,16 +2877,34 @@ fn translate_dual_core(
                         &paragraph_lines,
                         region_pt[2],
                         false,
+                        lines_are_code(&paragraph_lines),
                     ),
                     true,
                 )
             } else if paragraph.cell {
-                // STRICT cell mirror: the translated cell text fills the
-                // cell's source line slots at their own baselines, so the
-                // table's internal line grid is preserved (a re-wrap would
-                // invent a different line count).  typeset_cell remains the
-                // fallback for a cell without source lines.
-                if !paragraph_lines.is_empty() {
+                // A code cell keeps its source text: re-flowing a listing
+                // would destroy its column alignment, and translating it
+                // would corrupt identifiers.  The verbatim line path
+                // replays the monospace runs at their exact positions.
+                if lines_are_code(&paragraph_lines) {
+                    (
+                        line_anchored_output(
+                            &font,
+                            provider.as_mut(),
+                            paragraph.id,
+                            &paragraph_lines,
+                            region_pt[2],
+                            true,
+                            true,
+                        ),
+                        false,
+                    )
+                } else if !paragraph_lines.is_empty() {
+                    // STRICT cell mirror: the translated cell text fills the
+                    // cell's source line slots at their own baselines, so the
+                    // table's internal line grid is preserved (a re-wrap would
+                    // invent a different line count).  typeset_cell remains the
+                    // fallback for a cell without source lines.
                     (
                         cell_slot_output(&font, &text, &paragraph_lines, options),
                         false,
@@ -3005,8 +3180,14 @@ fn translate_dual_core(
                 let probe_prefix = sanitize_check_text(
                     &words.iter().take(5).cloned().collect::<Vec<_>>().join(" "),
                 );
+                // NFKC exactly like page_placed_original: the whitelist
+                // compares against NFKC-normalised placed rows, and a
+                // verbatim math-italic glyph (U+1D456) normalises to
+                // ASCII while the raw probe char does not — the two must
+                // be the same alphabet or the whitelist misses kept text.
                 let probe_tokens: String = probe_prefix
                     .chars()
+                    .flat_map(|ch| ch.nfkc())
                     .filter(|ch| ch.is_alphanumeric())
                     .collect();
                 // Discriminating probes need LETTERS: an overlay artifact's
@@ -3143,13 +3324,13 @@ fn translate_dual_core(
                         let mut resource_name = line.font.as_bytes().to_vec();
                         let mut font_object: Option<&Font> = None;
                         if let Some(found) = clone_fonts.get(&resource_name) {
-                            if found.base_name.as_ref() == line.font.as_str() {
+                            if font_names_match(found.base_name.as_ref(), &line.font) {
                                 font_object = Some(found);
                             }
                         }
                         if font_object.is_none() {
                             for (name, found) in clone_fonts.iter() {
-                                if found.base_name.as_ref() == line.font.as_str() {
+                                if font_names_match(found.base_name.as_ref(), &line.font) {
                                     resource_name = name.clone();
                                     font_object = Some(found);
                                     break;
@@ -3164,7 +3345,9 @@ fn translate_dual_core(
                         }
                         if font_object.is_none() {
                             if let Some(declared) =
-                                form_fonts.iter().find(|found| found.base_name == line.font)
+                                form_fonts.iter().find(|found| {
+                                    font_names_match(&found.base_name, &line.font)
+                                })
                             {
                                 // Import the form's font under a fresh page
                                 // resource name: the page stream can only
@@ -3215,16 +3398,18 @@ fn translate_dual_core(
                             // glyph by glyph (exact kerning); anything else
                             // goes through the run-level path with the
                             // advance fit below.
-                            if !line.glyphs.is_empty()
+                            let mut replay = Vec::new();
+                            let replay_ok = !line.glyphs.is_empty()
                                 && push_original_glyphs(
-                                    &mut show,
+                                    &mut replay,
                                     font_object,
                                     &line.glyphs,
                                     line.size,
                                     line.y,
                                     line.glyph_shift,
-                                )
-                            {
+                                );
+                            if replay_ok {
+                                show = replay;
                                 operations.push(Operation::new("q", vec![]));
                                 if line.fill_rgb != [0, 0, 0] {
                                     let [r, g, b] = line.fill_rgb;
@@ -3524,7 +3709,9 @@ fn translate_dual_core(
             for line in &job.source_tail {
                 let mut resource_name = line.font.as_bytes().to_vec();
                 let mut font_object = source_fonts.get(&resource_name);
-                if font_object.is_none_or(|font| font.base_name.as_ref() != line.font.as_str()) {
+                if font_object
+                    .is_none_or(|font| !font_names_match(font.base_name.as_ref(), &line.font))
+                {
                     for (name, font) in source_fonts.iter() {
                         if font.base_name.as_ref() == line.font.as_str() {
                             resource_name = name.clone();
