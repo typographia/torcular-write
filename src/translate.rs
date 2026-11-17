@@ -1297,12 +1297,119 @@ fn probeable_source(lines: &[torcular_layout::SourceLine], fallback: &str) -> St
 /// Translates `text` while keeping protected tokens (URLs, DOIs, e-mail
 /// addresses, arXiv identifiers) byte-identical: only the prose between
 /// them reaches the provider.  These tokens are data, not language.
+/// A line ending inside a URL: its last token carries URL syntax and ends
+/// with a continuer character (`http:`, `https://`, `.../science/`).  The
+/// next source line then starts with the rest of the same URL.
+fn ends_in_open_url(text: &str) -> bool {
+    let trimmed = text.trim_end();
+    let Some(token) = trimmed.split_whitespace().last() else {
+        return false;
+    };
+    let lower = token.to_ascii_lowercase();
+    let looks_url = lower.contains("http")
+        || lower.starts_with("www.")
+        || lower.starts_with("//")
+        || lower.starts_with("10.")
+        || lower.contains("doi.org");
+    looks_url
+        && (token.ends_with(':')
+            || token.ends_with('/')
+            || token.ends_with('?')
+            || token.ends_with('&')
+            || token.ends_with('='))
+}
+
+/// Char range of the first non-whitespace token.
+fn first_token_span(text: &str) -> Option<(u32, u32)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut start = 0usize;
+    while start < chars.len() && chars[start].is_whitespace() {
+        start += 1;
+    }
+    let mut end = start;
+    while end < chars.len() && !chars[end].is_whitespace() {
+        end += 1;
+    }
+    (start < end).then_some((start as u32, end as u32))
+}
+
+/// Does the next line start with URL continuation content?
+fn starts_url_continuation(text: &str) -> bool {
+    text.trim_start()
+        .chars()
+        .next()
+        .is_some_and(|ch| {
+            ch.is_ascii_alphanumeric() || ch == '/' || ch == '%' || ch == '#'
+        })
+}
+
+/// Protection spans for a URL that breaks across source lines: the
+/// trailing token of the line before the break and the leading token of
+/// the continuation line stay byte-identical.
+fn url_context_spans(
+    lines: &[torcular_layout::SourceLine],
+    index: usize,
+    text: &str,
+    at_line_start: bool,
+    at_line_end: bool,
+) -> Vec<(u32, u32)> {
+    let mut spans = Vec::new();
+    if at_line_start && index > 0 {
+        if let Some(previous) = lines.get(index - 1) {
+            if ends_in_open_url(previous.translation_text()) {
+                if let Some(span) = first_token_span(text) {
+                    spans.push(span);
+                }
+            }
+        }
+    }
+    if at_line_end && ends_in_open_url(text) {
+        if let Some(next) = lines.get(index + 1) {
+            if starts_url_continuation(next.translation_text()) {
+                if let Some(span) = last_token_span(text) {
+                    spans.push(span);
+                }
+            }
+        }
+    }
+    spans
+}
+
+/// Char range of the last non-whitespace token.
+fn last_token_span(text: &str) -> Option<(u32, u32)> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut end = chars.len();
+    while end > 0 && chars[end - 1].is_whitespace() {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && !chars[start - 1].is_whitespace() {
+        start -= 1;
+    }
+    (start < end).then_some((start as u32, end as u32))
+}
+
 fn translate_protected(
     provider: &mut dyn torcular_layout::TranslationProvider,
     key: u32,
     text: &str,
+    extra_spans: &[(u32, u32)],
 ) -> String {
-    let spans = torcular_layout::protected_spans(text);
+    let mut spans = torcular_layout::protected_spans(text);
+    if !extra_spans.is_empty() {
+        spans.extend(extra_spans.iter().copied());
+        spans.sort_unstable();
+        // Merge overlapping ranges (a scheme token can already be inside
+        // a protected URL).
+        let mut merged: Vec<(u32, u32)> = Vec::with_capacity(spans.len());
+        for span in spans {
+            match merged.last_mut() {
+                Some(last) if span.0 <= last.1 => last.1 = last.1.max(span.1),
+                _ => merged.push(span),
+            }
+        }
+        spans = merged;
+    }
     if spans.is_empty() {
         return provider.translate(key, text);
     }
@@ -1686,7 +1793,15 @@ fn line_anchored_output(
                 let key = paragraph_id
                     .wrapping_mul(256)
                     .wrapping_add(index as u32 * 16 + segment_index as u32 + 1);
-                let mut translated = translate_protected(provider, key, &segment.text);
+                let segment_url_spans = url_context_spans(
+                    lines,
+                    index,
+                    &segment.text,
+                    segment_index == 0,
+                    segment_index + 1 == line.segments.len(),
+                );
+                let mut translated =
+                    translate_protected(provider, key, &segment.text, &segment_url_spans);
                 // Verbatim and run-font lines keep EVERY character: they
                 // are re-emitted in their own fonts (whose encodings
                 // already cover them) at their own advances, reproducing
@@ -1765,7 +1880,7 @@ fn line_anchored_output(
                             let group_key = key ^ 0x9E37_79B9u32.wrapping_mul(
                                 group_index as u32 + 1,
                             );
-                            let piece = translate_protected(provider, group_key, &group_text);
+                            let piece = translate_protected(provider, group_key, &group_text, &[]);
                             let piece: String = piece
                                 .chars()
                                 .filter(|ch| {
@@ -1943,7 +2058,12 @@ fn line_anchored_output(
             .wrapping_mul(16)
             .wrapping_add(index as u32 + 1);
         let source_text = line.translation_text();
-        let mut translated = translate_protected(provider, key, source_text);
+        // Cross-line URLs: a reference URL can break after a scheme or a
+        // slash.  The PDF gives us the neighbouring lines, so the trailing
+        // token of this line and the leading token of the next stay
+        // byte-identical instead of being "translated" into a broken URL.
+        let url_spans = url_context_spans(lines, index, source_text, true, true);
+        let mut translated = translate_protected(provider, key, source_text, &url_spans);
         // Span lines must keep the translated string's character count in
         // step with the source (span indices map by character count): the
         // math spans replace their own characters later, so filtering
