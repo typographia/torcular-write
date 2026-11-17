@@ -1213,7 +1213,7 @@ fn line_anchored_output(
                                 } else {
                                     String::new()
                                 },
-                                fill_rgb: line.fill_rgb,
+                                fill_rgb: run.fill_rgb,
                                 italic: font_name_is_italic(&run.font),
                                 bold: font_name_is_bold(&run.font),
                                 advance_pt: run.advance_pt,
@@ -1324,7 +1324,7 @@ fn line_anchored_output(
                         } else {
                             String::new()
                         },
-                        fill_rgb: line.fill_rgb,
+                        fill_rgb: run.fill_rgb,
                         italic: font_name_is_italic(&run.font),
                         bold: font_name_is_bold(&run.font),
                         advance_pt: run.advance_pt,
@@ -1388,26 +1388,32 @@ fn line_anchored_output(
             };
             // Complete partition of the translated text: gaps inherit the
             // preceding span's style (word spaces between spans).
-            let mut pieces: Vec<(usize, usize, bool, bool)> = Vec::new();
+            let mut pieces: Vec<(usize, usize, bool, bool, [u8; 3])> = Vec::new();
             let mut cursor = 0usize;
             for span in &line.style_spans {
                 let start = scale_index(span.start).max(cursor);
                 let end = scale_index(span.end).max(start);
                 if start > cursor {
-                    let style = pieces.last().copied().unwrap_or((0, 0, false, false));
-                    pieces.push((cursor, start, style.2, style.3));
+                    let style = pieces
+                        .last()
+                        .copied()
+                        .unwrap_or((0, 0, false, false, line.fill_rgb));
+                    pieces.push((cursor, start, style.2, style.3, style.4));
                 }
                 if end > start {
-                    pieces.push((start, end, span.bold, span.italic));
+                    pieces.push((start, end, span.bold, span.italic, span.fill_rgb));
                 }
                 cursor = end.max(cursor);
             }
             if cursor < target_len {
-                let style = pieces.last().copied().unwrap_or((0, 0, false, false));
-                pieces.push((cursor, target_len, style.2, style.3));
+                let style = pieces
+                    .last()
+                    .copied()
+                    .unwrap_or((0, 0, false, false, line.fill_rgb));
+                pieces.push((cursor, target_len, style.2, style.3, style.4));
             }
             let mut x = line.x_pt;
-            for (start, end, bold, italic) in pieces {
+            for (start, end, bold, italic, fill_rgb) in pieces {
                 let piece: String = translated.chars().skip(start).take(end - start).collect();
                 if piece.is_empty() {
                     continue;
@@ -1420,7 +1426,7 @@ fn line_anchored_output(
                     size,
                     hscale,
                     font: String::new(),
-                    fill_rgb: line.fill_rgb,
+                    fill_rgb,
                     italic,
                     bold,
                     advance_pt: 0.0,
