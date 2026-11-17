@@ -1021,45 +1021,70 @@ fn push_original_glyphs(
     // (x_pt, y_pt, codes, natural advance in 1/1000 em)
     let mut encoded: Vec<(f64, f64, Vec<u8>, f64)> = Vec::with_capacity(glyphs.len());
     for glyph in glyphs {
-        let Some(pieces) = font.encode_text_pieces(&glyph.text) else {
-            return false;
-        };
-        let mut bytes: Vec<u8> = Vec::new();
-        let mut natural_units = 0.0f64;
-        let mut decoded = String::new();
-        for piece in pieces {
-            match piece {
-                TextPiece::Codes(codes) => {
-                    if codes.is_empty() {
-                        continue;
-                    }
-                    if codes.len() % step != 0 {
-                        return false;
-                    }
-                    for chunk in codes.chunks(step) {
-                        let mut code = 0u32;
-                        for byte in chunk {
-                            code = (code << 8) | u32::from(*byte);
+        let chars: Vec<char> = glyph.text.chars().collect();
+        let (bytes, natural_units, decoded) = if chars.len() == 1 {
+            // Single-character glyph: math faces pack sized variants of the
+            // same character (stretchy braces/parens) behind one Unicode
+            // destination — pick the variant whose width matches the source
+            // glyph's advance.
+            let Some(code) = font.pick_code_for_char(
+                chars[0],
+                Some(glyph.advance_pt),
+                size,
+            ) else {
+                return false;
+            };
+            let be = code.to_be_bytes();
+            let bytes = be[4 - step..].to_vec();
+            let mut decoded = String::new();
+            match font.decode_text(code, code_len) {
+                torcular_content::DecodedText::Char(ch) => decoded.push(ch),
+                torcular_content::DecodedText::Shared(text) => decoded.push_str(&text),
+                torcular_content::DecodedText::Owned(text) => decoded.push_str(&text),
+            }
+            (bytes, font.width(code), decoded)
+        } else {
+            let Some(pieces) = font.encode_text_pieces(&glyph.text) else {
+                return false;
+            };
+            let mut bytes: Vec<u8> = Vec::new();
+            let mut natural_units = 0.0f64;
+            let mut decoded = String::new();
+            for piece in pieces {
+                match piece {
+                    TextPiece::Codes(codes) => {
+                        if codes.is_empty() {
+                            continue;
                         }
-                        natural_units += font.width(code);
-                        match font.decode_text(code, code_len) {
-                            torcular_content::DecodedText::Char(ch) => decoded.push(ch),
-                            torcular_content::DecodedText::Shared(text) => {
-                                decoded.push_str(&text)
+                        if codes.len() % step != 0 {
+                            return false;
+                        }
+                        for chunk in codes.chunks(step) {
+                            let mut code = 0u32;
+                            for byte in chunk {
+                                code = (code << 8) | u32::from(*byte);
                             }
-                            torcular_content::DecodedText::Owned(text) => {
-                                decoded.push_str(&text)
+                            natural_units += font.width(code);
+                            match font.decode_text(code, code_len) {
+                                torcular_content::DecodedText::Char(ch) => decoded.push(ch),
+                                torcular_content::DecodedText::Shared(text) => {
+                                    decoded.push_str(&text)
+                                }
+                                torcular_content::DecodedText::Owned(text) => {
+                                    decoded.push_str(&text)
+                                }
                             }
                         }
+                        bytes.extend_from_slice(&codes);
                     }
-                    bytes.extend_from_slice(&codes);
-                }
-                TextPiece::Gap(units) => {
-                    natural_units += units;
-                    decoded.push(' ');
+                    TextPiece::Gap(units) => {
+                        natural_units += units;
+                        decoded.push(' ');
+                    }
                 }
             }
-        }
+            (bytes, natural_units, decoded)
+        };
         if decoded != glyph.text {
             return false;
         }
@@ -1122,6 +1147,26 @@ fn font_name_is_bold(name: &str) -> bool {
     name.contains("bold") || name.contains("black") || name.contains("heavy")
 }
 
+/// Whether a source line is a formula (math-dominant): such lines are
+/// content, not prose, and are re-emitted verbatim even inside translated
+/// paragraphs.
+fn line_is_formula(line: &torcular_layout::SourceLine) -> bool {
+    let chars = line.text.chars().count();
+    if chars == 0 {
+        return false;
+    }
+    if line.style_spans.is_empty() {
+        return font_name_is_math(&line.font);
+    }
+    let math_chars: usize = line
+        .style_spans
+        .iter()
+        .filter(|span| font_name_is_math(&span.font))
+        .map(|span| (span.end - span.start) as usize)
+        .sum();
+    math_chars * 5 >= chars * 3
+}
+
 /// Math typeface name fragments (lowercase substring match), mirroring the
 /// layout's formula detector: these faces carry formula content, so their
 /// runs keep the ORIGINAL font and replay per-glyph positions.
@@ -1163,9 +1208,25 @@ fn line_anchored_output(
         if line.text.trim().is_empty() {
             continue;
         }
+        // A MATH-dominant line is a formula, i.e. content: it is re-emitted
+        // verbatim even when its paragraph is translated (matching the
+        // SegText placeholder policy, which line anchoring used to bypass).
+        let verbatim = verbatim || line_is_formula(line);
         // Cell segments (table rows): translate and place each segment at
         // its own anchor, so per-cell columns survive the round trip.
-        if !line.segments.is_empty() {
+        // A prose line that carries inline MATH must go the span-aware
+        // whole-line way: segment emission re-typesets its pieces in the
+        // output font and drops the math characters entirely.  Table rows
+        // (segments exist for their cell columns) are unaffected because
+        // their spans are not math faces.
+        let inline_math = line
+            .style_spans
+            .iter()
+            .any(|span| font_name_is_math(&span.font));
+        // Only TRANSLATED prose bypasses its (spurious) segments: verbatim
+        // formula lines keep the segment path, and table rows keep their
+        // cell anchoring either way.
+        if !line.segments.is_empty() && !(inline_math && !verbatim) {
             for (segment_index, segment) in line.segments.iter().enumerate() {
                 if segment.text.trim().is_empty() {
                     continue;
@@ -1251,9 +1312,7 @@ fn line_anchored_output(
                                 italic: font_name_is_italic(&run.font),
                                 bold: font_name_is_bold(&run.font),
                                 advance_pt: run.advance_pt,
-                                glyphs: if keep_face
-                                    && !run.text.chars().any(char::is_whitespace)
-                                {
+                                glyphs: if keep_face {
                                     run.glyphs.clone()
                                 } else {
                                     Vec::new()
@@ -1362,9 +1421,7 @@ fn line_anchored_output(
                         italic: font_name_is_italic(&run.font),
                         bold: font_name_is_bold(&run.font),
                         advance_pt: run.advance_pt,
-                        glyphs: if keep_face
-                            && !run.text.chars().any(char::is_whitespace)
-                        {
+                        glyphs: if keep_face {
                             run.glyphs.clone()
                         } else {
                             Vec::new()
@@ -1422,33 +1479,68 @@ fn line_anchored_output(
             };
             // Complete partition of the translated text: gaps inherit the
             // preceding span's style (word spaces between spans).
-            let mut pieces: Vec<(usize, usize, bool, bool, [u8; 3])> = Vec::new();
+            let mut pieces: Vec<(usize, usize, u32, u32, bool, bool, [u8; 3], String)> =
+                Vec::new();
             let mut cursor = 0usize;
             for span in &line.style_spans {
                 let start = scale_index(span.start).max(cursor);
                 let end = scale_index(span.end).max(start);
                 if start > cursor {
-                    let style = pieces
-                        .last()
-                        .copied()
-                        .unwrap_or((0, 0, false, false, line.fill_rgb));
-                    pieces.push((cursor, start, style.2, style.3, style.4));
+                    let style = pieces.last().cloned().unwrap_or((
+                        0,
+                        0,
+                        0,
+                        0,
+                        false,
+                        false,
+                        line.fill_rgb,
+                        String::new(),
+                    ));
+                    pieces.push((cursor, start, style.2, style.3, style.4, style.5, style.6, style.7));
                 }
                 if end > start {
-                    pieces.push((start, end, span.bold, span.italic, span.fill_rgb));
+                    pieces.push((
+                        start,
+                        end,
+                        span.start,
+                        span.end,
+                        span.bold,
+                        span.italic,
+                        span.fill_rgb,
+                        span.font.clone(),
+                    ));
                 }
                 cursor = end.max(cursor);
             }
             if cursor < target_len {
-                let style = pieces
-                    .last()
-                    .copied()
-                    .unwrap_or((0, 0, false, false, line.fill_rgb));
-                pieces.push((cursor, target_len, style.2, style.3, style.4));
+                let style = pieces.last().cloned().unwrap_or((
+                    0,
+                    0,
+                    0,
+                    0,
+                    false,
+                    false,
+                    line.fill_rgb,
+                    String::new(),
+                ));
+                pieces.push((cursor, target_len, style.2, style.3, style.4, style.5, style.6, style.7));
             }
+            let source_chars: Vec<char> = line.translation_text().chars().collect();
             let mut x = line.x_pt;
-            for (start, end, bold, italic, fill_rgb) in pieces {
-                let piece: String = translated.chars().skip(start).take(end - start).collect();
+            for (start, end, orig_start, orig_end, bold, italic, fill_rgb, span_font) in pieces {
+                let math = font_name_is_math(&span_font);
+                // Inline MATH is CONTENT, not prose: it keeps its source
+                // characters (a formula's `f` must not become a shifted
+                // letter) and its own face.
+                let piece: String = if math {
+                    source_chars
+                        .iter()
+                        .skip(orig_start as usize)
+                        .take((orig_end - orig_start) as usize)
+                        .collect()
+                } else {
+                    translated.chars().skip(start).take(end - start).collect()
+                };
                 if piece.is_empty() {
                     continue;
                 }
@@ -1459,7 +1551,7 @@ fn line_anchored_output(
                     y: line.baseline_pt,
                     size,
                     hscale,
-                    font: String::new(),
+                    font: if math { span_font } else { String::new() },
                     fill_rgb,
                     italic,
                     bold,
@@ -2306,11 +2398,10 @@ fn translate_dual_core(
             // own ToUnicode.  The output font cannot represent every
             // source character (CJK headings, math alphabets) — the old
             // all-FOverlay emission dropped those characters entirely.
-            let clone_fonts = if source_text.is_empty() {
-                Some(page_fonts(&document, clone_ids[page_index]))
-            } else {
-                None
-            };
+            // The source faces are needed even on TRANSLATED paragraphs:
+            // verbatim formula lines inside them and inline-math spans are
+            // re-emitted in their original fonts.
+            let clone_fonts = Some(page_fonts(&document, clone_ids[page_index]));
             // Fonts an imported figure label needs are registered on the
             // page once and then resolved from this map.
             let mut imported_fonts: std::collections::BTreeMap<String, (Vec<u8>, Font)> =
@@ -2461,7 +2552,7 @@ fn translate_dual_core(
                                     && line.advance_pt > 0.5
                                     && natural_pt > 0.5
                                 {
-                                    (line.advance_pt / natural_pt).clamp(0.5, 2.5)
+                                    (line.advance_pt / natural_pt).clamp(0.9, 1.1)
                                 } else {
                                     1.0
                                 };
