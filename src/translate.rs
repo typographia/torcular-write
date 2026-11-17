@@ -14,7 +14,7 @@
 //! objects so pages still sharing them keep theirs).  Text spans come from
 //! [`torcular_content::scan_text_spans`].
 
-use torcular_content::{page_fonts, scan_text_spans, TextSpans};
+use torcular_content::{page_fonts, scan_text_spans, Font, TextPiece, TextSpans};
 use unicode_normalization::UnicodeNormalization;
 use torcular_syntax::lopdf::content::{Content, Operation};
 use torcular_syntax::lopdf::{dictionary, Dictionary, ObjectId, Stream, StringFormat};
@@ -264,6 +264,95 @@ fn is_form_xobject(object: &Object) -> bool {
         .and_then(|stream| stream.dict.get(b"Subtype").ok())
         .and_then(|value| value.as_name().ok())
         .is_some_and(|name| name == b"Form")
+}
+
+/// A font declared by a form XObject on the page.  Figure labels routinely
+/// carry their own fonts in the form's `/Resources`, which the page's own
+/// resource dictionary never lists.
+struct FormFontRef {
+    base_name: String,
+    font_id: ObjectId,
+}
+
+/// Fonts reachable through the page's form XObjects, recursively.  A form
+/// without `/Resources` inherits the caller's, which the walk has already
+/// visited, so only forms that declare resources are followed.
+fn form_font_refs(document: &Document, page_id: ObjectId) -> Vec<FormFontRef> {
+    let mut out: Vec<FormFontRef> = Vec::new();
+    let mut seen_forms: std::collections::BTreeSet<ObjectId> = Default::default();
+    let mut stack: Vec<Dictionary> = Vec::new();
+    // Effective page resources: the page's own, else inherited from the
+    // nearest ancestor (ISO 32000-1 7.7.3.4).
+    let mut ancestor = document.get_dictionary(page_id).ok().cloned();
+    while let Some(dict) = ancestor {
+        if let Ok(value) = dict.get(b"Resources") {
+            if let Some(resources) = resolve_object(document, value).and_then(|o| o.as_dict().ok()) {
+                stack.push(resources.clone());
+            }
+            break;
+        }
+        ancestor = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|value| value.as_reference().ok())
+            .and_then(|id| document.get_dictionary(id).ok())
+            .cloned();
+    }
+    while let Some(resources) = stack.pop() {
+        if let Ok(value) = resources.get(b"Font") {
+            if let Some(fonts) = resolve_object(document, value).and_then(|o| o.as_dict().ok()) {
+                for (_name, entry) in fonts.iter() {
+                    let Some(font_id) = entry.as_reference().ok() else {
+                        continue;
+                    };
+                    if out.iter().any(|existing| existing.font_id == font_id) {
+                        continue;
+                    }
+                    let Some(font_dict) = document.get_dictionary(font_id).ok() else {
+                        continue;
+                    };
+                    let Some(base_name) = font_dict
+                        .get(b"BaseFont")
+                        .ok()
+                        .and_then(|value| value.as_name().ok())
+                        .map(|name| String::from_utf8_lossy(name).into_owned())
+                    else {
+                        continue;
+                    };
+                    out.push(FormFontRef { base_name, font_id });
+                }
+            }
+        }
+        if let Ok(value) = resources.get(b"XObject") {
+            if let Some(xobjects) = resolve_object(document, value).and_then(|o| o.as_dict().ok()) {
+                for (_name, entry) in xobjects.iter() {
+                    let Some(id) = entry.as_reference().ok() else {
+                        continue;
+                    };
+                    if !seen_forms.insert(id) {
+                        continue;
+                    }
+                    let Ok(object) = document.get_object(id) else {
+                        continue;
+                    };
+                    if !is_form_xobject(object) {
+                        continue;
+                    }
+                    let Ok(stream) = object.as_stream() else {
+                        continue;
+                    };
+                    if let Ok(value) = stream.dict.get(b"Resources") {
+                        if let Some(nested) =
+                            resolve_object(document, value).and_then(|o| o.as_dict().ok())
+                        {
+                            stack.push(nested.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Rewrites one Form XObject without its text.  Returns a fresh reference, or
@@ -763,6 +852,44 @@ struct IdentityProvider;
 impl torcular_layout::TranslationProvider for IdentityProvider {
     fn translate(&mut self, _paragraph_id: u32, text: &str) -> String {
         text.to_string()
+    }
+}
+
+/// Appends the text-showing operations that re-encode `text` through the
+/// SOURCE font (`Tj`, or a `TJ` array when the font has no code for a
+/// whitespace character and the advance is expressed numerically).  Returns
+/// false when the font cannot represent the text at all; the caller then
+/// falls back to the substitute font.
+fn push_original_text(operations: &mut Vec<Operation>, font: &Font, text: &str) -> bool {
+    let Some(pieces) = font.encode_text_pieces(text) else {
+        return false;
+    };
+    let mut items: Vec<Object> = Vec::with_capacity(pieces.len());
+    let mut has_gap = false;
+    for piece in pieces {
+        match piece {
+            TextPiece::Codes(bytes) => {
+                if !bytes.is_empty() {
+                    items.push(Object::String(bytes.into(), StringFormat::Hexadecimal));
+                }
+            }
+            TextPiece::Gap(units) => {
+                has_gap = true;
+                // A TJ number t displaces the next glyph by -t/1000 em.
+                items.push(Object::Real(-(units as f32)));
+            }
+        }
+    }
+    match items.len() {
+        0 => false,
+        1 if !has_gap => {
+            operations.push(Operation::new("Tj", items));
+            true
+        }
+        _ => {
+            operations.push(Operation::new("TJ", vec![Object::Array(items)]));
+            true
+        }
     }
 }
 
@@ -1705,6 +1832,15 @@ pub fn translate_dual_with_bold(
             } else {
                 None
             };
+            // Fonts an imported figure label needs are registered on the
+            // page once and then resolved from this map.
+            let mut imported_fonts: std::collections::BTreeMap<String, (Vec<u8>, Font)> =
+                Default::default();
+            let form_fonts = if clone_fonts.is_some() {
+                form_font_refs(&document, clone_ids[page_index])
+            } else {
+                Vec::new()
+            };
             let (font_name, remapper): (&[u8], &subsetter::GlyphRemapper) =
                 if *bold && bold_font_id.is_some() {
                     (
@@ -1721,47 +1857,96 @@ pub fn translate_dual_with_bold(
                         // may differ — resolve by base name (the padding
                         // continuation pages use the same rule).
                         let mut resource_name = line.font.as_bytes().to_vec();
-                        let mut font_object = clone_fonts.get(&resource_name);
-                        if font_object.is_none_or(|f| f.base_name.as_ref() != line.font.as_str()) {
-                            for (name, f) in clone_fonts.iter() {
-                                if f.base_name.as_ref() == line.font.as_str() {
+                        let mut font_object: Option<&Font> = None;
+                        if let Some(found) = clone_fonts.get(&resource_name) {
+                            if found.base_name.as_ref() == line.font.as_str() {
+                                font_object = Some(found);
+                            }
+                        }
+                        if font_object.is_none() {
+                            for (name, found) in clone_fonts.iter() {
+                                if found.base_name.as_ref() == line.font.as_str() {
                                     resource_name = name.clone();
-                                    font_object = Some(f);
+                                    font_object = Some(found);
                                     break;
                                 }
                             }
                         }
-                        if let Some(font_object) = font_object {
-                            if let Some(bytes) = font_object.encode_text(&line.text) {
-                                if !bytes.is_empty() {
-                                    operations.push(Operation::new("q", vec![]));
-                                    operations.push(Operation::new("BT", vec![]));
-                                    operations.push(Operation::new(
-                                        "Tf",
-                                        vec![
-                                            Object::Name(resource_name.into()),
-                                            Object::Real(line.size.max(0.1) as f32),
-                                        ],
-                                    ));
-                                    operations.push(Operation::new(
-                                        "Tm",
-                                        vec![
-                                            Object::Real(line.hscale as f32),
-                                            Object::Real(0.0),
-                                            Object::Real(0.0),
-                                            Object::Real(1.0),
-                                            Object::Real(line.x as f32),
-                                            Object::Real(line.y as f32),
-                                        ],
-                                    ));
-                                    operations.push(Operation::new(
-                                        "Tj",
-                                        vec![Object::String(bytes.into(), StringFormat::Hexadecimal)],
-                                    ));
-                                    operations.push(Operation::new("ET", vec![]));
-                                    operations.push(Operation::new("Q", vec![]));
-                                    continue;
+                        if font_object.is_none() {
+                            if let Some((name, found)) = imported_fonts.get(&line.font) {
+                                resource_name = name.clone();
+                                font_object = Some(found);
+                            }
+                        }
+                        if font_object.is_none() {
+                            if let Some(declared) =
+                                form_fonts.iter().find(|found| found.base_name == line.font)
+                            {
+                                // Import the form's font under a fresh page
+                                // resource name: the page stream can only
+                                // reference fonts its own resources declare.
+                                if let Some(font_dict) =
+                                    document.get_dictionary(declared.font_id).ok().cloned()
+                                {
+                                    let mut candidate_index = imported_fonts.len();
+                                    let name = loop {
+                                        let candidate =
+                                            format!("FT{candidate_index}").into_bytes();
+                                        let taken = clone_fonts.contains_key(&candidate)
+                                            || imported_fonts
+                                                .values()
+                                                .any(|(existing, _)| *existing == candidate);
+                                        if !taken {
+                                            break candidate;
+                                        }
+                                        candidate_index += 1;
+                                    };
+                                    if add_named_font_resource(
+                                        &mut document,
+                                        clone_ids[page_index],
+                                        &name,
+                                        declared.font_id,
+                                    )
+                                    .is_ok()
+                                    {
+                                        let loaded = Font::from_dict(&document, &font_dict);
+                                        imported_fonts
+                                            .insert(line.font.clone(), (name.clone(), loaded));
+                                        resource_name = name;
+                                        font_object = imported_fonts
+                                            .get(&line.font)
+                                            .map(|(_, loaded)| loaded);
+                                    }
                                 }
+                            }
+                        }
+                        if let Some(font_object) = font_object {
+                            let mut show = Vec::new();
+                            if push_original_text(&mut show, font_object, &line.text) {
+                                operations.push(Operation::new("q", vec![]));
+                                operations.push(Operation::new("BT", vec![]));
+                                operations.push(Operation::new(
+                                    "Tf",
+                                    vec![
+                                        Object::Name(resource_name.into()),
+                                        Object::Real(line.size.max(0.1) as f32),
+                                    ],
+                                ));
+                                operations.push(Operation::new(
+                                    "Tm",
+                                    vec![
+                                        Object::Real(line.hscale as f32),
+                                        Object::Real(0.0),
+                                        Object::Real(0.0),
+                                        Object::Real(1.0),
+                                        Object::Real(line.x as f32),
+                                        Object::Real(line.y as f32),
+                                    ],
+                                ));
+                                operations.extend(show);
+                                operations.push(Operation::new("ET", vec![]));
+                                operations.push(Operation::new("Q", vec![]));
+                                continue;
                             }
                         }
                     }
@@ -1977,10 +2162,12 @@ pub fn translate_dual_with_bold(
                 };
                 // Re-encode with the source font; a char the source font
                 // cannot encode again is dropped (it could not render on
-                // the source page either).
-                let Some(bytes) = font_object.encode_text(&line.text) else {
+                // the source page either).  Whitespace without a code
+                // becomes a TJ advance.
+                let mut show = Vec::new();
+                if !push_original_text(&mut show, font_object, &line.text) {
                     continue;
-                };
+                }
                 left_body.push(Operation::new("q", vec![]));
                 left_body.push(Operation::new("BT", vec![]));
                 left_body.push(Operation::new(
@@ -1998,10 +2185,7 @@ pub fn translate_dual_with_bold(
                         Object::Real(line.baseline_pt as f32),
                     ],
                 ));
-                left_body.push(Operation::new(
-                    "Tj",
-                    vec![Object::String(bytes.into(), StringFormat::Hexadecimal)],
-                ));
+                left_body.extend(show);
                 left_body.push(Operation::new("ET", vec![]));
                 left_body.push(Operation::new("Q", vec![]));
             }
