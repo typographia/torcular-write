@@ -1199,6 +1199,45 @@ fn probeable_source(lines: &[torcular_layout::SourceLine], fallback: &str) -> St
     out
 }
 
+/// Translates `text` while keeping protected tokens (URLs, DOIs, e-mail
+/// addresses, arXiv identifiers) byte-identical: only the prose between
+/// them reaches the provider.  These tokens are data, not language.
+fn translate_protected(
+    provider: &mut dyn torcular_layout::TranslationProvider,
+    key: u32,
+    text: &str,
+) -> String {
+    let spans = torcular_layout::protected_spans(text);
+    if spans.is_empty() {
+        return provider.translate(key, text);
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    for (index, (start, end)) in spans.iter().enumerate() {
+        let start = (*start as usize).min(chars.len());
+        let end = (*end as usize).min(chars.len());
+        if start > cursor {
+            let piece: String = chars[cursor..start].iter().collect();
+            out.push_str(&provider.translate(
+                key.wrapping_mul(32).wrapping_add(index as u32 + 1),
+                &piece,
+            ));
+        }
+        out.extend(chars[start..end].iter());
+        cursor = end.max(cursor);
+    }
+    if cursor < chars.len() {
+        let piece: String = chars[cursor..].iter().collect();
+        out.push_str(&provider.translate(
+            key.wrapping_mul(32)
+                .wrapping_add(spans.len() as u32 + 1),
+            &piece,
+        ));
+    }
+    out
+}
+
 /// Whether a source line is a formula (math-dominant): such lines are
 /// content, not prose, and are re-emitted verbatim even inside translated
 /// paragraphs.
@@ -1286,7 +1325,7 @@ fn line_anchored_output(
                 let key = paragraph_id
                     .wrapping_mul(256)
                     .wrapping_add(index as u32 * 16 + segment_index as u32 + 1);
-                let mut translated = provider.translate(key, &segment.text);
+                let mut translated = translate_protected(provider, key, &segment.text);
                 // Verbatim and run-font lines keep EVERY character: they
                 // are re-emitted in their own fonts (whose encodings
                 // already cover them) at their own advances, reproducing
@@ -1428,7 +1467,7 @@ fn line_anchored_output(
             .wrapping_mul(16)
             .wrapping_add(index as u32 + 1);
         let source_text = line.translation_text();
-        let mut translated = provider.translate(key, source_text);
+        let mut translated = translate_protected(provider, key, source_text);
         // Span lines must keep the translated string's character count in
         // step with the source (span indices map by character count): the
         // math spans replace their own characters later, so filtering
