@@ -1427,7 +1427,11 @@ fn line_anchored_output(
             .wrapping_add(index as u32 + 1);
         let source_text = line.translation_text();
         let mut translated = provider.translate(key, source_text);
-        if !verbatim {
+        // Span lines must keep the translated string's character count in
+        // step with the source (span indices map by character count): the
+        // math spans replace their own characters later, so filtering
+        // "unencodable" math characters here would eat the following text.
+        if !verbatim && line.style_spans.is_empty() {
             translated = translated
                 .chars()
                 .filter(|ch| *ch == ' ' || font.charmap().map(*ch).is_some())
@@ -1640,7 +1644,16 @@ fn line_anchored_output(
                         .take((orig_end - orig_start) as usize)
                         .collect()
                 } else {
-                    translated.chars().skip(start).take(end - start).collect()
+                    // Non-math span: emit only what the output font can
+                    // paint, so the recorded line text equals what renders
+                    // (the unfiltered translated string is kept only for
+                    // span-index alignment).
+                    translated
+                        .chars()
+                        .skip(start)
+                        .take(end - start)
+                        .filter(|ch| *ch == ' ' || font.charmap().map(*ch).is_some())
+                        .collect()
                 };
                 if piece.is_empty() {
                     continue;
