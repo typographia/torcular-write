@@ -637,10 +637,13 @@ pub struct TypesetLine {
     /// exactly this width — the embedded face's advances can differ ~2%
     /// from the PDF /Widths, and the drift accumulates into word gaps.
     pub advance_pt: f64,
-    /// Per-glyph replay data for whitespace-free original-face runs: each
-    /// glyph carries its own x/y, so intra-run kerning and off-baseline
-    /// glyphs reproduce exactly.
+    /// Per-glyph replay data for original-face runs: each glyph carries its
+    /// own x/y, so intra-run kerning, sized variants and off-baseline glyphs
+    /// reproduce exactly.
     pub glyphs: Vec<torcular_layout::SourceGlyph>,
+    /// Horizontal shift applied to `glyphs` when their source x differs from
+    /// this line's target x (inline math inside translated text).
+    pub glyph_shift: f64,
 }
 
 /// The verdict of the scale search for one paragraph.
@@ -825,6 +828,7 @@ pub fn typeset_cell(
             bold,
             advance_pt: 0.0,
             glyphs: Vec::new(),
+            glyph_shift: 0.0,
         })
         .collect();
     let remainder_lines: Vec<String> = lines.iter().skip(placed).cloned().collect();
@@ -889,6 +893,7 @@ pub fn typeset_paragraph(
             bold: false,
             advance_pt: 0.0,
             glyphs: Vec::new(),
+            glyph_shift: 0.0,
                 })
                 .collect();
             return TypesetOutput {
@@ -923,6 +928,7 @@ pub fn typeset_paragraph(
             bold: false,
             advance_pt: 0.0,
             glyphs: Vec::new(),
+            glyph_shift: 0.0,
         })
         .collect();
     let remainder_lines = lines.iter().skip(capacity).cloned().collect();
@@ -1011,6 +1017,7 @@ fn push_original_glyphs(
     glyphs: &[torcular_layout::SourceGlyph],
     size: f64,
     fallback_y: f64,
+    x_shift: f64,
 ) -> bool {
     if glyphs.is_empty() {
         return false;
@@ -1091,7 +1098,7 @@ fn push_original_glyphs(
         if bytes.is_empty() {
             continue;
         }
-        encoded.push((glyph.x_pt, glyph.y_pt, bytes, natural_units));
+        encoded.push((glyph.x_pt + x_shift, glyph.y_pt, bytes, natural_units));
     }
     let Some(first) = encoded.first() else {
         return false;
@@ -1360,6 +1367,7 @@ fn line_anchored_output(
                                 } else {
                                     Vec::new()
                                 },
+                                glyph_shift: 0.0,
                             });
                         }
                     } else {
@@ -1375,6 +1383,7 @@ fn line_anchored_output(
                             bold: font_name_is_bold(&line.font),
                             advance_pt: 0.0,
                             glyphs: Vec::new(),
+                            glyph_shift: 0.0,
                         });
                     }
                     continue;
@@ -1408,6 +1417,7 @@ fn line_anchored_output(
                     bold: font_name_is_bold(&line.font),
                     advance_pt: 0.0,
                     glyphs: Vec::new(),
+                    glyph_shift: 0.0,
                 });
             }
             continue;
@@ -1469,6 +1479,7 @@ fn line_anchored_output(
                         } else {
                             Vec::new()
                         },
+                        glyph_shift: 0.0,
                     });
                 }
             } else {
@@ -1484,6 +1495,7 @@ fn line_anchored_output(
                     bold: font_name_is_bold(&line.font),
                     advance_pt: 0.0,
                     glyphs: Vec::new(),
+                    glyph_shift: 0.0,
                 });
             }
             continue;
@@ -1520,10 +1532,22 @@ fn line_anchored_output(
                 let scaled = (f64::from(index) * target_len as f64 / source_len as f64).round();
                 (scaled as usize).min(target_len)
             };
-            // Complete partition of the translated text: gaps inherit the
-            // preceding span's style (word spaces between spans).
-            let mut pieces: Vec<(usize, usize, u32, u32, bool, bool, [u8; 3], String)> =
-                Vec::new();
+            type SpanPiece = (
+                usize,
+                usize,
+                u32,
+                u32,
+                bool,
+                bool,
+                [u8; 3],
+                String,
+                Vec<torcular_layout::SourceGlyph>,
+            );
+            // Complete partition of the translated text.  Gaps are translated
+            // PROSE: they never inherit the neighbouring math face or its
+            // source range (a gap that did re-emitted the span verbatim on
+            // top of its own translation).
+            let mut pieces: Vec<SpanPiece> = Vec::new();
             let mut cursor = 0usize;
             for span in &line.style_spans {
                 let start = scale_index(span.start).max(cursor);
@@ -1538,8 +1562,19 @@ fn line_anchored_output(
                         false,
                         line.fill_rgb,
                         String::new(),
+                        Vec::new(),
                     ));
-                    pieces.push((cursor, start, style.2, style.3, style.4, style.5, style.6, style.7));
+                    pieces.push((
+                        cursor,
+                        start,
+                        0,
+                        0,
+                        style.4,
+                        style.5,
+                        style.6,
+                        String::new(),
+                        Vec::new(),
+                    ));
                 }
                 if end > start {
                     pieces.push((
@@ -1551,6 +1586,7 @@ fn line_anchored_output(
                         span.italic,
                         span.fill_rgb,
                         span.font.clone(),
+                        span.glyphs.clone(),
                     ));
                 }
                 cursor = end.max(cursor);
@@ -1565,12 +1601,34 @@ fn line_anchored_output(
                     false,
                     line.fill_rgb,
                     String::new(),
+                    Vec::new(),
                 ));
-                pieces.push((cursor, target_len, style.2, style.3, style.4, style.5, style.6, style.7));
+                pieces.push((
+                    cursor,
+                    target_len,
+                    0,
+                    0,
+                    style.4,
+                    style.5,
+                    style.6,
+                    String::new(),
+                    Vec::new(),
+                ));
             }
             let source_chars: Vec<char> = line.translation_text().chars().collect();
             let mut x = line.x_pt;
-            for (start, end, orig_start, orig_end, bold, italic, fill_rgb, span_font) in pieces {
+            for (
+                start,
+                end,
+                orig_start,
+                orig_end,
+                bold,
+                italic,
+                fill_rgb,
+                span_font,
+                span_glyphs,
+            ) in pieces
+            {
                 let math = font_name_is_math(&span_font);
                 // Inline MATH is CONTENT, not prose: it keeps its source
                 // characters (a formula's `f` must not become a shifted
@@ -1588,20 +1646,38 @@ fn line_anchored_output(
                     continue;
                 }
                 let piece_width: f64 = piece.chars().map(|ch| widths.width(ch, size)).sum();
+                // Math spans replay their source glyphs at exact positions
+                // (sized brace/paren variants, kerning); the shift moves them
+                // from the source x to this line's target x.  Their advance
+                // comes from the source glyphs and the whole-line hscale does
+                // NOT apply — scaling a sized delimiter is what made an
+                // inline `}` 11.5 pt wide.
+                let mut span_hscale = hscale;
+                let mut span_width = piece_width * hscale;
+                let (glyphs, glyph_shift) = if math && !span_glyphs.is_empty() {
+                    let first_x = span_glyphs[0].x_pt;
+                    let last = span_glyphs.last().expect("non-empty");
+                    span_width = (last.x_pt + last.advance_pt) - first_x;
+                    span_hscale = 1.0;
+                    (span_glyphs, x - first_x)
+                } else {
+                    (Vec::new(), 0.0)
+                };
                 out_lines.push(TypesetLine {
                     text: piece,
                     x,
                     y: line.baseline_pt,
                     size,
-                    hscale,
+                    hscale: span_hscale,
                     font: if math { span_font } else { String::new() },
                     fill_rgb,
                     italic,
                     bold,
                     advance_pt: 0.0,
-                    glyphs: Vec::new(),
+                    glyphs,
+                    glyph_shift,
                 });
-                x += piece_width * hscale;
+                x += span_width;
             }
             continue;
         }
@@ -1617,6 +1693,7 @@ fn line_anchored_output(
             bold: font_name_is_bold(&line.font),
             advance_pt: 0.0,
             glyphs: Vec::new(),
+            glyph_shift: 0.0,
         });
     }
     let placed = out_lines.len();
@@ -2558,6 +2635,7 @@ fn translate_dual_core(
                                     &line.glyphs,
                                     line.size,
                                     line.y,
+                                    line.glyph_shift,
                                 )
                             {
                                 operations.push(Operation::new("q", vec![]));
