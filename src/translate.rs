@@ -607,6 +607,24 @@ impl Default for TypesetOptions {
     }
 }
 
+/// Latin companion faces selected by the SOURCE face's family.  They keep
+/// the serif/sans/mono contrast of the original document for translated
+/// Latin text; CJK target text falls back to the main face (the companions
+/// do not map it).
+const COMPANION_SANS: &[u8] =
+    include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+const COMPANION_SERIF: &[u8] =
+    include_bytes!("../../torcular-content/data/fonts/LiberationSerif-Regular.ttf");
+const COMPANION_MONO: &[u8] =
+    include_bytes!("../../torcular-content/data/fonts/LiberationMono-Regular.ttf");
+
+struct CompanionFace {
+    font_id: ObjectId,
+    remapper: subsetter::GlyphRemapper,
+    font: FontRef<'static>,
+    resource: &'static [u8],
+}
+
 /// One typeset line, in output page points (y-up).
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypesetLine {
@@ -646,6 +664,16 @@ pub struct TypesetLine {
     /// Horizontal shift applied to `glyphs` when their source x differs from
     /// this line's target x (inline math inside translated text).
     pub glyph_shift: f64,
+    /// Text-axis rotation in degrees (0 = left-to-right).  Rotated
+    /// labels (chart axis titles, margin stamps) are anchored on their
+    /// source origin with a rotated text matrix instead of being
+    /// re-flowed horizontally.
+    pub rotation_deg: i32,
+    /// Output-face family for translated text: 0 = main font (the CJK
+    /// face passed to the writer), 1 = sans, 2 = serif, 3 = monospace
+    /// companion.  Companion selection follows the SOURCE face's family;
+    /// a face that cannot encode the text falls back to the main font.
+    pub family: u8,
 }
 
 /// The verdict of the scale search for one paragraph.
@@ -831,6 +859,8 @@ pub fn typeset_cell(
             advance_pt: 0.0,
             glyphs: Vec::new(),
             glyph_shift: 0.0,
+            rotation_deg: 0,
+            family: 0,
         })
         .collect();
     let remainder_lines: Vec<String> = lines.iter().skip(placed).cloned().collect();
@@ -925,6 +955,8 @@ pub fn cell_slot_output(
             advance_pt: 0.0,
             glyphs: Vec::new(),
             glyph_shift: 0.0,
+            rotation_deg: 0,
+            family: font_family(&line.font),
         });
     }
     let placed = out_lines.len();
@@ -990,6 +1022,8 @@ pub fn typeset_paragraph(
             advance_pt: 0.0,
             glyphs: Vec::new(),
             glyph_shift: 0.0,
+            rotation_deg: 0,
+            family: 0,
                 })
                 .collect();
             return TypesetOutput {
@@ -1025,6 +1059,8 @@ pub fn typeset_paragraph(
             advance_pt: 0.0,
             glyphs: Vec::new(),
             glyph_shift: 0.0,
+            rotation_deg: 0,
+            family: 0,
         })
         .collect();
     let remainder_lines = lines.iter().skip(capacity).cloned().collect();
@@ -1297,6 +1333,43 @@ fn probeable_source(lines: &[torcular_layout::SourceLine], fallback: &str) -> St
 /// Translates `text` while keeping protected tokens (URLs, DOIs, e-mail
 /// addresses, arXiv identifiers) byte-identical: only the prose between
 /// them reaches the provider.  These tokens are data, not language.
+/// Ink length of a rotated line along its text axis.  SourceRun.advance_pt
+/// is the page-x component and is ~0 for a 90° label, so the length comes
+/// from the glyph origins projected on the text axis plus one glyph
+/// advance (the smallest positive gap between consecutive projections).
+fn rotated_line_length(
+    line: &torcular_layout::SourceLine,
+    orientation: i32,
+) -> Option<f64> {
+    let theta = f64::from(orientation).to_radians();
+    let (sin, cos) = theta.sin_cos();
+    let mut origin: Option<(f64, f64)> = None;
+    let mut projections: Vec<f64> = Vec::new();
+    for run in &line.runs_typography {
+        for glyph in &run.glyphs {
+            let Some((ox, oy)) = origin else {
+                origin = Some((glyph.x_pt, glyph.y_pt));
+                projections.push(0.0);
+                continue;
+            };
+            projections.push((glyph.x_pt - ox) * cos + (glyph.y_pt - oy) * sin);
+        }
+    }
+    if projections.len() < 2 {
+        return None;
+    }
+    projections.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut step: Option<f64> = None;
+    for pair in projections.windows(2) {
+        let delta = pair[1] - pair[0];
+        if delta > 0.05 {
+            step = Some(step.map_or(delta, |current: f64| current.min(delta)));
+        }
+    }
+    let max = projections.last().copied().unwrap_or(0.0);
+    Some(max + step.unwrap_or(line.size_pt.max(1.0) * 0.5))
+}
+
 /// A line ending inside a URL: its last token carries URL syntax and ends
 /// with a continuer character (`http:`, `https://`, `.../science/`).  The
 /// next source line then starts with the rest of the same URL.
@@ -1333,14 +1406,28 @@ fn first_token_span(text: &str) -> Option<(u32, u32)> {
     (start < end).then_some((start as u32, end as u32))
 }
 
-/// Does the next line start with URL continuation content?
+/// Does the next line start with URL continuation content?  A bare word
+/// ("Next sentence") is not a continuation even though it is alphanumeric;
+/// the first token must carry URL syntax (a slash, an internal dot, a
+/// percent escape, ...), or start with a scheme-less host marker.
 fn starts_url_continuation(text: &str) -> bool {
-    text.trim_start()
-        .chars()
-        .next()
-        .is_some_and(|ch| {
-            ch.is_ascii_alphanumeric() || ch == '/' || ch == '%' || ch == '#'
-        })
+    let trimmed = text.trim_start();
+    if trimmed.starts_with("//") || trimmed.starts_with("www.") {
+        return true;
+    }
+    let token = trimmed.split_whitespace().next().unwrap_or("");
+    if token.chars().count() < 4 {
+        return false;
+    }
+    let mut chars = token.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '/' | '%' | '#' | '&' | '=' | '~' | '?' | ':' => return true,
+            '.' if chars.peek().is_some() => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Protection spans for a URL that breaks across source lines: the
@@ -1542,6 +1629,75 @@ fn font_name_is_monospace(font: &str) -> bool {
     ]
     .iter()
     .any(|fragment| font.contains(fragment))
+}
+
+/// Sans-serif families (source face -> sans companion).
+fn font_name_is_sans(font: &str) -> bool {
+    let font = font.to_ascii_lowercase();
+    [
+        "arial",
+        "helvet",
+        "sans",
+        "verdana",
+        "calibri",
+        "tahoma",
+        "segoe",
+        "roboto",
+        "open sans",
+        "lato",
+        "futura",
+        "frutiger",
+        "myriad",
+        "trebuchet",
+        "candara",
+        "corbel",
+        "gothic",
+        "univers",
+        "din ",
+    ]
+    .iter()
+    .any(|fragment| font.contains(fragment))
+}
+
+/// Serif families (source face -> serif companion).
+fn font_name_is_serif(font: &str) -> bool {
+    let font = font.to_ascii_lowercase();
+    [
+        "times",
+        "serif",
+        "georgia",
+        "garamond",
+        "cambria",
+        "palatino",
+        "nimbus rom",
+        "nimbusrom",
+        "roman",
+        "minion",
+        "book",
+        "baskerville",
+        "caslon",
+        "century",
+        "schoolbook",
+        "termes",
+        "cmr",
+        "charter",
+    ]
+    .iter()
+    .any(|fragment| font.contains(fragment))
+}
+
+/// Output-face family for a source face: 0 = main font, 1 = sans,
+/// 2 = serif, 3 = monospace.  Unknown families stay on the main font.
+fn font_family(font: &str) -> u8 {
+    if font_name_is_monospace(font) {
+        3
+    } else if font_name_is_sans(font) {
+        1
+    } else if font_name_is_serif(font) {
+        2
+    } else {
+        0
+    }
 }
 
 /// Does the text carry enough code syntax to be program content?  A
@@ -1746,6 +1902,21 @@ fn segment_run_groups<'a>(
     groups
 }
 
+/// Text-space -> page-space linear part for a TypesetLine: horizontal
+/// scale, optional synthetic italic shear, then rotation about the text
+/// origin.  PDF matrix `[a b c d]` maps (tx,ty) to (a tx + c ty,
+/// b tx + d ty); θ=0 reproduces the unrotated `[hscale, 0, shear, 1]`.
+fn text_matrix_part(hscale: f64, shear: f64, rotation_deg: i32) -> (f64, f64, f64, f64) {
+    let theta = f64::from(rotation_deg).to_radians();
+    let (sin, cos) = theta.sin_cos();
+    (
+        hscale * cos,
+        hscale * sin,
+        shear * cos - sin,
+        shear * sin + cos,
+    )
+}
+
 fn line_anchored_output(
     font: &FontRef<'_>,
     provider: &mut dyn torcular_layout::TranslationProvider,
@@ -1778,6 +1949,102 @@ fn line_anchored_output(
         // output font and drops the math characters entirely.  Table rows
         // (segments exist for their cell columns) are unaffected because
         // their spans are not math faces.
+        // Rotated text (chart axis titles, margin stamps): the source
+        // layout carries the text-axis angle, so anchor the line on its
+        // own origin with a rotated text matrix.  Word/span slot logic
+        // assumes x-ordered glyphs and does not apply here.
+        if line.orientation_deg != 0 {
+            let source_text = line.translation_text();
+            let anchor = line
+                .runs_typography
+                .iter()
+                .find(|run| !run.text.trim().is_empty())
+                .map(|run| (run.x_pt, run.baseline_pt))
+                .unwrap_or((line.x_pt, line.baseline_pt));
+            if verbatim {
+                for run in &line.runs_typography {
+                    if run.text.trim().is_empty() {
+                        continue;
+                    }
+                    let encodable = run.text.chars().all(|ch| {
+                        ch == ' ' || font.charmap().map(ch).is_some()
+                    });
+                    let keep_face = !encodable
+                        || run_is_math_font(&run.font, &run.text)
+                        || font_name_is_monospace(&run.font);
+                    out_lines.push(TypesetLine {
+                        text: run.text.clone(),
+                        x: run.x_pt,
+                        y: run.baseline_pt,
+                        size: if run.size_pt > 0.5 {
+                            run.size_pt
+                        } else {
+                            line.size_pt.max(1.0)
+                        },
+                        hscale: 1.0,
+                        font: if keep_face {
+                            run.font.clone()
+                        } else {
+                            String::new()
+                        },
+                        fill_rgb: run.fill_rgb,
+                        italic: font_name_is_italic(&run.font),
+                        bold: font_name_is_bold(&run.font),
+                        advance_pt: run.advance_pt,
+                        glyphs: Vec::new(),
+                        glyph_shift: 0.0,
+                        rotation_deg: line.orientation_deg,
+                        family: 0,
+                    });
+                }
+            } else {
+                let key = paragraph_id
+                    .wrapping_mul(16)
+                    .wrapping_add(index as u32 + 1);
+                let url_spans = url_context_spans(lines, index, source_text, true, true);
+                let mut translated =
+                    translate_protected(provider, key, source_text, &url_spans);
+                translated = translated
+                    .chars()
+                    .filter(|ch| *ch == ' ' || font.charmap().map(*ch).is_some())
+                    .collect();
+                if translated.trim().is_empty() {
+                    continue;
+                }
+                let mut size = line.size_pt.max(1.0);
+                let target = rotated_line_length(line, line.orientation_deg)
+                    .unwrap_or((line.size_pt.max(1.0)) * 4.0);
+                let width: f64 =
+                    translated.chars().map(|ch| widths.width(ch, size)).sum();
+                let mut hscale = 1.0;
+                if width > 1.0 && target > 1.0 {
+                    let ratio = target / width;
+                    if ratio >= HSCALE_MIN {
+                        hscale = ratio.min(HSCALE_MAX);
+                    } else {
+                        hscale = HSCALE_MIN;
+                        size *= ratio / HSCALE_MIN;
+                    }
+                }
+                out_lines.push(TypesetLine {
+                    text: translated,
+                    x: anchor.0,
+                    y: anchor.1,
+                    size,
+                    hscale,
+                    font: String::new(),
+                    fill_rgb: line.fill_rgb,
+                    italic: font_name_is_italic(&line.font),
+                    bold: font_name_is_bold(&line.font),
+                    advance_pt: 0.0,
+                    glyphs: Vec::new(),
+                    glyph_shift: 0.0,
+                    rotation_deg: line.orientation_deg,
+                    family: font_family(&line.font),
+                });
+            }
+            continue;
+        }
         let inline_math = line
             .style_spans
             .iter()
@@ -1849,6 +2116,9 @@ fn line_anchored_output(
                 let seg_bold = dominant
                     .map(|run| font_name_is_bold(&run.font))
                     .unwrap_or_else(|| font_name_is_bold(&line.font));
+                let seg_family = dominant
+                    .map(|run| font_family(&run.font))
+                    .unwrap_or_else(|| font_family(&line.font));
                 // A segment with several baselines is a merged cell pair:
                 // emit each baseline group as its own translated piece.
                 if !verbatim {
@@ -1938,6 +2208,8 @@ fn line_anchored_output(
                                 advance_pt: 0.0,
                                 glyphs: Vec::new(),
                                 glyph_shift: 0.0,
+                                rotation_deg: 0,
+                                family: font_family(&group_dominant.font),
                             });
                         }
                         continue;
@@ -2000,6 +2272,8 @@ fn line_anchored_output(
                                     Vec::new()
                                 },
                                 glyph_shift: 0.0,
+                                rotation_deg: 0,
+                                family: 0,
                             });
                         }
                     } else {
@@ -2016,6 +2290,8 @@ fn line_anchored_output(
                             advance_pt: 0.0,
                             glyphs: Vec::new(),
                             glyph_shift: 0.0,
+                            rotation_deg: 0,
+                            family: font_family(&line.font),
                         });
                     }
                     continue;
@@ -2050,6 +2326,8 @@ fn line_anchored_output(
                     advance_pt: 0.0,
                     glyphs: Vec::new(),
                     glyph_shift: 0.0,
+                    rotation_deg: 0,
+                    family: seg_family,
                 });
             }
             continue;
@@ -2124,6 +2402,8 @@ fn line_anchored_output(
                             Vec::new()
                         },
                         glyph_shift: 0.0,
+                        rotation_deg: 0,
+                        family: 0,
                     });
                 }
             } else {
@@ -2140,6 +2420,8 @@ fn line_anchored_output(
                     advance_pt: 0.0,
                     glyphs: Vec::new(),
                     glyph_shift: 0.0,
+                    rotation_deg: 0,
+                    family: 0,
                 });
             }
             continue;
@@ -2268,6 +2550,8 @@ fn line_anchored_output(
                             advance_pt: 0.0,
                             glyphs: word.glyphs.clone(),
                             glyph_shift: 0.0,
+                            rotation_deg: 0,
+                            family: 0,
                         });
                         continue;
                     }
@@ -2294,6 +2578,8 @@ fn line_anchored_output(
                         advance_pt: 0.0,
                         glyphs: Vec::new(),
                         glyph_shift: 0.0,
+                        rotation_deg: 0,
+                        family: font_family(&word.font),
                     });
                 }
                 continue;
@@ -2476,6 +2762,7 @@ fn line_anchored_output(
                 } else {
                     (Vec::new(), 0.0)
                 };
+                let span_family = font_family(&span_font);
                 out_lines.push(TypesetLine {
                     text: piece,
                     x,
@@ -2489,6 +2776,8 @@ fn line_anchored_output(
                     advance_pt: 0.0,
                     glyphs,
                     glyph_shift,
+                    rotation_deg: 0,
+                    family: span_family,
                 });
                 x += span_width;
             }
@@ -2507,6 +2796,8 @@ fn line_anchored_output(
             advance_pt: 0.0,
             glyphs: Vec::new(),
             glyph_shift: 0.0,
+            rotation_deg: 0,
+            family: font_family(&line.font),
         });
     }
     let placed = out_lines.len();
@@ -2985,9 +3276,13 @@ fn translate_dual_core(
             // Cell paragraphs must re-flow inside their cell box: line
             // anchoring would emit each source line separately and break
             // the cell's translation unit.
+            let rotated = paragraph_lines
+                .iter()
+                .any(|line| line.orientation_deg != 0);
             let anchored = !paragraph.cell
-                && (paragraph.line_anchored || force_anchored)
-                && !paragraph_lines.is_empty();
+                && (paragraph.line_anchored || force_anchored || rotated)
+                && !paragraph_lines.is_empty()
+                && !paragraph.has_vertical_line;
             let (output, line_anchored) = if anchored {
                 (
                     line_anchored_output(
@@ -3246,6 +3541,51 @@ fn translate_dual_core(
         }
         _ => (None, None),
     };
+    // Companion faces by source family (sans/serif/mono).  Each is a
+    // subset over the translated lines assigned to it; a line whose text
+    // the companion cannot map (CJK, symbols) falls back to the main face
+    // at emission time.
+    let companion_specs: [(u8, &'static [u8], &'static [u8], &'static str); 3] = [
+        (1, COMPANION_SANS, b"FCompanionSans", "TranslateSans"),
+        (2, COMPANION_SERIF, b"FCompanionSerif", "TranslateSerif"),
+        (3, COMPANION_MONO, b"FCompanionMono", "TranslateMono"),
+    ];
+    let mut family_texts: [Vec<String>; 4] = std::array::from_fn(|_| Vec::new());
+    for page in &typeset {
+        for (output, ..) in page {
+            if let Some(output) = output {
+                for line in &output.lines {
+                    if line.font.is_empty() {
+                        let family = (line.family as usize).min(3);
+                        family_texts[family].push(line.text.clone());
+                    }
+                }
+            }
+        }
+    }
+    let mut companions: [Option<CompanionFace>; 4] = std::array::from_fn(|_| None);
+    for (family, data, resource, base_name) in companion_specs {
+        let texts = &family_texts[family as usize];
+        if texts.is_empty() {
+            continue;
+        }
+        let Ok(face) = FontRef::new(data) else {
+            continue;
+        };
+        let (font_id, remapper) = create_subset_font(
+            &mut document,
+            data,
+            texts.iter().map(String::as_str),
+            &face,
+            base_name,
+        )?;
+        companions[family as usize] = Some(CompanionFace {
+            font_id,
+            remapper,
+            font: face,
+            resource,
+        });
+    }
     let mut report = DualTranslateReport::default();
     let mut checks: Vec<OutputCheck> = Vec::new();
     for (page_index, page_out) in typeset.iter().enumerate() {
@@ -3427,15 +3767,45 @@ fn translate_dual_core(
                 // Per-LINE weight: the source line's face decides (headings
                 // and emphasised body lines inside a mixed paragraph keep
                 // their contrast; verbatim lines bypass this branch).
-                let use_bold = (*bold || line.bold) && bold_font_id.is_some();
-                let (font_name, remapper): (&[u8], &subsetter::GlyphRemapper) = if use_bold {
+                let want_bold = *bold || line.bold;
+                // Family companion: the source face's family selects the
+                // output face; a companion that cannot map this line's
+                // characters (CJK target text) falls back to the main face.
+                let family = (line.family as usize).min(3);
+                let mut face_index = 0usize;
+                if family != 0 {
+                    if let Some(companion) = companions.get(family).and_then(|face| face.as_ref())
+                    {
+                        let encodable = line.text.chars().all(|ch| {
+                            ch == ' ' || companion.font.charmap().map(ch).is_some()
+                        });
+                        if encodable {
+                            face_index = family;
+                        }
+                    }
+                }
+                let use_bold = want_bold && face_index == 0 && bold_font_id.is_some();
+                let (font_name, remapper, charmap_font): (
+                    &[u8],
+                    &subsetter::GlyphRemapper,
+                    &FontRef,
+                ) = if face_index != 0 {
+                    let companion = companions[face_index]
+                        .as_ref()
+                        .expect("selected companion face exists");
+                    (companion.resource, &companion.remapper, &companion.font)
+                } else if use_bold {
                     (
                         b"FOverlayBold",
                         remapper_bold.as_ref().expect("bold companion present"),
+                        &font,
                     )
                 } else {
-                    (b"FOverlay", &remapper)
+                    (b"FOverlay", &remapper, &font)
                 };
+                // A companion has no bold face: synthesise the weight with
+                // a fill+stroke render mode at the source line's size.
+                let synthetic_bold = want_bold && face_index != 0;
                 if let Some(clone_fonts) = &clone_fonts {
                     if !line.font.is_empty() {
                         // `line.font` is the base name; the resource key
@@ -3519,7 +3889,8 @@ fn translate_dual_core(
                             // goes through the run-level path with the
                             // advance fit below.
                             let mut replay = Vec::new();
-                            let replay_ok = !line.glyphs.is_empty()
+                            let replay_ok = line.rotation_deg == 0
+                                && !line.glyphs.is_empty()
                                 && push_original_glyphs(
                                     &mut replay,
                                     font_object,
@@ -3561,26 +3932,23 @@ fn translate_dual_core(
                                 None
                             };
                             if let Some((encoded_ops, natural_units)) = encoded {
-                                // Match the source run's advance: the
-                                // embedded face's glyph widths differ from
-                                // the PDF /Widths by a per-cent or two and
-                                // the drift accumulates into the word gaps
-                                // (extraction then glues or splits words).
+                                // Match the source run's advance exactly.
+                                // `advance_pt` is the width the source
+                                // actually painted, so it already carries
+                                // the run's text state: Tz horizontal
+                                // scaling, Tc/Tw tracking and word spacing,
+                                // plus the ~2 % /Widths-vs-font-program
+                                // drift.  Fitting to it continues that
+                                // state into the re-emission (a tracked or
+                                // condensed heading keeps its width; a
+                                // subscript token stays near 1.0).  The
+                                // glyph replay path above is exact per
+                                // glyph and does not need this fit.
                                 let natural_pt = natural_units / 1000.0 * line.size.max(0.1);
-                                // Only WORD-BEARING runs are stretched to the
-                                // source advance: that is where the ~2%
-                                // /Widths-vs-font-program discrepancy
-                                // accumulates into the inter-word gaps.  A
-                                // single token (a formula's subscript run)
-                                // stays at its natural advances — stretching
-                                // it spreads the glyphs instead of moving
-                                // them.
-                                let has_gap_text = line.text.chars().any(|ch| ch == ' ');
-                                let run_scale = if has_gap_text
-                                    && line.advance_pt > 0.5
+                                let run_scale = if line.advance_pt > 0.5
                                     && natural_pt > 0.5
                                 {
-                                    (line.advance_pt / natural_pt).clamp(0.9, 1.1)
+                                    (line.advance_pt / natural_pt).clamp(0.5, 2.5)
                                 } else {
                                     1.0
                                 };
@@ -3605,13 +3973,18 @@ fn translate_dual_core(
                                         Object::Real(line.size.max(0.1) as f32),
                                     ],
                                 ));
+                                let (tm_a, tm_b, tm_c, tm_d) = text_matrix_part(
+                                    line.hscale * run_scale,
+                                    0.0,
+                                    line.rotation_deg,
+                                );
                                 operations.push(Operation::new(
                                     "Tm",
                                     vec![
-                                        Object::Real((line.hscale * run_scale) as f32),
-                                        Object::Real(0.0),
-                                        Object::Real(0.0),
-                                        Object::Real(1.0),
+                                        Object::Real(tm_a as f32),
+                                        Object::Real(tm_b as f32),
+                                        Object::Real(tm_c as f32),
+                                        Object::Real(tm_d as f32),
                                         Object::Real(line.x as f32),
                                         Object::Real(line.y as f32),
                                     ],
@@ -3626,7 +3999,7 @@ fn translate_dual_core(
                 }
                 let mut bytes = Vec::new();
                 for ch in line.text.chars() {
-                    let old_gid = font.charmap().map(ch).unwrap_or(GlyphId::NOTDEF);
+                    let old_gid = charmap_font.charmap().map(ch).unwrap_or(GlyphId::NOTDEF);
                     // Never place notdef: GlyphRemapper maps old gid 0 to
                     // new gid 0, so an unmapped char passes every Some()
                     // check and paints a black box extracting as NUL (an
@@ -3653,26 +4026,47 @@ fn translate_dual_core(
                         ],
                     ));
                 }
+                if synthetic_bold {
+                    let [r, g, b] = line.fill_rgb;
+                    operations.push(Operation::new(
+                        "RG",
+                        vec![
+                            Object::Real(f32::from(r) / 255.0),
+                            Object::Real(f32::from(g) / 255.0),
+                            Object::Real(f32::from(b) / 255.0),
+                        ],
+                    ));
+                    operations.push(Operation::new(
+                        "w",
+                        vec![Object::Real((line.size * 0.03).max(0.08) as f32)],
+                    ));
+                }
                 operations.push(Operation::new("BT", vec![]));
                 operations.push(Operation::new(
                     "Tf",
                     vec![Object::Name(font_name.to_vec().into()), Object::Real(line.size.max(0.1) as f32)],
                 ));
+                if synthetic_bold {
+                    operations.push(Operation::new("Tr", vec![Object::Integer(2)]));
+                }
                 // Style continuation: the output font is upright, so an
                 // originally italic/oblique line gets the synthetic
-                // oblique shear in Tm `c` (the shear pivots on the
-                // baseline — `y` is unaffected at d=1).
+                // oblique shear; a rotated line rotates the whole matrix
+                // (shear and horizontal scale included) about its origin.
+                let shear = if line.italic {
+                    SYNTHETIC_ITALIC_SHEAR
+                } else {
+                    0.0
+                };
+                let (tm_a, tm_b, tm_c, tm_d) =
+                    text_matrix_part(line.hscale, shear, line.rotation_deg);
                 operations.push(Operation::new(
                     "Tm",
                     vec![
-                        Object::Real(line.hscale as f32),
-                        Object::Real(0.0),
-                        Object::Real(if line.italic {
-                            SYNTHETIC_ITALIC_SHEAR as f32
-                        } else {
-                            0.0
-                        }),
-                        Object::Real(1.0),
+                        Object::Real(tm_a as f32),
+                        Object::Real(tm_b as f32),
+                        Object::Real(tm_c as f32),
+                        Object::Real(tm_d as f32),
                         Object::Real(line.x as f32),
                         Object::Real(line.y as f32),
                     ],
@@ -3688,6 +4082,14 @@ fn translate_dual_core(
         let content = encode_operations(operations)?;
         append_content_stream(&mut document, clone_ids[page_index], &content)?;
         add_font_resource(&mut document, clone_ids[page_index], font_id)?;
+        for companion in companions.iter().flatten() {
+            add_named_font_resource(
+                &mut document,
+                clone_ids[page_index],
+                companion.resource,
+                companion.font_id,
+            )?;
+        }
         if let Some(bold_id) = bold_font_id {
             add_named_font_resource(
                 &mut document,
@@ -4753,6 +5155,7 @@ mod tests {
             span_text: String::new(),
             style_spans: Vec::new(),
             words: Vec::new(),
+            orientation_deg: 0,
             size_pt: 9.0,
         };
         let lines = vec![slot("first cell line", 100.0), slot("second line", 90.0)];
@@ -5287,5 +5690,76 @@ mod tests {
         // Both the outer and the nested form lost their text.
         let clone_text = page_text(&document, cloned.page_id);
         assert!(!clone_text.contains("Tj"));
+    }
+}
+
+#[cfg(test)]
+mod pdf_native_tests {
+    use super::*;
+
+    #[test]
+    fn rotation_matrix_reproduces_the_text_axis() {
+        // 0°: the unrotated [hscale, 0, shear, 1].
+        assert_eq!(text_matrix_part(1.0, 0.0, 0), (1.0, 0.0, 0.0, 1.0));
+        // 90° (bottom-to-top): text x-axis maps to page +y.
+        let (a, b, c, d) = text_matrix_part(1.0, 0.0, 90);
+        assert!(a.abs() < 1e-9 && (b - 1.0).abs() < 1e-9);
+        assert!((c + 1.0).abs() < 1e-9 && d.abs() < 1e-9);
+        // 180°: both axes flip.
+        let (a, b, c, d) = text_matrix_part(2.0, 0.0, 180);
+        assert!((a + 2.0).abs() < 1e-9 && b.abs() < 1e-9);
+        assert!(c.abs() < 1e-9 && (d + 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn rotated_line_length_projects_glyph_origins_on_the_axis() {
+        let m = 1_000_000.0_f64;
+        let glyph = |text: &str, x: f64, y: f64| torcular_layout::SourceGlyph {
+            text: text.into(),
+            x_pt: x,
+            y_pt: y,
+            advance_pt: 0.0,
+        };
+        let line = torcular_layout::SourceLine {
+            text: "abc".into(),
+            size_pt: 10.0,
+            orientation_deg: 90,
+            runs_typography: vec![torcular_layout::SourceRun {
+                text: "abc".into(),
+                x_pt: 30.0,
+                advance_pt: 0.0,
+                size_pt: 10.0,
+                baseline_pt: 100.0,
+                font: "Helvetica".into(),
+                glyphs: vec![
+                    glyph("a", 30.0, 100.0),
+                    glyph("b", 30.0, 110.0),
+                    glyph("c", 30.0, 120.0),
+                ],
+                fill_rgb: [0, 0, 0],
+            }],
+            ..Default::default()
+        };
+        let _ = m;
+        let length = rotated_line_length(&line, 90).expect("rotated length");
+        // Two glyph steps of 10 pt plus the 10 pt one-glyph step.
+        assert!((length - 30.0).abs() < 0.01, "length {length}");
+    }
+
+    #[test]
+    fn source_faces_select_their_companion_family() {
+        assert_eq!(font_family("ArialMT"), 1);
+        assert_eq!(font_family("GTARZZ+NimbusRomNo9L-Medi"), 2);
+        assert_eq!(font_family("OVQUHK+CourierNewPSMT"), 3);
+        assert_eq!(font_family("UnknownFace"), 0);
+    }
+
+    #[test]
+    fn open_url_tail_is_recognised_for_line_broken_urls() {
+        assert!(ends_in_open_url("URL: https:"));
+        assert!(ends_in_open_url("see https://www.sciencedirect.com/science/"));
+        assert!(!ends_in_open_url("a normal sentence."));
+        assert!(starts_url_continuation("//dx.doi.org/10.1"));
+        assert!(!starts_url_continuation(" Next sentence"));
     }
 }
