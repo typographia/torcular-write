@@ -844,6 +844,100 @@ pub fn typeset_cell(
     }
 }
 
+/// Strict cell mirror: the translated cell text is split across the cell's
+/// SOURCE line slots (proportional to each slot's character count) and every
+/// slot is emitted at its source x/baseline/size with width normalisation.
+/// The cell's internal line grid therefore reproduces the source exactly: a
+/// length-changing translation only changes a slot's horizontal scale, never
+/// the line count, the baselines or the cell's box.
+pub fn cell_slot_output(
+    font: &FontRef<'_>,
+    text: &str,
+    lines: &[torcular_layout::SourceLine],
+    options: &TypesetOptions,
+) -> TypesetOutput {
+    const HSCALE_MIN: f64 = 0.5;
+    const HSCALE_MAX: f64 = 2.5;
+    let mut widths = WidthCache::new(font);
+    let slots: Vec<&torcular_layout::SourceLine> = lines
+        .iter()
+        .filter(|line| !line.text.trim().is_empty())
+        .collect();
+    if slots.is_empty() || text.trim().is_empty() {
+        return TypesetOutput {
+            lines: Vec::new(),
+            scale: 1.0,
+            placed_lines: 0,
+            remainder_lines: Vec::new(),
+            overflow: false,
+        };
+    }
+    let source_chars: Vec<usize> = slots
+        .iter()
+        .map(|line| line.text.chars().count().max(1))
+        .collect();
+    let source_total: usize = source_chars.iter().sum();
+    let target_chars: Vec<char> = text.chars().collect();
+    let target_total = target_chars.len();
+    // Proportional slot boundaries; the saturation mock preserves lengths,
+    // so these land on the source's word breaks exactly.
+    let mut boundaries: Vec<usize> = Vec::with_capacity(slots.len() + 1);
+    boundaries.push(0);
+    let mut cumulative = 0usize;
+    for count in &source_chars {
+        cumulative += count;
+        let boundary = (target_total * cumulative + source_total / 2) / source_total.max(1);
+        boundaries.push(boundary.min(target_total).max(*boundaries.last().expect("non-empty")));
+    }
+    let mut out_lines: Vec<TypesetLine> = Vec::with_capacity(slots.len());
+    for (index, line) in slots.iter().enumerate() {
+        let start = boundaries[index];
+        let end = boundaries[index + 1];
+        if start >= end {
+            continue;
+        }
+        let piece: String = target_chars[start..end].iter().collect();
+        if piece.trim().is_empty() {
+            continue;
+        }
+        let mut size = line.size_pt.max(1.0);
+        let mut hscale = 1.0f64;
+        let width: f64 = piece.chars().map(|ch| widths.width(ch, size)).sum();
+        if width > 1.0 && line.width_pt > 1.0 {
+            let ratio = line.width_pt / width;
+            if ratio >= HSCALE_MIN {
+                hscale = ratio.min(HSCALE_MAX);
+            } else {
+                hscale = HSCALE_MIN;
+                size *= ratio / HSCALE_MIN;
+            }
+        }
+        out_lines.push(TypesetLine {
+            text: piece,
+            x: line.x_pt,
+            y: line.baseline_pt,
+            size,
+            hscale,
+            font: String::new(),
+            fill_rgb: line.fill_rgb,
+            italic: font_name_is_italic(&line.font),
+            bold: font_name_is_bold(&line.font),
+            advance_pt: 0.0,
+            glyphs: Vec::new(),
+            glyph_shift: 0.0,
+        });
+    }
+    let placed = out_lines.len();
+    let _ = options;
+    TypesetOutput {
+        lines: out_lines,
+        scale: 1.0,
+        placed_lines: placed,
+        remainder_lines: Vec::new(),
+        overflow: false,
+    }
+}
+
 /// Scale-fit search: 1.0 down by 0.05 to 0.6, then by 0.1 to the floor.
 /// Returns the wrapped lines at the first scale that fits the region height.
 pub fn typeset_paragraph(
@@ -1550,10 +1644,26 @@ fn line_anchored_output(
         // region width when the source width is unknown.  Size shrinks
         // when even the minimum horizontal scale would overflow — the
         // same cell/column-bleed protection the segment path uses.
+        // The source line's ink width is the normalisation target.  When the
+        // extractor's line box is degenerate, fall back to the span covered
+        // by the line's own runs before resorting to the region edge (a
+        // region-wide target would stretch a short label across the column).
+        let run_span = |line: &torcular_layout::SourceLine| -> Option<f64> {
+            let mut left = f64::INFINITY;
+            let mut right = f64::NEG_INFINITY;
+            for run in &line.runs_typography {
+                if run.text.trim().is_empty() {
+                    continue;
+                }
+                left = left.min(run.x_pt);
+                right = right.max(run.x_pt + run.advance_pt);
+            }
+            (right - left > 1.0).then_some(right - left)
+        };
         let target = if line.width_pt > 1.0 {
             line.width_pt
         } else {
-            (region_right_pt - line.x_pt).max(size)
+            run_span(line).unwrap_or_else(|| (region_right_pt - line.x_pt).max(size))
         };
         let mut hscale = 1.0;
         if width > 1.0 {
@@ -2241,34 +2351,43 @@ fn translate_dual_core(
                     true,
                 )
             } else if paragraph.cell {
-                // A cell paragraph is re-flowed as one unit; its dominant
-                // style (first source line) keeps the cell's colour and
-                // weight/slant instead of flattening it to black regular.
-                let cell_fill = paragraph_lines
-                    .first()
-                    .map(|line| line.fill_rgb)
-                    .unwrap_or([0, 0, 0]);
-                let cell_italic = paragraph_lines
-                    .first()
-                    .map(|line| font_name_is_italic(&line.font))
-                    .unwrap_or(false);
-                let cell_bold = paragraph_lines
-                    .first()
-                    .map(|line| font_name_is_bold(&line.font))
-                    .unwrap_or(false);
-                (
-                    typeset_cell(
-                        &font,
-                        &text,
-                        region_pt,
-                        paragraph.size_pt,
-                        options,
-                        cell_fill,
-                        cell_italic,
-                        cell_bold,
-                    ),
-                    false,
-                )
+                // STRICT cell mirror: the translated cell text fills the
+                // cell's source line slots at their own baselines, so the
+                // table's internal line grid is preserved (a re-wrap would
+                // invent a different line count).  typeset_cell remains the
+                // fallback for a cell without source lines.
+                if !paragraph_lines.is_empty() {
+                    (
+                        cell_slot_output(&font, &text, &paragraph_lines, options),
+                        false,
+                    )
+                } else {
+                    let cell_fill = paragraph_lines
+                        .first()
+                        .map(|line| line.fill_rgb)
+                        .unwrap_or([0, 0, 0]);
+                    let cell_italic = paragraph_lines
+                        .first()
+                        .map(|line| font_name_is_italic(&line.font))
+                        .unwrap_or(false);
+                    let cell_bold = paragraph_lines
+                        .first()
+                        .map(|line| font_name_is_bold(&line.font))
+                        .unwrap_or(false);
+                    (
+                        typeset_cell(
+                            &font,
+                            &text,
+                            region_pt,
+                            paragraph.size_pt,
+                            options,
+                            cell_fill,
+                            cell_italic,
+                            cell_bold,
+                        ),
+                        false,
+                    )
+                }
             } else {
                 (
                     typeset_paragraph(&font, &text, region_pt, paragraph.size_pt, options),
@@ -3902,6 +4021,48 @@ mod tests {
             shears.iter().any(|value| value.abs() < 1e-6),
             "the regular spans must stay upright: {shears:?}"
         );
+    }
+
+    #[test]
+    fn cell_text_fills_the_source_line_slots() {
+        use torcular_layout::doc_ir::SourceRun;
+        use torcular_layout::SourceLine;
+        let font_data =
+            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+        let font = FontRef::new(font_data).expect("font");
+        let slot = |text: &str, y: f64| SourceLine {
+            text: text.to_string(),
+            x_pt: 10.0,
+            baseline_pt: y,
+            width_pt: 40.0,
+            segments: Vec::new(),
+            fill_rgb: [0, 0, 0],
+            runs_typography: vec![SourceRun {
+                text: text.to_string(),
+                x_pt: 10.0,
+                advance_pt: 30.0,
+                size_pt: 9.0,
+                baseline_pt: y,
+                font: "Helvetica".into(),
+                glyphs: Vec::new(),
+                fill_rgb: [0, 0, 0],
+            }],
+            font: "Helvetica".into(),
+            span_text: String::new(),
+            style_spans: Vec::new(),
+            size_pt: 9.0,
+        };
+        let lines = vec![slot("first cell line", 100.0), slot("second line", 90.0)];
+        // 16 + 11 = 27 source characters; the translation keeps that count.
+        let translated = "AAAA cell lineXXXXXXX line";
+        let out = cell_slot_output(&font, translated, &lines, &TypesetOptions::default());
+        assert_eq!(out.lines.len(), 2, "one placed line per source slot");
+        assert_eq!(out.lines[0].y, 100.0);
+        assert_eq!(out.lines[1].y, 90.0);
+        assert_eq!(out.lines[0].x, 10.0);
+        let first_chars: usize = out.lines[0].text.chars().count();
+        assert_eq!(first_chars, 15, "slot share follows the source line lengths");
+        assert!(!out.overflow, "a slot mirror never spills to padding pages");
     }
 
     /// A 2x2 table with a multi-line cell, plus a hand-written cell grid:
