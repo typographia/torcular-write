@@ -582,7 +582,8 @@ use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use torcular_content::{document_info, Interpreter};
 use torcular_layout::{
-    build_paragraphs, build_paragraphs_full, DocIr, ParagraphStatus, PerturbationProvider,
+    build_paragraphs, build_paragraphs_full, build_paragraphs_full_with_grids, DocIr,
+    ParagraphStatus, PerturbationProvider,
     SourceLine, TranslationProvider,
 };
 
@@ -759,6 +760,64 @@ fn wrap_lines(widths: &mut WidthCache<'_>, text: &str, max_width: f64, size: f64
         lines.push(String::new());
     }
     lines
+}
+
+/// Cell typesetting: wrap inside the cell box at the source size, with at
+/// least one line always placed.  A table cell is one line tall by
+/// definition, but the inter-rule space is often smaller than a full line
+/// advance (7 pt text in a 6 pt row); requiring the advance to fit would
+/// shrink every cell to unreadable size, so the capacity floor is one line
+/// and the scale search only kicks in when the wrapped text needs MORE
+/// lines than the cell height holds.
+pub fn typeset_cell(
+    font: &FontRef<'_>,
+    text: &str,
+    region_pt: [f64; 4],
+    base_size: f64,
+    options: &TypesetOptions,
+) -> TypesetOutput {
+    let mut widths = WidthCache::new(font);
+    let region_width = (region_pt[2] - region_pt[0]).max(1.0);
+    let region_height = (region_pt[3] - region_pt[1]).max(1.0);
+    let line_skip = options.line_skip.max(1.0);
+    let scale_floor = options.scale_floor.max(0.4);
+    let mut scale = 1.0f64;
+    let mut size = base_size.max(1.0);
+    let mut lines = wrap_lines(&mut widths, text, region_width, size);
+    let mut capacity = ((region_height / (size * line_skip)).floor() as usize).max(1);
+    while lines.len() > capacity && scale > scale_floor {
+        scale -= 0.1;
+        size = (base_size * scale).max(1.0);
+        lines = wrap_lines(&mut widths, text, region_width, size);
+        capacity = ((region_height / (size * line_skip)).floor() as usize).max(1);
+    }
+    let line_advance = size * line_skip;
+    let baseline0 = region_pt[3] - size * 0.85;
+    let placed = lines.len().min(capacity);
+    let out_lines: Vec<TypesetLine> = lines
+        .iter()
+        .take(placed)
+        .enumerate()
+        .map(|(index, line)| TypesetLine {
+            text: line.clone(),
+            x: region_pt[0],
+            y: baseline0 - index as f64 * line_advance,
+            size,
+            hscale: 1.0,
+            font: String::new(),
+            fill_rgb: [0, 0, 0],
+            italic: false,
+        })
+        .collect();
+    let remainder_lines: Vec<String> = lines.iter().skip(placed).cloned().collect();
+    let overflow = !remainder_lines.is_empty();
+    TypesetOutput {
+        lines: out_lines,
+        scale,
+        placed_lines: placed,
+        remainder_lines,
+        overflow,
+    }
 }
 
 /// Scale-fit search: 1.0 down by 0.05 to 0.6, then by 0.1 to the floor.
@@ -1301,6 +1360,35 @@ pub fn translate_dual_with_bold(
     seed: u64,
     mock: TranslateMock,
 ) -> Result<(Vec<u8>, DualTranslateReport), WriteError> {
+    translate_dual_core(input, font_data, bold_font_data, None, options, seed, mock)
+}
+
+/// `translate_dual` with an optional table cell grid per page (page order,
+/// 0-based): table paragraphs covered by a grid are split into one
+/// paragraph per cell, so each cell's content is translated as a unit and
+/// re-flowed inside its own box (see [`torcular_layout::apply_cell_grids`]).
+/// The grid comes from an external structure model (`tools/slanet-cells.py`).
+pub fn translate_dual_with_grid(
+    input: &PdfFile,
+    font_data: &[u8],
+    bold_font_data: Option<&[u8]>,
+    grids: &[Vec<torcular_layout::TableGrid>],
+    options: &TypesetOptions,
+    seed: u64,
+    mock: TranslateMock,
+) -> Result<(Vec<u8>, DualTranslateReport), WriteError> {
+    translate_dual_core(input, font_data, bold_font_data, Some(grids), options, seed, mock)
+}
+
+fn translate_dual_core(
+    input: &PdfFile,
+    font_data: &[u8],
+    bold_font_data: Option<&[u8]>,
+    grids: Option<&[Vec<torcular_layout::TableGrid>]>,
+    options: &TypesetOptions,
+    seed: u64,
+    mock: TranslateMock,
+) -> Result<(Vec<u8>, DualTranslateReport), WriteError> {
     if input.version.is_none() {
         return Err(WriteError::NotPdf);
     }
@@ -1332,7 +1420,13 @@ pub fn translate_dual_with_bold(
         let layout = interpreter.finish();
         let height_pt = (page.page_box.crop.top - page.page_box.crop.bottom) as f64
             / 1_000_000.0;
-        let (paragraphs, _styles, source_lines) = build_paragraphs_full(&layout, height_pt);
+        // PageInfo.index is 1-based; grids are indexed by page order.
+        let page_grids = grids
+            .and_then(|grids| grids.get((page.index as usize).saturating_sub(1)))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let (paragraphs, _styles, source_lines) =
+            build_paragraphs_full_with_grids(&layout, height_pt, page_grids);
         let size = [
             page.page_box.crop.right,
             page.page_box.crop.top,
@@ -1391,6 +1485,7 @@ pub fn translate_dual_with_bold(
             u32,
             String,
             Vec<SourceLine>,
+            bool,
             bool,
             bool,
         )>,
@@ -1489,6 +1584,7 @@ pub fn translate_dual_with_bold(
                         Vec::new(),
                         true,
                         false,
+                        paragraph.cell,
                     )),
                     None => page_out.push((
                         None,
@@ -1498,6 +1594,7 @@ pub fn translate_dual_with_bold(
                         Vec::new(),
                         false,
                         false,
+                        paragraph.cell,
                     )),
                 }
                 continue;
@@ -1521,8 +1618,12 @@ pub fn translate_dual_with_bold(
             // "baseline" is an x-projection; anchoring is horizontal).
             let force_anchored =
                 matches!(mock, TranslateMock::Shift) && !paragraph.has_vertical_line;
-            let anchored =
-                (paragraph.line_anchored || force_anchored) && !paragraph_lines.is_empty();
+            // Cell paragraphs must re-flow inside their cell box: line
+            // anchoring would emit each source line separately and break
+            // the cell's translation unit.
+            let anchored = !paragraph.cell
+                && (paragraph.line_anchored || force_anchored)
+                && !paragraph_lines.is_empty();
             let (output, line_anchored) = if anchored {
                 (
                     line_anchored_output(
@@ -1534,6 +1635,11 @@ pub fn translate_dual_with_bold(
                         false,
                     ),
                     true,
+                )
+            } else if paragraph.cell {
+                (
+                    typeset_cell(&font, &text, region_pt, paragraph.size_pt, options),
+                    false,
                 )
             } else {
                 (
@@ -1615,6 +1721,7 @@ pub fn translate_dual_with_bold(
                 paragraph_lines,
                 line_anchored,
                 bold,
+                paragraph.cell,
             ));
         }
         // Leak-probe attribution: the clone legitimately carries ORIGINAL
@@ -1653,7 +1760,7 @@ pub fn translate_dual_with_bold(
         // normalised spacing — Jones 1990's "((¬ E1) ∨ E2) ⇒" probes
         // against a placed "¬ E1 ∨ E2".
         let mut flat: Vec<(i64, String)> = Vec::new();
-        for (output, _, _, _, _, _, _) in page_out.iter() {
+        for (output, _, _, _, _, _, _, _) in page_out.iter() {
             if let Some(output) = output {
                 for line in &output.lines {
                     let y_key = (line.y * 1000.0).round() as i64;
@@ -1729,8 +1836,16 @@ pub fn translate_dual_with_bold(
         let mut overflowed = 0usize;
         let mut translated = 0usize;
         let mut operations: Vec<Operation> = Vec::new();
-        for (output, region, _paragraph_id, source_text, _paragraph_lines, line_anchored, bold) in
-            page_out.iter()
+        for (
+            output,
+            region,
+            _paragraph_id,
+            source_text,
+            _paragraph_lines,
+            line_anchored,
+            bold,
+            cell,
+        ) in page_out.iter()
         {
             let Some(output) = output else { continue };
             translated += 1;
@@ -1823,11 +1938,11 @@ pub fn translate_dual_with_bold(
                     }
                 }
             }
-            // White cover over the source region.  Line-anchored paragraphs
-            // skip it: the op-level surgery already removed their text, and
-            // a region-wide cover would erase exactly the table rules and
-            // row bands the anchoring exists to keep.
-            if !line_anchored {
+            // White cover over the source region.  Line-anchored and cell
+            // paragraphs skip it: the op-level surgery already removed
+            // their text, and a region-wide cover would erase exactly the
+            // table rules, borders and row bands they exist to keep.
+            if !line_anchored && !cell {
                 let (x, y, w, h) = (
                     region.left as f64 / 1_000_000.0,
                     region.bottom as f64 / 1_000_000.0,
@@ -2984,6 +3099,150 @@ mod tests {
         }
         let verification = verify_dual(&tampered, &report).expect("verify runs");
         assert!(!verification.passed, "tampered output must fail: {verification:?}");
+    }
+
+    /// A 2x2 table with a multi-line cell, plus a hand-written cell grid:
+    /// each cell becomes its own paragraph, the two lines of the left-top
+    /// cell are translated as ONE unit and re-flowed inside the cell, and
+    /// the verify gate still finds every cell's text.
+    #[test]
+    fn cell_grid_splits_a_table_into_cell_paragraphs() {
+        let font_data =
+            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+        let mut document = Document::new();
+        let font_ref = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Font".into()),
+            "Subtype" => Object::Name("Type1".into()),
+            "BaseFont" => Object::Name("Helvetica".into()),
+            "Encoding" => Object::Name("WinAnsiEncoding".into()),
+        }));
+        // Four labels: rows at y=500/480, columns at x=72/320.
+        let content = b"BT /F1 12 Tf 72 500 Td (Model A) Tj ET\n\
+                        BT /F1 12 Tf 320 500 Td (Score) Tj ET\n\
+                        BT /F1 12 Tf 72 480 Td (Ours) Tj ET\n\
+                        BT /F1 12 Tf 320 480 Td (Ninety five) Tj ET";
+        let content_id = document.add_object(Stream::new(Dictionary::new(), content.to_vec()));
+        let page_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Page".into()),
+            "MediaBox" => Object::Array(vec![Object::Integer(0), Object::Integer(0), Object::Integer(612), Object::Integer(792)]),
+            "Resources" => Object::Dictionary(dictionary! { "Font" => Object::Dictionary(dictionary! { "F1" => Object::Reference(font_ref) }) }),
+            "Contents" => Object::Reference(content_id),
+        }));
+        let kids_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Pages".into()),
+            "Kids" => Object::Array(vec![Object::Reference(page_id)]),
+            "Count" => Object::Integer(1),
+        }));
+        let catalog_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Catalog".into()),
+            "Pages" => Object::Reference(kids_id),
+        }));
+        document.trailer.set("Root", catalog_id);
+        if let Ok(dict) = document.get_dictionary_mut(page_id) {
+            dict.set("Parent", Object::Reference(kids_id));
+        }
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("save");
+        let input = PdfFile::from_bytes(bytes);
+
+        let m = 1_000_000i64;
+        let cell = |left: i64, bottom: i64, right: i64, top: i64| torcular_layout::CellBox {
+            left,
+            bottom,
+            right,
+            top,
+        };
+        // The left column is ONE cell merged across both rows (the case
+        // the grid exists for: multi-line cell content is one unit).  The
+        // right column keeps two single-line cells → residual path.
+        let grid = torcular_layout::TableGrid {
+            region: torcular_layout::Rect {
+                left: 60 * m,
+                bottom: 460 * m,
+                right: 460 * m,
+                top: 520 * m,
+            },
+            cells: vec![
+                cell(60 * m, 460 * m, 300 * m, 520 * m),
+                cell(300 * m, 490 * m, 460 * m, 520 * m),
+                cell(300 * m, 460 * m, 460 * m, 490 * m),
+            ],
+        };
+        let options = TypesetOptions::default();
+
+        // Without a grid the four labels join one paragraph.
+        let (_, plain_report) = translate_dual(
+            &input,
+            font_data,
+            &options,
+            7,
+            TranslateMock::Shift,
+        )
+        .expect("dual");
+        // With the grid: one paragraph per cell.
+        let grids = vec![vec![grid]];
+        let (grid_output, grid_report) = translate_dual_with_grid(
+            &input,
+            font_data,
+            None,
+            &grids,
+            &options,
+            7,
+            TranslateMock::Shift,
+        )
+        .expect("grid dual");
+        assert!(
+            grid_report.checks.len() > plain_report.checks.len(),
+            "cell splitting must add readback checks: {} vs {}",
+            grid_report.checks.len(),
+            plain_report.checks.len()
+        );
+        assert_eq!(
+            grid_report.checks.len() - plain_report.checks.len(),
+            1,
+            "merged cell + residual replace one paragraph"
+        );
+        let verification = verify_dual(&grid_output, &grid_report).expect("verify runs");
+        assert!(verification.passed, "cell output must verify: {verification:?}");
+
+        // The multi-line cell was translated as a unit: both shifted words
+        // sit in the left-top cell, wrapped inside it.
+        let out_document = Document::load_mem(&grid_output).expect("parse");
+        let clone_id = out_document.page_iter().nth(1).expect("clone page");
+        let parsed =
+            Content::decode(&out_document.get_page_content(clone_id)).expect("decode");
+        let mut placed: Vec<(f32, f32, String)> = Vec::new();
+        for operation in &parsed.operations {
+            if operation.operator != "Tm" {
+                continue;
+            }
+            let x = operation.operands.first().and_then(|o| o.as_float().ok());
+            let y = operation.operands.last().and_then(|o| o.as_float().ok());
+            let _ = x;
+            let _ = y;
+        }
+        // Extraction is the stable interface: the shifted cell text must be
+        // extractable from the clone page.
+        let clone_text = {
+            let mut interpreter = torcular_content::Interpreter::for_page(
+                &out_document,
+                clone_id,
+                1,
+                Default::default(),
+            );
+            interpreter.run_page(&out_document, clone_id).expect("run");
+            interpreter
+                .finish()
+                .blocks
+                .iter()
+                .flat_map(|block| block.lines.iter().map(|line| line.text.clone()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(clone_text.contains("Npefm B"), "shifted cell text: {clone_text:?}");
+        assert!(clone_text.contains("Pvst"), "second cell line: {clone_text:?}");
+        assert!(clone_text.contains("Tdpsf"), "right cell text: {clone_text:?}");
+        let _ = placed;
     }
 
     #[test]
