@@ -1404,6 +1404,86 @@ fn font_name_is_math(name: &str) -> bool {
 /// check: equal-length input, and the reflow path answered with 92 clone
 /// lines for 215 source lines.
 
+/// The run that dominates a segment's ink (largest overlap with the
+/// segment box).  A table header cell can be raised above the extractor's
+/// line baseline, so the segment must follow its own run's
+/// baseline/size/style, not the line's.  A neighbour that merely starts
+/// at the segment's right edge must not win: the box includes a small
+/// tolerance.
+fn dominant_segment_run<'a>(
+    line: &'a torcular_layout::SourceLine,
+    left: f64,
+    right: f64,
+) -> Option<&'a torcular_layout::SourceRun> {
+    line.runs_typography
+        .iter()
+        .filter_map(|run| {
+            if run.text.trim().is_empty() {
+                return None;
+            }
+            let overlap =
+                (run.x_pt + run.advance_pt).min(right) - run.x_pt.max(left);
+            (overlap > 0.0).then_some((overlap, run))
+        })
+        .max_by(|a, b| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+        .map(|(_, run)| run)
+}
+
+fn baseline_of_run(line: &torcular_layout::SourceLine, run: &torcular_layout::SourceRun) -> f64 {
+    if run.baseline_pt > 0.0 {
+        run.baseline_pt
+    } else {
+        line.baseline_pt
+    }
+}
+
+/// Split a segment's source runs into baseline groups.  A table-header
+/// segment can contain a raised cell ("Close-Source") glued to a
+/// line-baseline cell ("Metrics") because the cell gap is below the
+/// segment threshold; translating it whole would drop the raised run onto
+/// the line baseline.  Each group is translated and placed on its own
+/// baseline.
+fn segment_run_groups<'a>(
+    line: &'a torcular_layout::SourceLine,
+    left: f64,
+    right: f64,
+) -> Vec<Vec<&'a torcular_layout::SourceRun>> {
+    let mut runs: Vec<&torcular_layout::SourceRun> = line
+        .runs_typography
+        .iter()
+        .filter(|run| !run.text.trim().is_empty())
+        .filter(|run| run.x_pt < right && run.x_pt + run.advance_pt > left)
+        .collect();
+    runs.sort_by(|a, b| {
+        a.x_pt
+            .partial_cmp(&b.x_pt)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let baseline = |run: &torcular_layout::SourceRun| {
+        if run.baseline_pt > 0.0 {
+            run.baseline_pt
+        } else {
+            line.baseline_pt
+        }
+    };
+    let mut groups: Vec<Vec<&torcular_layout::SourceRun>> = Vec::new();
+    for run in runs {
+        match groups.last_mut() {
+            Some(group)
+                if (baseline(group[0]) - baseline(run)).abs() <= 0.5
+                    && group.len() < 64 =>
+            {
+                group.push(run);
+            }
+            _ => groups.push(vec![run]),
+        }
+    }
+    groups
+}
+
 fn line_anchored_output(
     font: &FontRef<'_>,
     provider: &mut dyn torcular_layout::TranslationProvider,
@@ -1462,6 +1542,132 @@ fn line_anchored_output(
                 }
                 let mut size = line.size_pt.max(1.0);
                 let mut hscale = 1.0;
+                // The segment's own runs decide its baseline/size/style: a
+                // raised table-header cell must not drop onto the line
+                // baseline (it would collide with the sub-header row).
+                let dominant = dominant_segment_run(
+                    line,
+                    segment.x_pt - 0.5,
+                    segment.x_pt + segment.width_pt + 0.5,
+                );
+                let seg_y = dominant
+                    .map(|run| {
+                        if run.baseline_pt > 0.0
+                            && (run.baseline_pt - line.baseline_pt).abs()
+                                > (size * 0.15).max(0.5)
+                        {
+                            run.baseline_pt
+                        } else {
+                            line.baseline_pt
+                        }
+                    })
+                    .unwrap_or(line.baseline_pt);
+                if let Some(run) = dominant {
+                    if run.size_pt > 0.5 && (run.size_pt - size).abs() > size * 0.05 {
+                        size = run.size_pt;
+                    }
+                }
+                let seg_fill = dominant.map(|run| run.fill_rgb).unwrap_or(line.fill_rgb);
+                let seg_italic = dominant
+                    .map(|run| font_name_is_italic(&run.font))
+                    .unwrap_or_else(|| font_name_is_italic(&line.font));
+                let seg_bold = dominant
+                    .map(|run| font_name_is_bold(&run.font))
+                    .unwrap_or_else(|| font_name_is_bold(&line.font));
+                // A segment with several baselines is a merged cell pair:
+                // emit each baseline group as its own translated piece.
+                if !verbatim {
+                    let groups = segment_run_groups(
+                        line,
+                        segment.x_pt - 0.5,
+                        segment.x_pt + segment.width_pt + 0.5,
+                    );
+                    if groups.len() > 1 {
+                        for (group_index, group) in groups.iter().enumerate() {
+                            let mut group_text = String::new();
+                            let mut previous_end: Option<f64> = None;
+                            for run in group {
+                                if let Some(end) = previous_end {
+                                    let size = if run.size_pt > 0.5 { run.size_pt } else { size };
+                                    if run.x_pt - end >= size * 0.2
+                                        && !group_text.ends_with(char::is_whitespace)
+                                        && !run.text.starts_with(char::is_whitespace)
+                                    {
+                                        group_text.push(' ');
+                                    }
+                                }
+                                previous_end = Some(run.x_pt + run.advance_pt);
+                                group_text.push_str(&run.text);
+                            }
+                            if group_text.trim().is_empty() {
+                                continue;
+                            }
+                            let group_key = key ^ 0x9E37_79B9u32.wrapping_mul(
+                                group_index as u32 + 1,
+                            );
+                            let piece = translate_protected(provider, group_key, &group_text);
+                            let piece: String = piece
+                                .chars()
+                                .filter(|ch| {
+                                    *ch == ' ' || font.charmap().map(*ch).is_some()
+                                })
+                                .collect();
+                            if piece.trim().is_empty() {
+                                continue;
+                            }
+                            let group_dominant = group
+                                .iter()
+                                .max_by(|a, b| {
+                                    a.advance_pt
+                                        .partial_cmp(&b.advance_pt)
+                                        .unwrap_or(std::cmp::Ordering::Equal)
+                                })
+                                .copied()
+                                .unwrap_or(group[0]);
+                            let group_size = if group_dominant.size_pt > 0.5 {
+                                group_dominant.size_pt
+                            } else {
+                                size
+                            };
+                            let group_x = group[0].x_pt;
+                            let group_right = group
+                                .iter()
+                                .map(|run| run.x_pt + run.advance_pt)
+                                .fold(f64::NEG_INFINITY, f64::max);
+                            let group_width = (group_right - group_x).max(1.0);
+                            let mut group_hscale = 1.0;
+                            let mut group_size_used = group_size;
+                            let width: f64 = piece
+                                .chars()
+                                .map(|ch| widths.width(ch, group_size_used))
+                                .sum();
+                            if width > 1.0 {
+                                let ratio = group_width / width;
+                                if ratio >= HSCALE_MIN {
+                                    group_hscale = ratio.min(HSCALE_MAX);
+                                } else {
+                                    group_hscale = HSCALE_MIN;
+                                    group_size_used *= ratio / HSCALE_MIN;
+                                }
+                            }
+                            out_lines.push(TypesetLine {
+                                text: piece,
+                                x: group_x,
+                                y: baseline_of_run(line, group_dominant),
+                                size: group_size_used,
+                                hscale: group_hscale,
+                                font: String::new(),
+                                fill_rgb: group_dominant.fill_rgb,
+                                italic: font_name_is_italic(&group_dominant.font),
+                                bold: font_name_is_bold(&group_dominant.font),
+                                advance_pt: 0.0,
+                                glyphs: Vec::new(),
+                                glyph_shift: 0.0,
+                            });
+                        }
+                        continue;
+                    }
+                }
                 if verbatim {
                     // Per-run typography pieces: each piece carries the
                     // font that encodes it — weight, size and position all
@@ -1571,13 +1777,13 @@ fn line_anchored_output(
                 out_lines.push(TypesetLine {
                     text: translated,
                     x: segment.x_pt,
-                    y: line.baseline_pt,
+                    y: seg_y,
                     size,
                     hscale,
                     font: String::new(),
-                    fill_rgb: line.fill_rgb,
-                    italic: font_name_is_italic(&line.font),
-                    bold: font_name_is_bold(&line.font),
+                    fill_rgb: seg_fill,
+                    italic: seg_italic,
+                    bold: seg_bold,
                     advance_pt: 0.0,
                     glyphs: Vec::new(),
                     glyph_shift: 0.0,
@@ -1767,11 +1973,16 @@ fn line_anchored_output(
                     // A math word (a CMR8 superscript, a CMSY symbol) is
                     // not translated: replay its source glyphs in its own
                     // face at its own size, exactly like a math span.
+                    let word_y = if word.baseline_pt > 0.0 {
+                        word.baseline_pt
+                    } else {
+                        line.baseline_pt
+                    };
                     if run_is_math_font(&word.font, &word.text) && !word.glyphs.is_empty() {
                         out_lines.push(TypesetLine {
                             text: word.text.clone(),
                             x: word.x_pt,
-                            y: line.baseline_pt,
+                            y: word_y,
                             size,
                             hscale: 1.0,
                             font: word.font.clone(),
@@ -1793,7 +2004,7 @@ fn line_anchored_output(
                     out_lines.push(TypesetLine {
                         text: token.to_string(),
                         x: word.x_pt,
-                        y: line.baseline_pt,
+                        y: word_y,
                         size,
                         hscale,
                         // The token is translated prose: the output font
