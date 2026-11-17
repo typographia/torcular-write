@@ -521,6 +521,10 @@ pub struct TypesetLine {
     pub x: f64,
     pub y: f64,
     pub size: f64,
+    /// The SOURCE font's base name for verbatim lines (re-emitted in the
+    /// original typography — the clone's resources share the source
+    /// fonts).  Empty for translated lines, which use the output font.
+    pub font: String,
     /// Horizontal text-matrix scale (Tm `a`).  1.0 for re-flowed lines;
     /// line-anchored emission normalises the translated line to the
     /// source line's ink width, which keeps the line height at the
@@ -704,6 +708,7 @@ pub fn typeset_paragraph(
                     y: baseline0 - index as f64 * line_advance,
                     size,
                     hscale: 1.0,
+                    font: String::new(),
                 })
                 .collect();
             return TypesetOutput {
@@ -732,6 +737,7 @@ pub fn typeset_paragraph(
             y: baseline0 - index as f64 * line_advance,
             size,
             hscale: 1.0,
+            font: String::new(),
         })
         .collect();
     let remainder_lines = lines.iter().skip(capacity).cloned().collect();
@@ -768,6 +774,7 @@ fn line_anchored_output(
     paragraph_id: u32,
     lines: &[torcular_layout::SourceLine],
     region_right_pt: f64,
+    verbatim: bool,
 ) -> TypesetOutput {
     const HSCALE_MIN: f64 = 0.5;
     const HSCALE_MAX: f64 = 2.5;
@@ -787,27 +794,83 @@ fn line_anchored_output(
                 let key = paragraph_id
                     .wrapping_mul(256)
                     .wrapping_add(index as u32 * 16 + segment_index as u32 + 1);
-                let translated = provider.translate(key, &segment.text);
-                let translated: String = translated
-                    .chars()
-                    .filter(|ch| *ch == ' ' || font.charmap().map(*ch).is_some())
-                    .collect();
+                let mut translated = provider.translate(key, &segment.text);
+                // Verbatim lines keep EVERY character, and prefer per-run
+                // typography pieces whenever the output font cannot encode
+                // a run whole (the filter would drop those characters);
+                // otherwise the plain FOverlay emission that the whole
+                // corpus verified.
+                if !verbatim {
+                    translated = translated
+                        .chars()
+                        .filter(|ch| *ch == ' ' || font.charmap().map(*ch).is_some())
+                        .collect();
+                }
                 if translated.trim().is_empty() {
                     continue;
                 }
-                let size = line.size_pt.max(1.0);
+                let mut size = line.size_pt.max(1.0);
+                let mut hscale = 1.0;
+                if verbatim {
+                    if !line.runs_typography.is_empty() {
+                        for run in &line.runs_typography {
+                            if run.text.trim().is_empty() {
+                                continue;
+                            }
+                            let encodable = run
+                                .text
+                                .chars()
+                                .all(|ch| ch == ' ' || font.charmap().map(ch).is_some());
+                            let (text, font) = if encodable {
+                                (run.text.clone(), String::new())
+                            } else {
+                                (run.text.clone(), run.font.clone())
+                            };
+                            out_lines.push(TypesetLine {
+                                text,
+                                x: run.x_pt,
+                                y: line.baseline_pt,
+                                size,
+                                hscale,
+                                font,
+                            });
+                        }
+                    } else {
+                        out_lines.push(TypesetLine {
+                            text: translated,
+                            x: segment.x_pt,
+                            y: line.baseline_pt,
+                            size,
+                            hscale,
+                            font: line.font.clone(),
+                        });
+                    }
+                    continue;
+                }
                 let width: f64 = translated.chars().map(|ch| widths.width(ch, size)).sum();
-                let hscale = if width > 1.0 && segment.width_pt > 1.0 {
-                    (segment.width_pt / width).clamp(HSCALE_MIN, HSCALE_MAX)
-                } else {
-                    1.0
-                };
+                // Fit the segment inside ITS cell: horizontal scale first
+                // (line height stays at the source size); when even the
+                // minimum scale would overflow — a length-changing
+                // translation expanding past the cell — shrink the size by
+                // the remainder, so a long cell translation compresses
+                // within its own column instead of bleeding into the
+                // neighbour.
+                if width > 1.0 && segment.width_pt > 1.0 {
+                    let ratio = segment.width_pt / width;
+                    if ratio >= HSCALE_MIN {
+                        hscale = ratio.min(HSCALE_MAX);
+                    } else {
+                        hscale = HSCALE_MIN;
+                        size *= ratio / HSCALE_MIN;
+                    }
+                }
                 out_lines.push(TypesetLine {
                     text: translated,
                     x: segment.x_pt,
                     y: line.baseline_pt,
                     size,
                     hscale,
+                    font: line.font.clone(),
                 });
             }
             continue;
@@ -815,35 +878,83 @@ fn line_anchored_output(
         let key = paragraph_id
             .wrapping_mul(16)
             .wrapping_add(index as u32 + 1);
-        let translated = provider.translate(key, &line.text);
-        // Same output-font filter as the reflow path.
-        let translated: String = translated
-            .chars()
-            .filter(|ch| *ch == ' ' || font.charmap().map(*ch).is_some())
-            .collect();
+        let mut translated = provider.translate(key, &line.text);
+        if !verbatim {
+            translated = translated
+                .chars()
+                .filter(|ch| *ch == ' ' || font.charmap().map(*ch).is_some())
+                .collect();
+        }
         if translated.trim().is_empty() {
             continue;
         }
-        let size = line.size_pt.max(1.0);
+        let mut size = line.size_pt.max(1.0);
+        if verbatim {
+            // Per-run typography pieces when the output font cannot
+            // encode a run whole; otherwise the plain FOverlay emission
+            // the whole corpus verified.
+            if !line.runs_typography.is_empty() {
+                for run in &line.runs_typography {
+                    if run.text.trim().is_empty() {
+                        continue;
+                    }
+                    let encodable = run
+                        .text
+                        .chars()
+                        .all(|ch| ch == ' ' || font.charmap().map(ch).is_some());
+                    let (text, font) = if encodable {
+                        (run.text.clone(), String::new())
+                    } else {
+                        (run.text.clone(), run.font.clone())
+                    };
+                    out_lines.push(TypesetLine {
+                        text,
+                        x: run.x_pt,
+                        y: line.baseline_pt,
+                        size,
+                        hscale: 1.0,
+                        font,
+                    });
+                }
+            } else {
+                out_lines.push(TypesetLine {
+                    text: translated,
+                    x: line.x_pt,
+                    y: line.baseline_pt,
+                    size,
+                    hscale: 1.0,
+                    font: line.font.clone(),
+                });
+            }
+            continue;
+        }
         let width: f64 = translated.chars().map(|ch| widths.width(ch, size)).sum();
         // Normalise to the source line's ink width; fall back to the
-        // region width when the source width is unknown.
+        // region width when the source width is unknown.  Size shrinks
+        // when even the minimum horizontal scale would overflow — the
+        // same cell/column-bleed protection the segment path uses.
         let target = if line.width_pt > 1.0 {
             line.width_pt
         } else {
             (region_right_pt - line.x_pt).max(size)
         };
-        let hscale = if width > 1.0 {
-            (target / width).clamp(HSCALE_MIN, HSCALE_MAX)
-        } else {
-            1.0
-        };
+        let mut hscale = 1.0;
+        if width > 1.0 {
+            let ratio = target / width;
+            if ratio >= HSCALE_MIN {
+                hscale = ratio.min(HSCALE_MAX);
+            } else {
+                hscale = HSCALE_MIN;
+                size *= ratio / HSCALE_MIN;
+            }
+        }
         out_lines.push(TypesetLine {
             text: translated,
             x: line.x_pt,
             y: line.baseline_pt,
             size,
             hscale,
+            font: line.font.clone(),
         });
     }
     let placed = out_lines.len();
@@ -1150,6 +1261,7 @@ pub fn translate_dual(
                         paragraph.id,
                         &paragraph_lines,
                         region_pt[2],
+                        true,
                     ))
                 } else {
                     None
@@ -1218,6 +1330,7 @@ pub fn translate_dual(
                         paragraph.id,
                         &paragraph_lines,
                         region_pt[2],
+                        false,
                     ),
                     true,
                 )
@@ -1504,7 +1617,69 @@ pub fn translate_dual(
                 operations.push(Operation::new("f", vec![]));
                 operations.push(Operation::new("Q", vec![]));
             }
+            // Verbatim paragraphs re-emit in the ORIGINAL typography: the
+            // clone's resources share the source page's fonts, so
+            // untranslated lines render with their own glyphs and their
+            // own ToUnicode.  The output font cannot represent every
+            // source character (CJK headings, math alphabets) — the old
+            // all-FOverlay emission dropped those characters entirely.
+            let clone_fonts = if source_text.is_empty() {
+                Some(page_fonts(&document, clone_ids[page_index]))
+            } else {
+                None
+            };
             for line in &output.lines {
+                if let Some(clone_fonts) = &clone_fonts {
+                    if !line.font.is_empty() {
+                        // `line.font` is the base name; the resource key
+                        // may differ — resolve by base name (the padding
+                        // continuation pages use the same rule).
+                        let mut resource_name = line.font.as_bytes().to_vec();
+                        let mut font_object = clone_fonts.get(&resource_name);
+                        if font_object.is_none_or(|f| f.base_name.as_ref() != line.font.as_str()) {
+                            for (name, f) in clone_fonts.iter() {
+                                if f.base_name.as_ref() == line.font.as_str() {
+                                    resource_name = name.clone();
+                                    font_object = Some(f);
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(font_object) = font_object {
+                            if let Some(bytes) = font_object.encode_text(&line.text) {
+                                if !bytes.is_empty() {
+                                    operations.push(Operation::new("q", vec![]));
+                                    operations.push(Operation::new("BT", vec![]));
+                                    operations.push(Operation::new(
+                                        "Tf",
+                                        vec![
+                                            Object::Name(resource_name.into()),
+                                            Object::Real(line.size.max(0.1) as f32),
+                                        ],
+                                    ));
+                                    operations.push(Operation::new(
+                                        "Tm",
+                                        vec![
+                                            Object::Real(line.hscale as f32),
+                                            Object::Real(0.0),
+                                            Object::Real(0.0),
+                                            Object::Real(1.0),
+                                            Object::Real(line.x as f32),
+                                            Object::Real(line.y as f32),
+                                        ],
+                                    ));
+                                    operations.push(Operation::new(
+                                        "Tj",
+                                        vec![Object::String(bytes.into(), StringFormat::Hexadecimal)],
+                                    ));
+                                    operations.push(Operation::new("ET", vec![]));
+                                    operations.push(Operation::new("Q", vec![]));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut bytes = Vec::new();
                 for ch in line.text.chars() {
                     let old_gid = font.charmap().map(ch).unwrap_or(GlyphId::NOTDEF);
