@@ -1147,6 +1147,49 @@ fn font_name_is_bold(name: &str) -> bool {
     name.contains("bold") || name.contains("black") || name.contains("heavy")
 }
 
+/// The paragraph's source text with kept content removed (formula lines
+/// and inline-math spans): the text a translation provider actually
+/// translates, used for leak probes.
+fn probeable_source(lines: &[torcular_layout::SourceLine], fallback: &str) -> String {
+    if lines.is_empty() {
+        return fallback.to_string();
+    }
+    let mut out = String::new();
+    for line in lines {
+        let text = line.translation_text();
+        if line_is_formula(line) {
+            continue;
+        }
+        if !line
+            .style_spans
+            .iter()
+            .any(|span| font_name_is_math(&span.font))
+        {
+            out.push_str(text);
+            out.push(' ');
+            continue;
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let mut cursor = 0usize;
+        for span in &line.style_spans {
+            let start = (span.start as usize).min(chars.len());
+            let end = (span.end as usize).min(chars.len());
+            if start > cursor {
+                out.extend(chars[cursor..start].iter());
+            }
+            if !font_name_is_math(&span.font) && end > start {
+                out.extend(chars[start..end].iter());
+            }
+            cursor = end.max(cursor);
+        }
+        if cursor < chars.len() {
+            out.extend(chars[cursor..].iter());
+        }
+        out.push(' ');
+    }
+    out
+}
+
 /// Whether a source line is a formula (math-dominant): such lines are
 /// content, not prose, and are re-emitted verbatim even inside translated
 /// paragraphs.
@@ -2255,7 +2298,7 @@ fn translate_dual_core(
             region,
             _paragraph_id,
             source_text,
-            _paragraph_lines,
+            paragraph_lines,
             line_anchored,
             bold,
             cell,
@@ -2290,7 +2333,11 @@ fn translate_dual_core(
                 // perturbed translation reuses source words (shuffled), and
                 // citation placeholders are drawn verbatim, so short or
                 // placeholder-dominated paragraphs cannot discriminate.
-                let words: Vec<&str> = source_text.split_whitespace().collect();
+                // Inline MATH and formula lines are kept verbatim, so the
+                // probe must skip them: a source prefix spanning the
+                // translated/kept boundary can never appear contiguously.
+                let probe_source = probeable_source(&paragraph_lines, &source_text);
+                let words: Vec<&str> = probe_source.split_whitespace().collect();
                 let probe_prefix = sanitize_check_text(
                     &words.iter().take(5).cloned().collect::<Vec<_>>().join(" "),
                 );
