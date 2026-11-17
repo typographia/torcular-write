@@ -1796,6 +1796,10 @@ fn line_anchored_output(
                         y: line.baseline_pt,
                         size,
                         hscale,
+                        // The token is translated prose: the output font
+                        // carries it (the source subset face cannot map a
+                        // rewritten token; attempting it per word also
+                        // measured a 67 % runtime cost).
                         font: String::new(),
                         fill_rgb: word.fill_rgb,
                         italic: word.italic,
@@ -3011,6 +3015,17 @@ fn translate_dual_core(
                                 )
                             {
                                 operations.push(Operation::new("q", vec![]));
+                                if line.fill_rgb != [0, 0, 0] {
+                                    let [r, g, b] = line.fill_rgb;
+                                    operations.push(Operation::new(
+                                        "rg",
+                                        vec![
+                                            Object::Real(f32::from(r) / 255.0),
+                                            Object::Real(f32::from(g) / 255.0),
+                                            Object::Real(f32::from(b) / 255.0),
+                                        ],
+                                    ));
+                                }
                                 operations.push(Operation::new("BT", vec![]));
                                 operations.push(Operation::new(
                                     "Tf",
@@ -3055,6 +3070,17 @@ fn translate_dual_core(
                                 };
                                 show = encoded_ops;
                                 operations.push(Operation::new("q", vec![]));
+                                if line.fill_rgb != [0, 0, 0] {
+                                    let [r, g, b] = line.fill_rgb;
+                                    operations.push(Operation::new(
+                                        "rg",
+                                        vec![
+                                            Object::Real(f32::from(r) / 255.0),
+                                            Object::Real(f32::from(g) / 255.0),
+                                            Object::Real(f32::from(b) / 255.0),
+                                        ],
+                                    ));
+                                }
                                 operations.push(Operation::new("BT", vec![]));
                                 operations.push(Operation::new(
                                     "Tf",
