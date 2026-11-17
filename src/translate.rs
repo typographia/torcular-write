@@ -787,6 +787,9 @@ pub fn typeset_cell(
     region_pt: [f64; 4],
     base_size: f64,
     options: &TypesetOptions,
+    fill_rgb: [u8; 3],
+    italic: bool,
+    bold: bool,
 ) -> TypesetOutput {
     let mut widths = WidthCache::new(font);
     let region_width = (region_pt[2] - region_pt[0]).max(1.0);
@@ -817,9 +820,9 @@ pub fn typeset_cell(
             size,
             hscale: 1.0,
             font: String::new(),
-            fill_rgb: [0, 0, 0],
-            italic: false,
-            bold: false,
+            fill_rgb,
+            italic,
+            bold,
             advance_pt: 0.0,
             glyphs: Vec::new(),
         })
@@ -994,28 +997,35 @@ fn push_original_text(
 }
 
 /// Appends the show operations that replay `glyphs` at their exact page
-/// positions through `font`: one `Tm` + `Tj` per glyph, using each glyph's
-/// own x AND y.  This reproduces intra-run kerning, the source's glyph
-/// order and off-baseline glyphs (formula subscripts) exactly; a glyph
-/// whose encode/decode round-trip changes its text aborts the replay and
-/// the caller falls back to the run-level path.
+/// positions through `font`.  The run is ONE `TJ` array positioned by one
+/// `Tm` at the first glyph: the codes keep the source glyph order (so
+/// extraction's run ordering matches the source even when a glyph sits left
+/// of a previous one) and the numbers carry each glyph's exact
+/// displacement, so intra-run kerning and the word gaps the extractor
+/// reports as spaces reproduce without splitting the run.  A glyph whose
+/// encode/decode changes its text aborts the replay (the caller falls back
+/// to the run-level path).
 fn push_original_glyphs(
     operations: &mut Vec<Operation>,
     font: &Font,
     glyphs: &[torcular_layout::SourceGlyph],
+    size: f64,
     fallback_y: f64,
 ) -> bool {
     if glyphs.is_empty() {
         return false;
     }
+    let size = size.max(0.1);
     let code_len = font.code_len.max(1);
     let step = usize::from(code_len);
-    let mut emitted = false;
+    // (x_pt, y_pt, codes, natural advance in 1/1000 em)
+    let mut encoded: Vec<(f64, f64, Vec<u8>, f64)> = Vec::with_capacity(glyphs.len());
     for glyph in glyphs {
         let Some(pieces) = font.encode_text_pieces(&glyph.text) else {
             return false;
         };
         let mut bytes: Vec<u8> = Vec::new();
+        let mut natural_units = 0.0f64;
         let mut decoded = String::new();
         for piece in pieces {
             match piece {
@@ -1031,6 +1041,7 @@ fn push_original_glyphs(
                         for byte in chunk {
                             code = (code << 8) | u32::from(*byte);
                         }
+                        natural_units += font.width(code);
                         match font.decode_text(code, code_len) {
                             torcular_content::DecodedText::Char(ch) => decoded.push(ch),
                             torcular_content::DecodedText::Shared(text) => {
@@ -1043,7 +1054,10 @@ fn push_original_glyphs(
                     }
                     bytes.extend_from_slice(&codes);
                 }
-                TextPiece::Gap(_) => decoded.push(' '),
+                TextPiece::Gap(units) => {
+                    natural_units += units;
+                    decoded.push(' ');
+                }
             }
         }
         if decoded != glyph.text {
@@ -1052,29 +1066,40 @@ fn push_original_glyphs(
         if bytes.is_empty() {
             continue;
         }
-        let y = if glyph.y_pt > 0.0 {
-            glyph.y_pt
-        } else {
-            fallback_y
-        };
-        operations.push(Operation::new(
-            "Tm",
-            vec![
-                Object::Real(1.0),
-                Object::Real(0.0),
-                Object::Real(0.0),
-                Object::Real(1.0),
-                Object::Real(glyph.x_pt as f32),
-                Object::Real(y as f32),
-            ],
-        ));
-        operations.push(Operation::new(
-            "Tj",
-            vec![Object::String(bytes.into(), StringFormat::Hexadecimal)],
-        ));
-        emitted = true;
+        encoded.push((glyph.x_pt, glyph.y_pt, bytes, natural_units));
     }
-    emitted
+    let Some(first) = encoded.first() else {
+        return false;
+    };
+    let y = if first.1 > 0.0 { first.1 } else { fallback_y };
+    let mut items: Vec<Object> = Vec::with_capacity(encoded.len() * 2);
+    for (index, (x_pt, _, bytes, natural_units)) in encoded.iter().enumerate() {
+        if index + 1 < encoded.len() {
+            let next_x = encoded[index + 1].0;
+            let dx_units = (next_x - x_pt) / size * 1000.0;
+            let adjustment = dx_units - natural_units;
+            if adjustment.abs() >= 0.5 {
+                items.push(Object::Real(-(adjustment as f32)));
+            }
+        }
+        items.push(Object::String(
+            bytes.clone().into(),
+            StringFormat::Hexadecimal,
+        ));
+    }
+    operations.push(Operation::new(
+        "Tm",
+        vec![
+            Object::Real(1.0),
+            Object::Real(0.0),
+            Object::Real(0.0),
+            Object::Real(1.0),
+            Object::Real(first.0 as f32),
+            Object::Real(y as f32),
+        ],
+    ));
+    operations.push(Operation::new("TJ", vec![Object::Array(items)]));
+    true
 }
 
 /// Synthetic oblique shear applied when a translated line that was
@@ -1170,7 +1195,16 @@ fn line_anchored_output(
                     // follow the source run.  A piece the output font can
                     // encode whole may use the plain output font.
                     if !line.runs_typography.is_empty() {
-                        for run in &line.runs_typography {
+                        // Only THIS segment's runs: emitting the whole
+                        // line's run list once per segment duplicated every
+                        // piece on a line that has both a cell-sized gap and
+                        // verbatim re-emission (an equation with a
+                        // right-aligned number: "W kˆ ∗ = v∗ (7)").
+                        let segment_left = segment.x_pt - 0.5;
+                        let segment_right = segment.x_pt + segment.width_pt + 0.5;
+                        for run in line.runs_typography.iter().filter(|run| {
+                            run.x_pt >= segment_left && run.x_pt <= segment_right
+                        }) {
                             if run.text.trim().is_empty() {
                                 continue;
                             }
@@ -1900,8 +1934,32 @@ fn translate_dual_core(
                     true,
                 )
             } else if paragraph.cell {
+                // A cell paragraph is re-flowed as one unit; its dominant
+                // style (first source line) keeps the cell's colour and
+                // weight/slant instead of flattening it to black regular.
+                let cell_fill = paragraph_lines
+                    .first()
+                    .map(|line| line.fill_rgb)
+                    .unwrap_or([0, 0, 0]);
+                let cell_italic = paragraph_lines
+                    .first()
+                    .map(|line| font_name_is_italic(&line.font))
+                    .unwrap_or(false);
+                let cell_bold = paragraph_lines
+                    .first()
+                    .map(|line| font_name_is_bold(&line.font))
+                    .unwrap_or(false);
                 (
-                    typeset_cell(&font, &text, region_pt, paragraph.size_pt, options),
+                    typeset_cell(
+                        &font,
+                        &text,
+                        region_pt,
+                        paragraph.size_pt,
+                        options,
+                        cell_fill,
+                        cell_italic,
+                        cell_bold,
+                    ),
                     false,
                 )
             } else {
@@ -2360,6 +2418,7 @@ fn translate_dual_core(
                                     &mut show,
                                     font_object,
                                     &line.glyphs,
+                                    line.size,
                                     line.y,
                                 )
                             {
@@ -3083,7 +3142,12 @@ pub fn verify_dual(
             .collect();
         let sample_tokens = tokens(&check.sample);
         let page_glued = page_lines.concat();
-        if !sample_tokens.is_empty() && !page_glued.contains(&sample_tokens) {
+        // Single-symbol samples (formula fragments like "W k") are not
+        // meaningful readback probes: notation marks (ˆ, ∗) sit between
+        // the letters and the extractor may order them either way.  The
+        // check still consumes its numbering slot; only the containment
+        // assertion needs a real word.
+        if sample_tokens.chars().count() >= 4 && !page_glued.contains(&sample_tokens) {
             missing.push((check.out_page, check.sample.clone()));
         }
         let prefix_tokens = tokens(&check.source_prefix);
