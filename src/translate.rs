@@ -1263,11 +1263,7 @@ fn probeable_source(lines: &[torcular_layout::SourceLine], fallback: &str) -> St
         if line_is_formula(line) {
             continue;
         }
-        if !line
-            .style_spans
-            .iter()
-            .any(|span| font_name_is_math(&span.font))
-        {
+        if !line.style_spans.iter().any(|span| span_is_math(line, span)) {
             out.push_str(text);
             out.push(' ');
             continue;
@@ -1280,7 +1276,7 @@ fn probeable_source(lines: &[torcular_layout::SourceLine], fallback: &str) -> St
             if start > cursor {
                 out.extend(chars[cursor..start].iter());
             }
-            if !font_name_is_math(&span.font) && end > start {
+            if !span_is_math(line, span) && end > start {
                 out.extend(chars[start..end].iter());
             }
             cursor = end.max(cursor);
@@ -1346,10 +1342,41 @@ fn line_is_formula(line: &torcular_layout::SourceLine) -> bool {
     let math_chars: usize = line
         .style_spans
         .iter()
-        .filter(|span| font_name_is_math(&span.font))
+        .filter(|span| span_is_math(line, span))
         .map(|span| (span.end - span.start) as usize)
         .sum();
     math_chars * 5 >= chars * 3
+}
+
+/// Whether a style span is math content (see [`run_is_math_font`]).
+fn span_is_math(
+    line: &torcular_layout::SourceLine,
+    span: &torcular_layout::SourceStyleSpan,
+) -> bool {
+    let slice: String = line
+        .translation_text()
+        .chars()
+        .skip(span.start as usize)
+        .take((span.end - span.start) as usize)
+        .collect();
+    run_is_math_font(&span.font, &slice)
+}
+
+/// Whether a source RUN is math content.  Name fragments first; Computer
+/// Modern ROMAN (CMR) is the LaTeX PROSE family, so its runs only count as
+/// math when they carry no letters (superscript affiliation numbers like
+/// `1,2` are CMR8, body text is CMR10).
+fn run_is_math_font(name: &str, text: &str) -> bool {
+    if font_name_is_math(name) {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("cmr") {
+        let letters = text.chars().filter(|ch| ch.is_alphabetic()).count();
+        let visible = text.chars().filter(|ch| !ch.is_whitespace()).count();
+        return visible > 0 && letters == 0;
+    }
+    false
 }
 
 /// Math typeface name fragments (lowercase substring match), mirroring the
@@ -1407,7 +1434,7 @@ fn line_anchored_output(
         let inline_math = line
             .style_spans
             .iter()
-            .any(|span| font_name_is_math(&span.font));
+            .any(|span| span_is_math(line, span));
         // Only TRANSLATED prose bypasses its (spurious) segments: verbatim
         // formula lines keep the segment path, and table rows keep their
         // cell anchoring either way.
@@ -1477,7 +1504,8 @@ fn line_anchored_output(
                                 .text
                                 .chars()
                                 .all(|ch| ch == ' ' || font.charmap().map(ch).is_some());
-                            let keep_face = !encodable || font_name_is_math(&run.font);
+                            let keep_face =
+                                !encodable || run_is_math_font(&run.font, &run.text);
                             out_lines.push(TypesetLine {
                                 text: run.text.clone(),
                                 x: run.x_pt,
@@ -1593,7 +1621,7 @@ fn line_anchored_output(
                         .text
                         .chars()
                         .all(|ch| ch == ' ' || font.charmap().map(ch).is_some());
-                    let keep_face = !encodable || font_name_is_math(&run.font);
+                    let keep_face = !encodable || run_is_math_font(&run.font, &run.text);
                     out_lines.push(TypesetLine {
                         text: run.text.clone(),
                         x: run.x_pt,
@@ -1675,6 +1703,111 @@ fn line_anchored_output(
                 size *= ratio / HSCALE_MIN;
             }
         }
+        // WORD-SLOT MIRROR: a word-preserving translation (the saturation
+        // mock shifts tokens one-to-one) is placed word by word at the
+        // source word slots — each token starts at its source word's x and
+        // is width-normalised to that word's ink width.  Word starts and
+        // word widths therefore mirror the source instead of only the
+        // line's two ends.  Each word carries its own run's style (a
+        // superscript is CMR8 at 8 pt, a bold word keeps bold), and a math
+        // word replays its source glyphs.  A different token count, a word
+        // split across styles, or a style boundary inside a word keeps the
+        // line-level span/segment paths below.
+        if !verbatim && !line.words.is_empty() {
+            let tokens: Vec<&str> = translated.split_whitespace().collect();
+            // The source words and the span text must split identically,
+            // and every style-span boundary must fall on a word boundary;
+            // otherwise an intra-word style change would be flattened by
+            // the word placement below (the span path keeps it).
+            let tokens_match = tokens.len() == line.words.len()
+                && line
+                    .words
+                    .iter()
+                    .zip(source_text.split_whitespace())
+                    .all(|(word, token)| word.text == token)
+                && line.words.iter().all(|word| !word.mixed);
+            let boundaries: std::collections::BTreeSet<usize> = {
+                let mut set = std::collections::BTreeSet::new();
+                let chars: Vec<char> = source_text.chars().collect();
+                let mut index = 0usize;
+                while index < chars.len() {
+                    while index < chars.len() && chars[index].is_whitespace() {
+                        index += 1;
+                    }
+                    if index >= chars.len() {
+                        break;
+                    }
+                    set.insert(index);
+                    while index < chars.len() && !chars[index].is_whitespace() {
+                        index += 1;
+                    }
+                    set.insert(index);
+                }
+                set
+            };
+            let spans_aligned = line
+                .style_spans
+                .iter()
+                .all(|span| {
+                    boundaries.contains(&(span.start as usize))
+                        || span.start as usize >= source_text.chars().count()
+                });
+            let spans_aligned = spans_aligned
+                && line.style_spans.iter().all(|span| {
+                    boundaries.contains(&(span.end as usize))
+                        || span.end as usize >= source_text.chars().count()
+                });
+            if tokens_match && spans_aligned {
+                for (word, token) in line.words.iter().zip(tokens) {
+                    let size = if word.size_pt > 0.5 {
+                        word.size_pt
+                    } else {
+                        line.size_pt.max(1.0)
+                    };
+                    // A math word (a CMR8 superscript, a CMSY symbol) is
+                    // not translated: replay its source glyphs in its own
+                    // face at its own size, exactly like a math span.
+                    if run_is_math_font(&word.font, &word.text) && !word.glyphs.is_empty() {
+                        out_lines.push(TypesetLine {
+                            text: word.text.clone(),
+                            x: word.x_pt,
+                            y: line.baseline_pt,
+                            size,
+                            hscale: 1.0,
+                            font: word.font.clone(),
+                            fill_rgb: word.fill_rgb,
+                            italic: false,
+                            bold: false,
+                            advance_pt: 0.0,
+                            glyphs: word.glyphs.clone(),
+                            glyph_shift: 0.0,
+                        });
+                        continue;
+                    }
+                    let token_width: f64 =
+                        token.chars().map(|ch| widths.width(ch, size)).sum();
+                    let mut hscale = 1.0f64;
+                    if token_width > 0.5 && word.width_pt > 0.5 {
+                        hscale = (word.width_pt / token_width).clamp(0.5, 2.5);
+                    }
+                    out_lines.push(TypesetLine {
+                        text: token.to_string(),
+                        x: word.x_pt,
+                        y: line.baseline_pt,
+                        size,
+                        hscale,
+                        font: String::new(),
+                        fill_rgb: word.fill_rgb,
+                        italic: word.italic,
+                        bold: word.bold,
+                        advance_pt: 0.0,
+                        glyphs: Vec::new(),
+                        glyph_shift: 0.0,
+                    });
+                }
+                continue;
+            }
+        }
         // Inline style spans: emit the translated text as AS MANY pieces as
         // the source line had styles, each at its cumulative x with the
         // span's bold/italic flags.  Span indices scale by character count,
@@ -1696,6 +1829,7 @@ fn line_anchored_output(
                 bool,
                 [u8; 3],
                 String,
+                f64,
                 Vec<torcular_layout::SourceGlyph>,
             );
             // Complete partition of the translated text.  Gaps are translated
@@ -1717,6 +1851,7 @@ fn line_anchored_output(
                         false,
                         line.fill_rgb,
                         String::new(),
+                        0.0,
                         Vec::new(),
                     ));
                     pieces.push((
@@ -1728,6 +1863,7 @@ fn line_anchored_output(
                         style.5,
                         style.6,
                         String::new(),
+                        0.0,
                         Vec::new(),
                     ));
                 }
@@ -1741,6 +1877,7 @@ fn line_anchored_output(
                         span.italic,
                         span.fill_rgb,
                         span.font.clone(),
+                        span.size_pt,
                         span.glyphs.clone(),
                     ));
                 }
@@ -1756,6 +1893,7 @@ fn line_anchored_output(
                     false,
                     line.fill_rgb,
                     String::new(),
+                    0.0,
                     Vec::new(),
                 ));
                 pieces.push((
@@ -1767,6 +1905,7 @@ fn line_anchored_output(
                     style.5,
                     style.6,
                     String::new(),
+                    0.0,
                     Vec::new(),
                 ));
             }
@@ -1781,10 +1920,16 @@ fn line_anchored_output(
                 italic,
                 fill_rgb,
                 span_font,
+                span_size_pt,
                 span_glyphs,
             ) in pieces
             {
-                let math = font_name_is_math(&span_font);
+                let orig_slice: String = source_chars
+                    .iter()
+                    .skip(orig_start as usize)
+                    .take((orig_end - orig_start) as usize)
+                    .collect();
+                let math = run_is_math_font(&span_font, &orig_slice);
                 // Inline MATH is CONTENT, not prose: it keeps its source
                 // characters (a formula's `f` must not become a shifted
                 // letter) and its own face.
@@ -1816,6 +1961,10 @@ fn line_anchored_output(
                 // comes from the source glyphs and the whole-line hscale does
                 // NOT apply — scaling a sized delimiter is what made an
                 // inline `}` 11.5 pt wide.
+                // A superscript span is set at the RUN's size, not the
+                // line's (author affiliations are 8 pt digits on an 12 pt
+                // line).
+                let span_size = if span_size_pt > 0.5 { span_size_pt } else { size };
                 let mut span_hscale = hscale;
                 let mut span_width = piece_width * hscale;
                 let (glyphs, glyph_shift) = if math && !span_glyphs.is_empty() {
@@ -1823,7 +1972,16 @@ fn line_anchored_output(
                     let last = span_glyphs.last().expect("non-empty");
                     span_width = (last.x_pt + last.advance_pt) - first_x;
                     span_hscale = 1.0;
-                    (span_glyphs, x - first_x)
+                    // A length-preserving translation before the span means
+                    // its source x is still the exact anchor (the span is
+                    // untranslated content); otherwise follow the flowing
+                    // prefix.
+                    let shift = if start == orig_start as usize {
+                        0.0
+                    } else {
+                        x - first_x
+                    };
+                    (span_glyphs, shift)
                 } else {
                     (Vec::new(), 0.0)
                 };
@@ -1831,7 +1989,7 @@ fn line_anchored_output(
                     text: piece,
                     x,
                     y: line.baseline_pt,
-                    size,
+                    size: span_size,
                     hscale: span_hscale,
                     font: if math { span_font } else { String::new() },
                     fill_rgb,
@@ -4050,6 +4208,7 @@ mod tests {
             font: "Helvetica".into(),
             span_text: String::new(),
             style_spans: Vec::new(),
+            words: Vec::new(),
             size_pt: 9.0,
         };
         let lines = vec![slot("first cell line", 100.0), slot("second line", 90.0)];
