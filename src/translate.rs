@@ -629,6 +629,14 @@ pub struct TypesetLine {
     /// an oblique text-matrix shear; verbatim lines keep their own face and
     /// ignore this flag.
     pub italic: bool,
+    /// The source line's face is bold (style continuation): emission in the
+    /// output font picks the bold companion subset instead.
+    pub bold: bool,
+    /// The SOURCE run's total advance, in points (verbatim runs only).  The
+    /// writer scales the run horizontally so its encoded text occupies
+    /// exactly this width — the embedded face's advances can differ ~2%
+    /// from the PDF /Widths, and the drift accumulates into word gaps.
+    pub advance_pt: f64,
 }
 
 /// The verdict of the scale search for one paragraph.
@@ -807,6 +815,8 @@ pub fn typeset_cell(
             font: String::new(),
             fill_rgb: [0, 0, 0],
             italic: false,
+            bold: false,
+            advance_pt: 0.0,
         })
         .collect();
     let remainder_lines: Vec<String> = lines.iter().skip(placed).cloned().collect();
@@ -868,6 +878,8 @@ pub fn typeset_paragraph(
                     font: String::new(),
                     fill_rgb: [0, 0, 0],
                     italic: false,
+            bold: false,
+            advance_pt: 0.0,
                 })
                 .collect();
             return TypesetOutput {
@@ -899,6 +911,8 @@ pub fn typeset_paragraph(
             font: String::new(),
             fill_rgb: [0, 0, 0],
             italic: false,
+            bold: false,
+            advance_pt: 0.0,
         })
         .collect();
     let remainder_lines = lines.iter().skip(capacity).cloned().collect();
@@ -926,37 +940,50 @@ impl torcular_layout::TranslationProvider for IdentityProvider {
 /// whitespace character and the advance is expressed numerically).  Returns
 /// false when the font cannot represent the text at all; the caller then
 /// falls back to the substitute font.
-fn push_original_text(operations: &mut Vec<Operation>, font: &Font, text: &str) -> bool {
-    let Some(pieces) = font.encode_text_pieces(text) else {
-        return false;
-    };
+/// Returns `(operations, natural advance in 1/1000 em)`.
+fn push_original_text(
+    operations: &mut Vec<Operation>,
+    font: &Font,
+    text: &str,
+) -> Option<(Vec<Operation>, f64)> {
+    let pieces = font.encode_text_pieces(text)?;
+    let code_len = usize::from(font.code_len.max(1));
     let mut items: Vec<Object> = Vec::with_capacity(pieces.len());
     let mut has_gap = false;
+    let mut natural_units = 0.0f64;
     for piece in pieces {
         match piece {
             TextPiece::Codes(bytes) => {
-                if !bytes.is_empty() {
-                    items.push(Object::String(bytes.into(), StringFormat::Hexadecimal));
+                if bytes.is_empty() {
+                    continue;
                 }
+                if bytes.len() % code_len == 0 {
+                    for chunk in bytes.chunks(code_len) {
+                        let mut code = 0u32;
+                        for byte in chunk {
+                            code = (code << 8) | u32::from(*byte);
+                        }
+                        natural_units += font.width(code);
+                    }
+                }
+                items.push(Object::String(bytes.into(), StringFormat::Hexadecimal));
             }
             TextPiece::Gap(units) => {
                 has_gap = true;
+                natural_units += units;
                 // A TJ number t displaces the next glyph by -t/1000 em.
                 items.push(Object::Real(-(units as f32)));
             }
         }
     }
+    let mut operations_out: Vec<Operation> = Vec::with_capacity(1);
     match items.len() {
-        0 => false,
-        1 if !has_gap => {
-            operations.push(Operation::new("Tj", items));
-            true
-        }
-        _ => {
-            operations.push(Operation::new("TJ", vec![Object::Array(items)]));
-            true
-        }
+        0 => return None,
+        1 if !has_gap => operations_out.push(Operation::new("Tj", items)),
+        _ => operations_out.push(Operation::new("TJ", vec![Object::Array(items)])),
     }
+    let _ = operations;
+    Some((operations_out, natural_units))
 }
 
 /// Synthetic oblique shear applied when a translated line that was
@@ -971,6 +998,28 @@ const SYNTHETIC_ITALIC_SHEAR: f64 = 0.2126;
 fn font_name_is_italic(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     name.contains("italic") || name.contains("oblique") || name.contains("ital")
+}
+
+/// Whether a source font's base name marks a bold face.
+fn font_name_is_bold(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("bold") || name.contains("black") || name.contains("heavy")
+}
+
+/// Math typeface name fragments (lowercase substring match), mirroring the
+/// layout's formula detector: these faces carry formula content, so their
+/// runs keep the ORIGINAL font and replay per-glyph positions.
+fn font_name_is_math(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    // NOTE: no "texgyre"/"latinmodern" here — TeX Gyre Termes/Latin Modern
+    // Roman are ORDINARY prose faces; their math siblings contain "math"
+    // and match through that fragment instead.
+    [
+        "cmmi", "cmsy", "cmex", "cmr?no", "math", "mtmi", "mtsy", "mtex", "mjx",
+        "stix", "xits", "msam", "msbm", "euler", "asana", "mathematica",
+    ]
+    .iter()
+    .any(|fragment| name.contains(fragment))
 }
 
 /// Line-anchored emission: each source line is translated on its own and
@@ -1034,25 +1083,49 @@ fn line_anchored_output(
                             if run.text.trim().is_empty() {
                                 continue;
                             }
+                            // Verbatim re-emission keeps the run's own SIZE
+                            // and BASELINE (a formula's sub-/superscripts are
+                            // separate runs); the FACE: math faces stay
+                            // original (glyph-level kerning replays exactly),
+                            // other encodable runs use the output font — its
+                            // natural advances are what the extractor's
+                            // synthetic-space heuristic expects, while a
+                            // drifting original advance glues words together.
+                            // Every run keeps its own baseline/size when it
+                            // differs MATERIALLY: a formula's subscripts are
+                            // often set in the BODY face at a smaller size
+                            // and lower baseline (ArialMT 6 pt), and
+                            // flattening them moves the glyphs into the
+                            // main line.
+                            let run_shifted = run.baseline_pt > 0.0
+                                && (run.baseline_pt - line.baseline_pt).abs()
+                                    > (size * 0.15).max(0.5);
+                            let run_sized = run.size_pt > 0.0
+                                && (run.size_pt - size).abs() > size * 0.05;
                             let encodable = run
                                 .text
                                 .chars()
                                 .all(|ch| ch == ' ' || font.charmap().map(ch).is_some());
-                            let (text, font) = if encodable {
-                                (run.text.clone(), String::new())
-                            } else {
-                                (run.text.clone(), run.font.clone())
-                            };
-                            let italic = font_name_is_italic(&run.font);
+                            let keep_face = !encodable || font_name_is_math(&run.font);
                             out_lines.push(TypesetLine {
-                                text,
+                                text: run.text.clone(),
                                 x: run.x_pt,
-                                y: line.baseline_pt,
-                                size,
-                                hscale,
-                                font,
+                                y: if run_shifted {
+                                    run.baseline_pt
+                                } else {
+                                    line.baseline_pt
+                                },
+                                size: if run_sized { run.size_pt } else { size },
+                                hscale: 1.0,
+                                font: if keep_face {
+                                    run.font.clone()
+                                } else {
+                                    String::new()
+                                },
                                 fill_rgb: line.fill_rgb,
-                                italic,
+                                italic: font_name_is_italic(&run.font),
+                                bold: font_name_is_bold(&run.font),
+                                advance_pt: run.advance_pt,
                             });
                         }
                     } else {
@@ -1065,6 +1138,8 @@ fn line_anchored_output(
                             font: line.font.clone(),
                             fill_rgb: line.fill_rgb,
                             italic: font_name_is_italic(&line.font),
+                            bold: font_name_is_bold(&line.font),
+                            advance_pt: 0.0,
                         });
                     }
                     continue;
@@ -1095,6 +1170,8 @@ fn line_anchored_output(
                     font: String::new(),
                     fill_rgb: line.fill_rgb,
                     italic: font_name_is_italic(&line.font),
+                    bold: font_name_is_bold(&line.font),
+                    advance_pt: 0.0,
                 });
             }
             continue;
@@ -1121,25 +1198,35 @@ fn line_anchored_output(
                     if run.text.trim().is_empty() {
                         continue;
                     }
+                    let run_shifted = run.baseline_pt > 0.0
+                        && (run.baseline_pt - line.baseline_pt).abs()
+                            > (size * 0.15).max(0.5);
+                    let run_sized = run.size_pt > 0.0
+                        && (run.size_pt - size).abs() > size * 0.05;
                     let encodable = run
                         .text
                         .chars()
                         .all(|ch| ch == ' ' || font.charmap().map(ch).is_some());
-                    let (text, font) = if encodable {
-                        (run.text.clone(), String::new())
-                    } else {
-                        (run.text.clone(), run.font.clone())
-                    };
-                    let italic = font_name_is_italic(&run.font);
+                    let keep_face = !encodable || font_name_is_math(&run.font);
                     out_lines.push(TypesetLine {
-                        text,
+                        text: run.text.clone(),
                         x: run.x_pt,
-                        y: line.baseline_pt,
-                        size,
+                        y: if run_shifted {
+                            run.baseline_pt
+                        } else {
+                            line.baseline_pt
+                        },
+                        size: if run_sized { run.size_pt } else { size },
                         hscale: 1.0,
-                        font,
+                        font: if keep_face {
+                            run.font.clone()
+                        } else {
+                            String::new()
+                        },
                         fill_rgb: line.fill_rgb,
-                        italic,
+                        italic: font_name_is_italic(&run.font),
+                        bold: font_name_is_bold(&run.font),
+                        advance_pt: run.advance_pt,
                     });
                 }
             } else {
@@ -1152,6 +1239,8 @@ fn line_anchored_output(
                     font: line.font.clone(),
                     fill_rgb: line.fill_rgb,
                     italic: font_name_is_italic(&line.font),
+                    bold: font_name_is_bold(&line.font),
+                    advance_pt: 0.0,
                 });
             }
             continue;
@@ -1185,6 +1274,8 @@ fn line_anchored_output(
             font: String::new(),
             fill_rgb: line.fill_rgb,
             italic: font_name_is_italic(&line.font),
+            bold: font_name_is_bold(&line.font),
+            advance_pt: 0.0,
         });
     }
     let placed = out_lines.len();
@@ -1759,29 +1850,30 @@ fn translate_dual_core(
         // the placed line spells differently once the extractor has
         // normalised spacing — Jones 1990's "((¬ E1) ∨ E2) ⇒" probes
         // against a placed "¬ E1 ∨ E2".
-        let mut flat: Vec<(i64, String)> = Vec::new();
+        // Attribute placed text per VISUAL ROW.  Runs now keep their own
+        // baselines (formula sub/superscripts, table subscripts), so a row's
+        // pieces can differ by fractions of a point: cluster on a tolerance
+        // instead of demanding an exact key.
+        let row_tolerance = 0.7;
+        let mut flat: Vec<(f64, String)> = Vec::new();
         for (output, _, _, _, _, _, _, _) in page_out.iter() {
             if let Some(output) = output {
                 for line in &output.lines {
-                    let y_key = (line.y * 1000.0).round() as i64;
-                    match flat.last_mut() {
-                        Some((row_y, row_text)) if *row_y == y_key => {
-                            row_text.push_str(&line.text);
-                        }
-                        _ => flat.push((y_key, line.text.clone())),
-                    }
+                    flat.push((line.y, line.text.clone()));
                 }
             }
         }
-        flat.sort_by_key(|(y, _)| *y);
+        flat.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         let mut rows: Vec<String> = Vec::new();
-        let mut current_y: Option<i64> = None;
-        for (y_key, text) in flat {
+        let mut current_y: Option<f64> = None;
+        for (y, text) in flat {
             match (current_y, rows.last_mut()) {
-                (Some(previous), Some(row)) if previous == y_key => row.push_str(&text),
+                (Some(previous), Some(row)) if (y - previous).abs() <= row_tolerance => {
+                    row.push_str(&text);
+                }
                 _ => rows.push(text),
             }
-            current_y = Some(y_key);
+            current_y = Some(y);
         }
         let placed_tokens: Vec<String> = rows
             .into_iter()
@@ -1878,7 +1970,13 @@ fn translate_dual_core(
                     .chars()
                     .filter(|ch| ch.is_alphanumeric())
                     .collect();
+                // Discriminating probes need LETTERS: an overlay artifact's
+                // numeric labels ("105 Mean: -0.0000") appear verbatim from
+                // a ghost layer, and digits alone cannot distinguish a real
+                // untranslated leak from that legitimate original.
+                let probe_letters = probe_prefix.chars().filter(|ch| ch.is_alphabetic()).count();
                 let skip_leak = probe_tokens.len() < 8
+                    || probe_letters < 8
                     || page_placed_original[page_index]
                         .iter()
                         .any(|line| line.contains(&probe_tokens));
@@ -1986,8 +2084,12 @@ fn translate_dual_core(
             } else {
                 Vec::new()
             };
-            let (font_name, remapper): (&[u8], &subsetter::GlyphRemapper) =
-                if *bold && bold_font_id.is_some() {
+            for line in &output.lines {
+                // Per-LINE weight: the source line's face decides (headings
+                // and emphasised body lines inside a mixed paragraph keep
+                // their contrast; verbatim lines bypass this branch).
+                let use_bold = (*bold || line.bold) && bold_font_id.is_some();
+                let (font_name, remapper): (&[u8], &subsetter::GlyphRemapper) = if use_bold {
                     (
                         b"FOverlayBold",
                         remapper_bold.as_ref().expect("bold companion present"),
@@ -1995,7 +2097,6 @@ fn translate_dual_core(
                 } else {
                     (b"FOverlay", &remapper)
                 };
-            for line in &output.lines {
                 if let Some(clone_fonts) = &clone_fonts {
                     if !line.font.is_empty() {
                         // `line.font` is the base name; the resource key
@@ -2067,7 +2168,41 @@ fn translate_dual_core(
                         }
                         if let Some(font_object) = font_object {
                             let mut show = Vec::new();
-                            if push_original_text(&mut show, font_object, &line.text) {
+                            // The original face is used only when its
+                            // encode/decode ladder round-trips (a lossy
+                            // encoding would change the readback text); the
+                            // run's size/baseline already came from the
+                            // source run either way.
+                            let encoded = if font_object.encodes_text_faithfully(&line.text) {
+                                push_original_text(&mut show, font_object, &line.text)
+                            } else {
+                                None
+                            };
+                            if let Some((encoded_ops, natural_units)) = encoded {
+                                // Match the source run's advance: the
+                                // embedded face's glyph widths differ from
+                                // the PDF /Widths by a per-cent or two and
+                                // the drift accumulates into the word gaps
+                                // (extraction then glues or splits words).
+                                let natural_pt = natural_units / 1000.0 * line.size.max(0.1);
+                                // Only WORD-BEARING runs are stretched to the
+                                // source advance: that is where the ~2%
+                                // /Widths-vs-font-program discrepancy
+                                // accumulates into the inter-word gaps.  A
+                                // single token (a formula's subscript run)
+                                // stays at its natural advances — stretching
+                                // it spreads the glyphs instead of moving
+                                // them.
+                                let has_gap_text = line.text.chars().any(|ch| ch == ' ');
+                                let run_scale = if has_gap_text
+                                    && line.advance_pt > 0.5
+                                    && natural_pt > 0.5
+                                {
+                                    (line.advance_pt / natural_pt).clamp(0.5, 2.5)
+                                } else {
+                                    1.0
+                                };
+                                show = encoded_ops;
                                 operations.push(Operation::new("q", vec![]));
                                 operations.push(Operation::new("BT", vec![]));
                                 operations.push(Operation::new(
@@ -2080,7 +2215,7 @@ fn translate_dual_core(
                                 operations.push(Operation::new(
                                     "Tm",
                                     vec![
-                                        Object::Real(line.hscale as f32),
+                                        Object::Real((line.hscale * run_scale) as f32),
                                         Object::Real(0.0),
                                         Object::Real(0.0),
                                         Object::Real(1.0),
@@ -2317,10 +2452,21 @@ fn translate_dual_core(
                 // cannot encode again is dropped (it could not render on
                 // the source page either).  Whitespace without a code
                 // becomes a TJ advance.
-                let mut show = Vec::new();
-                if !push_original_text(&mut show, font_object, &line.text) {
+                if !font_object.encodes_text_faithfully(&line.text) {
                     continue;
                 }
+                let Some((encoded_ops, natural_units)) =
+                    push_original_text(&mut Vec::new(), font_object, &line.text)
+                else {
+                    continue;
+                };
+                let natural_pt = natural_units / 1000.0 * line.size_pt.max(0.1);
+                let run_scale = if line.width_pt > 0.5 && natural_pt > 0.5 {
+                    (line.width_pt / natural_pt).clamp(0.5, 2.5)
+                } else {
+                    1.0
+                };
+                let show = encoded_ops;
                 left_body.push(Operation::new("q", vec![]));
                 left_body.push(Operation::new("BT", vec![]));
                 left_body.push(Operation::new(
@@ -2330,7 +2476,7 @@ fn translate_dual_core(
                 left_body.push(Operation::new(
                     "Tm",
                     vec![
-                        Object::Real(1.0),
+                        Object::Real(run_scale as f32),
                         Object::Real(0.0),
                         Object::Real(0.0),
                         Object::Real(1.0),
