@@ -623,6 +623,11 @@ pub struct TypesetLine {
     /// sRGB fill of the source line (style continuation) — the emission
     /// sets the fill colour before the show op.  Black skips the op.
     pub fill_rgb: [u8; 3],
+    /// The source line's face is italic/oblique (style continuation).  The
+    /// output font is upright, so emission in it synthesises the slant with
+    /// an oblique text-matrix shear; verbatim lines keep their own face and
+    /// ignore this flag.
+    pub italic: bool,
 }
 
 /// The verdict of the scale search for one paragraph.
@@ -803,6 +808,7 @@ pub fn typeset_paragraph(
                     hscale: 1.0,
                     font: String::new(),
                     fill_rgb: [0, 0, 0],
+                    italic: false,
                 })
                 .collect();
             return TypesetOutput {
@@ -833,6 +839,7 @@ pub fn typeset_paragraph(
             hscale: 1.0,
             font: String::new(),
             fill_rgb: [0, 0, 0],
+            italic: false,
         })
         .collect();
     let remainder_lines = lines.iter().skip(capacity).cloned().collect();
@@ -893,6 +900,20 @@ fn push_original_text(operations: &mut Vec<Operation>, font: &Font, text: &str) 
     }
 }
 
+/// Synthetic oblique shear applied when a translated line that was
+/// italic/oblique in the source is emitted in the upright output font.
+/// tan 12° — the angle browsers use for synthesised italics.
+const SYNTHETIC_ITALIC_SHEAR: f64 = 0.2126;
+
+/// Whether a source font's base name marks an italic/oblique face.
+/// Producers name the face in the subset base name — *Italic*, *Oblique*,
+/// and the URW/Type1 style abbreviations *-ReguItal* / *-MediItal* — which
+/// is the only style signal the layout carries.
+fn font_name_is_italic(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    name.contains("italic") || name.contains("oblique") || name.contains("ital")
+}
+
 /// Line-anchored emission: each source line is translated on its own and
 /// re-emitted at the line's anchor (x, baseline, size).  The translated
 /// run is normalised to the source line's ink width with a horizontal
@@ -901,6 +922,7 @@ fn push_original_text(operations: &mut Vec<Operation>, font: &Font, text: &str) 
 /// Re-flowing instead destroys the geometry the saturation mock exists to
 /// check: equal-length input, and the reflow path answered with 92 clone
 /// lines for 215 source lines.
+
 fn line_anchored_output(
     font: &FontRef<'_>,
     provider: &mut dyn torcular_layout::TranslationProvider,
@@ -962,6 +984,7 @@ fn line_anchored_output(
                             } else {
                                 (run.text.clone(), run.font.clone())
                             };
+                            let italic = font_name_is_italic(&run.font);
                             out_lines.push(TypesetLine {
                                 text,
                                 x: run.x_pt,
@@ -970,6 +993,7 @@ fn line_anchored_output(
                                 hscale,
                                 font,
                                 fill_rgb: line.fill_rgb,
+                                italic,
                             });
                         }
                     } else {
@@ -981,6 +1005,7 @@ fn line_anchored_output(
                             hscale,
                             font: line.font.clone(),
                             fill_rgb: line.fill_rgb,
+                            italic: font_name_is_italic(&line.font),
                         });
                     }
                     continue;
@@ -1010,6 +1035,7 @@ fn line_anchored_output(
                     hscale,
                     font: String::new(),
                     fill_rgb: line.fill_rgb,
+                    italic: font_name_is_italic(&line.font),
                 });
             }
             continue;
@@ -1045,6 +1071,7 @@ fn line_anchored_output(
                     } else {
                         (run.text.clone(), run.font.clone())
                     };
+                    let italic = font_name_is_italic(&run.font);
                     out_lines.push(TypesetLine {
                         text,
                         x: run.x_pt,
@@ -1053,6 +1080,7 @@ fn line_anchored_output(
                         hscale: 1.0,
                         font,
                         fill_rgb: line.fill_rgb,
+                        italic,
                     });
                 }
             } else {
@@ -1064,6 +1092,7 @@ fn line_anchored_output(
                     hscale: 1.0,
                     font: line.font.clone(),
                     fill_rgb: line.fill_rgb,
+                    italic: font_name_is_italic(&line.font),
                 });
             }
             continue;
@@ -1096,6 +1125,7 @@ fn line_anchored_output(
             hscale,
             font: String::new(),
             fill_rgb: line.fill_rgb,
+            italic: font_name_is_italic(&line.font),
         });
     }
     let placed = out_lines.len();
@@ -1985,12 +2015,20 @@ pub fn translate_dual_with_bold(
                     "Tf",
                     vec![Object::Name(font_name.to_vec().into()), Object::Real(line.size.max(0.1) as f32)],
                 ));
+                // Style continuation: the output font is upright, so an
+                // originally italic/oblique line gets the synthetic
+                // oblique shear in Tm `c` (the shear pivots on the
+                // baseline — `y` is unaffected at d=1).
                 operations.push(Operation::new(
                     "Tm",
                     vec![
                         Object::Real(line.hscale as f32),
                         Object::Real(0.0),
-                        Object::Real(0.0),
+                        Object::Real(if line.italic {
+                            SYNTHETIC_ITALIC_SHEAR as f32
+                        } else {
+                            0.0
+                        }),
                         Object::Real(1.0),
                         Object::Real(line.x as f32),
                         Object::Real(line.y as f32),
@@ -2946,6 +2984,78 @@ mod tests {
         }
         let verification = verify_dual(&tampered, &report).expect("verify runs");
         assert!(!verification.passed, "tampered output must fail: {verification:?}");
+    }
+
+    #[test]
+    fn italic_source_line_gets_synthetic_oblique_shear() {
+        let font_data =
+            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+        let build = |base_font: &str| {
+            let mut document = Document::new();
+            let font_ref = document.add_object(Object::Dictionary(dictionary! {
+                "Type" => Object::Name("Font".into()),
+                "Subtype" => Object::Name("Type1".into()),
+                "BaseFont" => Object::Name(base_font.as_bytes().to_vec().into()),
+                "Encoding" => Object::Name("WinAnsiEncoding".into()),
+            }));
+            let content = b"BT /F1 12 Tf 72 400 Td (Hello World, this is a sentence to translate for style.) Tj ET";
+            let content_id = document.add_object(Stream::new(Dictionary::new(), content.to_vec()));
+            let page_id = document.add_object(Object::Dictionary(dictionary! {
+                "Type" => Object::Name("Page".into()),
+                "MediaBox" => Object::Array(vec![Object::Integer(0), Object::Integer(0), Object::Integer(612), Object::Integer(792)]),
+                "Resources" => Object::Dictionary(dictionary! { "Font" => Object::Dictionary(dictionary! { "F1" => Object::Reference(font_ref) }) }),
+                "Contents" => Object::Reference(content_id),
+            }));
+            let kids_id = document.add_object(Object::Dictionary(dictionary! {
+                "Type" => Object::Name("Pages".into()),
+                "Kids" => Object::Array(vec![Object::Reference(page_id)]),
+                "Count" => Object::Integer(1),
+            }));
+            let catalog_id = document.add_object(Object::Dictionary(dictionary! {
+                "Type" => Object::Name("Catalog".into()),
+                "Pages" => Object::Reference(kids_id),
+            }));
+            document.trailer.set("Root", catalog_id);
+            if let Ok(dict) = document.get_dictionary_mut(page_id) {
+                dict.set("Parent", Object::Reference(kids_id));
+            }
+            let mut bytes = Vec::new();
+            document.save_to(&mut bytes).expect("save");
+            PdfFile::from_bytes(bytes)
+        };
+        for (base_font, expected) in [("Helvetica-Oblique", true), ("Helvetica", false)] {
+            let input = build(base_font);
+            let (output, report) = translate_dual(
+                &input,
+                font_data,
+                &TypesetOptions::default(),
+                7,
+                TranslateMock::Shift,
+            )
+            .expect("dual");
+            assert!(
+                verify_dual(&output, &report).expect("verify runs").passed,
+                "{base_font}: verify must pass"
+            );
+            let document = Document::load_mem(&output).expect("parse");
+            let clone_id = document.page_iter().nth(1).expect("clone page");
+            let parsed = Content::decode(&document.get_page_content(clone_id)).expect("decode");
+            let shears: Vec<f32> = parsed
+                .operations
+                .iter()
+                .filter(|operation| operation.operator == "Tm")
+                .filter_map(|operation| operation.operands.get(2))
+                .filter_map(|object| object.as_float().ok())
+                .collect();
+            let wanted = if expected { SYNTHETIC_ITALIC_SHEAR as f32 } else { 0.0 };
+            assert!(
+                shears.iter().any(|value| (value - wanted).abs() < 1e-4),
+                "{base_font}: expected Tm shear {wanted}, got {shears:?}"
+            );
+        }
+        assert!(font_name_is_italic("ABCDEF+TimesNewRomanPS-ItalicMT"));
+        assert!(font_name_is_italic("CMMI10-Oblique"));
+        assert!(!font_name_is_italic("ABCDEF+TimesNewRomanPSMT"));
     }
 
     #[test]
