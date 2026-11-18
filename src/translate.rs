@@ -1136,10 +1136,10 @@ pub fn effective_options(options: &TypesetOptions) -> TypesetOptions {
             // The prose font never shrinks below 85 % of the source size:
             // the expansion mechanism is MORE LINES, not smaller text.
             scale_floor: options.scale_floor.max(0.85),
-            // Use the full region height; the 0.92 cap was for the
-            // position-preserving mode where text had to stay in its
-            // source-line envelope.
-            usable_height: 1.0,
+            // Match the source page's effective text area — using the
+            // full region height packs text tighter than the source,
+            // which reads as cramped (紧缩).
+            usable_height: 0.92,
             line_skip: options.line_skip,
             layout: options.layout,
         },
@@ -4816,7 +4816,7 @@ fn translate_dual_core(
                     ));
                     operations.push(Operation::new(
                         "w",
-                        vec![Object::Real((line.size * 0.03).max(0.08) as f32)],
+                        vec![Object::Real((line.size * 0.05).max(0.12) as f32)],
                     ));
                 }
                 operations.push(Operation::new("BT", vec![]));
