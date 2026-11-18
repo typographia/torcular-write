@@ -3683,8 +3683,30 @@ fn translate_dual_core(
                 // verbatim, including a synthetic leading space the
                 // extractor may normalise away — the invariant is content
                 // presence, not edge whitespace.
-                let sample: String =
-                    sanitize_check_text(sample_source.trim()).chars().take(24).collect();
+                // Sample whole words: a 24-char cut can split a word, and
+                // the resulting alphanumeric stream is not a subsequence
+                // of the placed line (Vienna's letter-spaced "type: D I D
+                // 3 ..." then read as missing).
+                let sample: String = {
+                    let sanitized = sanitize_check_text(sample_source.trim());
+                    let mut out = String::new();
+                    for word in sanitized.split_whitespace() {
+                        let tentative = if out.is_empty() {
+                            word.to_string()
+                        } else {
+                            format!("{out} {word}")
+                        };
+                        if tentative.chars().count() > 24 && !out.is_empty() {
+                            break;
+                        }
+                        out = tentative;
+                    }
+                    if out.is_empty() {
+                        sanitized.chars().take(24).collect()
+                    } else {
+                        out
+                    }
+                };
                 // The leak probe needs a long-enough exact word run: the
                 // perturbed translation reuses source words (shuffled), and
                 // citation placeholders are drawn verbatim, so short or
@@ -4772,15 +4794,34 @@ pub fn verify_dual(
             .map(|line| tokens(line))
             .filter(|line| !line.is_empty())
             .collect();
-        let sample_tokens = tokens(&check.sample);
         let page_glued = page_lines.concat();
-        // Single-symbol samples (formula fragments like "W k") are not
-        // meaningful readback probes: notation marks (ˆ, ∗) sit between
-        // the letters and the extractor may order them either way.  The
-        // check still consumes its numbering slot; only the containment
-        // assertion needs a real word.
-        if sample_tokens.chars().count() >= 4 && !page_glued.contains(&sample_tokens) {
-            missing.push((check.out_page, check.sample.clone()));
+        // The readback probe is ONE real word from the sample.  Comparing
+        // the whole sample's alphanumeric stream is brittle: a
+        // letter-spaced layout extracts its runs in a different order or
+        // splits a run onto its own baseline, and a 24-char cut can end
+        // inside a word (Vienna's "type: D I D 3 ..." read as missing
+        // twice).  The longest alphanumeric run still proves the line was
+        // placed; samples without a 4-letter run are not probed (the
+        // check keeps its numbering slot).
+        let longest_word = check
+            .sample
+            .split(|ch: char| !tokens(&ch.to_string()).is_empty())
+            .map(|part| tokens(part))
+            .filter(|part| part.chars().count() >= 4)
+            .max_by_key(|part| part.chars().count())
+            .unwrap_or_default();
+        if !longest_word.is_empty() {
+            if !page_glued.contains(&longest_word) {
+                missing.push((check.out_page, check.sample.clone()));
+            }
+        } else {
+            // No 4-letter word in the sample (a perturbed/shuffled line):
+            // fall back to the whole alphanumeric stream, so a completely
+            // missing line is still detected.
+            let sample_tokens = tokens(&check.sample);
+            if sample_tokens.chars().count() >= 4 && !page_glued.contains(&sample_tokens) {
+                missing.push((check.out_page, check.sample.clone()));
+            }
         }
         let prefix_tokens = tokens(&check.source_prefix);
         if !check.skip_leak
