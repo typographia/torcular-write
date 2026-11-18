@@ -599,11 +599,39 @@ pub struct TypesetOptions {
     pub scale_floor: f64,
     /// Fraction of the region height usable by text (top/bottom padding).
     pub usable_height: f64,
+    /// Layout strategy for translated prose.
+    ///
+    /// * `Exact` — the original mode: word-slot mirror, per-line hscale
+    ///   normalisation, cell slot mirroring.  The saturation mock's
+    ///   instrument: every output word starts within ±1 pt of its source
+    ///   word.  Used with `--mock shift` (equal-length translations).
+    /// * `Native` — the default mode: prose re-flows naturally at the
+    ///   source font size within the paragraph region (column width ×
+    ///   available height), with target-language typography (CJK kinsoku,
+    ///   Latin hyphenation).  Formulas/figures/tables/code keep exact
+    ///   glyph-level preservation either way.
+    pub layout: LayoutStrategy,
+}
+
+/// How translated prose is placed relative to the source layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutStrategy {
+    /// Word-slot mirror + line anchoring: output positions match source
+    /// positions (the saturation-mock instrument).
+    Exact,
+    /// Natural reflow at source font size within the paragraph region:
+    /// output reads like a native document in the target language.
+    Native,
 }
 
 impl Default for TypesetOptions {
     fn default() -> Self {
-        Self { line_skip: 1.5, scale_floor: 0.3, usable_height: 0.92 }
+        Self {
+            line_skip: 1.5,
+            scale_floor: 0.3,
+            usable_height: 0.92,
+            layout: LayoutStrategy::Exact,
+        }
     }
 }
 
@@ -1100,6 +1128,25 @@ pub fn cell_slot_output(
 
 /// Scale-fit search: 1.0 down by 0.05 to 0.6, then by 0.1 to the floor.
 /// Returns the wrapped lines at the first scale that fits the region height.
+/// Effective typesetting parameters for a layout strategy: Native mode
+/// raises the readability floor and uses the full region height.
+pub fn effective_options(options: &TypesetOptions) -> TypesetOptions {
+    match options.layout {
+        LayoutStrategy::Native => TypesetOptions {
+            // The prose font never shrinks below 85 % of the source size:
+            // the expansion mechanism is MORE LINES, not smaller text.
+            scale_floor: options.scale_floor.max(0.85),
+            // Use the full region height; the 0.92 cap was for the
+            // position-preserving mode where text had to stay in its
+            // source-line envelope.
+            usable_height: 1.0,
+            line_skip: options.line_skip,
+            layout: options.layout,
+        },
+        LayoutStrategy::Exact => *options,
+    }
+}
+
 pub fn typeset_paragraph(
     font: &FontRef<'_>,
     text: &str,
@@ -3897,7 +3944,18 @@ fn translate_dual_core(
             let rotated = paragraph_lines
                 .iter()
                 .any(|line| line.orientation_deg != 0);
+            // NATIVE layout: prose re-flows naturally; only CONTENT
+            // (formula lines / code listings / rotated labels) keeps
+            // line anchoring (exact glyph replay).  Cell paragraphs
+            // always re-flow regardless of strategy.
+            let is_content = lines_are_code(&paragraph_lines)
+                || paragraph_lines.iter().all(|line| line_is_formula(line))
+                || rotated;
+            let native_prose = options.layout == LayoutStrategy::Native
+                && !is_content
+                && !paragraph.cell;
             let anchored = !paragraph.cell
+                && !native_prose
                 && (paragraph.line_anchored || force_anchored || rotated)
                 && !paragraph_lines.is_empty()
                 && !paragraph.has_vertical_line;
@@ -3966,7 +4024,7 @@ fn translate_dual_core(
                             &text,
                             region_pt,
                             paragraph.size_pt,
-                            &reflow_options,
+                            &effective_options(&reflow_options),
                             cell_fill,
                             cell_italic,
                             cell_bold,
@@ -3986,7 +4044,7 @@ fn translate_dual_core(
                         &text,
                         region_pt,
                         paragraph.size_pt,
-                        &reflow_options,
+                        &effective_options(&reflow_options),
                     ),
                     false,
                 )
@@ -6457,7 +6515,7 @@ mod tests {
 
         let font_data =
             include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
-        let options = TypesetOptions { line_skip: 1.5, scale_floor: 1.0, usable_height: 0.1 };
+        let options = TypesetOptions { line_skip: 1.5, scale_floor: 1.0, usable_height: 0.1, ..Default::default() };
         let (output, report) = translate_dual(&input, font_data, &options, 11, TranslateMock::Perturb).expect("dual");
         let _ = std::fs::write("/tmp/dual_overflow.pdf", &output);
 
