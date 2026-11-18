@@ -1700,11 +1700,187 @@ fn last_token_span(text: &str) -> Option<(u32, u32)> {
     (start < end).then_some((start as u32, end as u32))
 }
 
+/// Wraps bold/italic prose sub-ranges in `<style>…</style>` and inline
+/// monospace runs in `<code>…</code>` before the text reaches the
+/// provider.  The tags are metadata for a structured-input LLM; the
+/// saturation mock passes them through untouched and the writer strips
+/// them from the result, so the instrument stays length-exact.
+fn wrap_style_tags(
+    text: &str,
+    style_spans: &[torcular_layout::SourceStyleSpan],
+) -> String {
+    if style_spans.is_empty() || text.trim().is_empty() {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut index = 0usize;
+    while index < chars.len() {
+        // Find the covering (or nearest) styled span at this position.
+        let span = style_spans.iter().find(|span| {
+            (span.start as usize) <= index && index < (span.end as usize)
+        });
+        match span {
+            Some(span) => {
+                let end = (span.end as usize).min(chars.len());
+                let run: String = chars[index..end].iter().collect();
+                let tag = if font_name_is_monospace(&span.font) {
+                    "code"
+                } else if span.bold || span.italic {
+                    "style"
+                } else {
+                    ""
+                };
+                if tag.is_empty() {
+                    out.push_str(&run);
+                } else {
+                    out.push('<');
+                    out.push_str(tag);
+                    out.push('>');
+                    out.push_str(&run);
+                    out.push_str("</");
+                    out.push_str(tag);
+                    out.push('>');
+                }
+                index = end;
+            }
+            None => {
+                // Extend over the unstyled run.
+                let mut end = index + 1;
+                while end < chars.len()
+                    && !style_spans.iter().any(|span| {
+                        (span.start as usize) <= end && end < (span.end as usize)
+                    })
+                {
+                    end += 1;
+                }
+                let run: String = chars[index..end].iter().collect();
+                out.push_str(&run);
+                index = end;
+            }
+        }
+    }
+    out
+}
+
+/// Strips `<style>`/`<code>` markup tags from provider output.
+fn strip_style_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'<' {
+            if let Some(end) = text[i..].find('>').map(|offset| i + offset) {
+                let inner = &text[i + 1..end];
+                let is_tag = !inner.is_empty()
+                    && inner.chars().all(|ch| {
+                        ch == '/' || ch.is_ascii_alphanumeric() || ch == '_'
+                    });
+                if is_tag {
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        let ch = text[i..].chars().next().expect("in-bounds");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Terminal punctuation: a paragraph whose last prose char carries one
+/// of these does NOT continue on the next page.
+fn ends_open(text: &str) -> bool {
+    text.chars()
+        .rev()
+        .find(|ch| !ch.is_whitespace())
+        .is_none_or(|ch| {
+            !matches!(
+                ch,
+                '.' | '!' | '?' | ':' | ';' | '。' | '！' | '？' | '：' | '；' | '…' | '”' | '」' | '』'
+            )
+        })
+}
+
+/// A continuation starts lowercase / with a digit or an opening bracket;
+/// a fresh paragraph starts with a capital, a heading or a bullet.
+fn starts_continuation(text: &str) -> bool {
+    text.chars().next().is_some_and(|ch| {
+        ch.is_lowercase()
+            || ch.is_numeric()
+            || matches!(ch, '(' | '[' | '{' | '（' | '【' | '「')
+            || (ch as u32) >= 0x4E00
+    })
+}
+
+/// Detects cross-page continuation pairs: the LAST translatable
+/// paragraph of page N ends mid-sentence and the FIRST translatable
+/// paragraph of page N+1 starts as a continuation.  Headings, cells and
+/// code listings never join.
+fn count_cross_page_units(
+    ir: &torcular_layout::DocIr,
+    page_source_lines: &[Vec<Vec<SourceLine>>],
+) -> usize {
+    let mut count = 0usize;
+    for page_index in 0..ir.pages.len().saturating_sub(1) {
+        let last = ir.pages[page_index]
+            .paragraphs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.translation.is_some() && !p.cell)
+            .map(|(i, _)| i)
+            .last();
+        let first = ir.pages[page_index + 1]
+            .paragraphs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.translation.is_some() && !p.cell)
+            .map(|(i, _)| i)
+            .next();
+        let (Some(last), Some(first)) = (last, first) else {
+            continue;
+        };
+        let prev_lines = page_source_lines
+            .get(page_index)
+            .and_then(|lines| lines.get(last));
+        let next_lines = page_source_lines
+            .get(page_index + 1)
+            .and_then(|lines| lines.get(first));
+        let (Some(prev_lines), Some(next_lines)) = (prev_lines, next_lines) else {
+            continue;
+        };
+        if lines_are_code(prev_lines) || lines_are_code(next_lines) {
+            continue;
+        }
+        let Some(prev_last) = prev_lines
+            .iter()
+            .rev()
+            .find(|line| !line_is_formula(line))
+        else {
+            continue;
+        };
+        let Some(next_first) = next_lines
+            .iter()
+            .find(|line| !line_is_formula(line))
+        else {
+            continue;
+        };
+        if ends_open(prev_last.translation_text())
+            && starts_continuation(next_first.translation_text())
+        {
+            count += 1;
+        }
+    }
+    count
+}
+
 fn translate_protected(
     provider: &mut dyn torcular_layout::TranslationProvider,
     key: u32,
     text: &str,
     extra_spans: &[(u32, u32)],
+    style_spans: &[torcular_layout::SourceStyleSpan],
 ) -> String {
     let mut spans = torcular_layout::protected_spans(text);
     if !extra_spans.is_empty() {
@@ -1722,7 +1898,9 @@ fn translate_protected(
         spans = merged;
     }
     if spans.is_empty() {
-        return provider.translate(key, text);
+        let tagged = wrap_style_tags(text, style_spans);
+        let translated = provider.translate(key, &tagged);
+        return strip_style_tags(&translated);
     }
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::new();
@@ -1734,21 +1912,25 @@ fn translate_protected(
         let end = (*end as usize).min(chars.len()).max(start);
         if start > cursor {
             let piece: String = chars[cursor..start].iter().collect();
-            out.push_str(&provider.translate(
+            let tagged = wrap_style_tags(&piece, style_spans);
+            let translated = provider.translate(
                 key.wrapping_mul(32).wrapping_add(index as u32 + 1),
-                &piece,
-            ));
+                &tagged,
+            );
+            out.push_str(&strip_style_tags(&translated));
         }
         out.extend(chars[start..end].iter());
         cursor = end.max(cursor);
     }
     if cursor < chars.len() {
         let piece: String = chars[cursor..].iter().collect();
-        out.push_str(&provider.translate(
+        let tagged = wrap_style_tags(&piece, style_spans);
+        let translated = provider.translate(
             key.wrapping_mul(32)
                 .wrapping_add(spans.len() as u32 + 1),
-            &piece,
-        ));
+            &tagged,
+        );
+        out.push_str(&strip_style_tags(&translated));
     }
     out
 }
@@ -2233,7 +2415,7 @@ fn line_anchored_output(
                     .wrapping_add(index as u32 + 1);
                 let url_spans = url_context_spans(lines, index, source_text, true, true);
                 let mut translated =
-                    translate_protected(provider, key, source_text, &url_spans);
+                    translate_protected(provider, key, source_text, &url_spans, &line.style_spans);
                 translated = translated
                     .chars()
                     .filter(|ch| *ch == ' ' || font.charmap().map(*ch).is_some())
@@ -2299,7 +2481,7 @@ fn line_anchored_output(
                     segment_index + 1 == line.segments.len(),
                 );
                 let mut translated =
-                    translate_protected(provider, key, &segment.text, &segment_url_spans);
+                    translate_protected(provider, key, &segment.text, &segment_url_spans, &[]);
                 // Verbatim and run-font lines keep EVERY character: they
                 // are re-emitted in their own fonts (whose encodings
                 // already cover them) at their own advances, reproducing
@@ -2384,7 +2566,7 @@ fn line_anchored_output(
                             let group_key = key ^ 0x9E37_79B9u32.wrapping_mul(
                                 group_index as u32 + 1,
                             );
-                            let piece = translate_protected(provider, group_key, &group_text, &[]);
+                            let piece = translate_protected(provider, group_key, &group_text, &[], &[]);
                             let piece: String = piece
                                 .chars()
                                 .filter(|ch| {
@@ -2579,7 +2761,7 @@ fn line_anchored_output(
         // token of this line and the leading token of the next stay
         // byte-identical instead of being "translated" into a broken URL.
         let url_spans = url_context_spans(lines, index, source_text, true, true);
-        let mut translated = translate_protected(provider, key, source_text, &url_spans);
+        let mut translated = translate_protected(provider, key, source_text, &url_spans, &line.style_spans);
         // Span lines must keep the translated string's character count in
         // step with the source (span indices map by character count): the
         // math spans replace their own characters later, so filtering
@@ -3160,6 +3342,11 @@ pub struct DualTranslateReport {
     /// Document-level diagnostics (garbled extraction, scanned pages).
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// Cross-page continuation pairs detected (the last paragraph of a
+    /// page continues into the first of the next; BabelDOC's
+    /// cross_page tracker).
+    #[serde(default)]
+    pub cross_page_units: usize,
 }
 
 /// One paragraph's readback expectation: a translation line sample that
@@ -3407,6 +3594,7 @@ fn translate_dual_core(
         TranslateMock::Shift => Box::new(torcular_layout::ShiftMockProvider::default()),
     };
     ir.apply_translation(provider.as_mut());
+    let cross_page_units = count_cross_page_units(&ir, &page_source_lines);
 
     // Phase C: clone every page with its text spliced out.
     let mut clone_ids = Vec::with_capacity(page_meta.len());
@@ -3903,6 +4091,7 @@ fn translate_dual_core(
     }
     let mut report = DualTranslateReport {
         warnings: precheck_warnings,
+        cross_page_units,
         ..DualTranslateReport::default()
     };
     let mut checks: Vec<OutputCheck> = Vec::new();
@@ -4841,7 +5030,7 @@ fn translate_dual_core(
                     format!("Page {page}")
                 } else {
                     *title_key = title_key.wrapping_add(1);
-                    translate_protected(provider, *title_key, item.title.trim(), &[])
+                    translate_protected(provider, *title_key, item.title.trim(), &[], &[])
                 };
                 let format = item
                     .style
