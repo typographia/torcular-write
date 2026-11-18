@@ -3395,6 +3395,74 @@ pub fn translate_dual(
     translate_dual_with_bold(input, font_data, None, options, seed, mock)
 }
 
+/// `translate_dual` producing a MONO output: only the translated clone
+/// pages (no interleaved source pages).  The page count halves; the
+/// report and verify gate still reference the dual layout internally.
+pub fn translate_dual_mono(
+    input: &PdfFile,
+    font_data: &[u8],
+    options: &TypesetOptions,
+    seed: u64,
+    mock: TranslateMock,
+) -> Result<(Vec<u8>, DualTranslateReport), WriteError> {
+    let (dual, report) =
+        translate_dual_with_bold(input, font_data, None, options, seed, mock)?;
+    let mono = strip_source_pages(&dual)?;
+    Ok((mono, report))
+}
+
+/// Strips the source (odd 1-based) pages from a dual PDF, keeping only
+/// the translated clones plus any padding pages.
+pub fn strip_source_pages(dual_bytes: &[u8]) -> Result<Vec<u8>, WriteError> {
+    let input = PdfFile::from_bytes(dual_bytes.to_vec());
+    let mut document = input
+        .document()
+        .map_err(|error| WriteError::Parse(error.to_string()))?;
+    let page_ids: Vec<ObjectId> = document.page_iter().collect();
+    if page_ids.len() < 2 {
+        return Ok(dual_bytes.to_vec());
+    }
+    // Build a new page tree with only the clone pages (even 1-based
+    // indices: 0, 2, 4… in 0-based = the second of each pair).
+    let kids: Vec<Object> = page_ids
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| (index + 1) % 2 == 0)
+        .map(|(_, id)| Object::Reference(*id))
+        .collect();
+    let count = kids.len() as i64;
+    let pages_dict = dictionary! {
+        "Type" => Object::Name("Pages".into()),
+        "Kids" => Object::Array(kids),
+        "Count" => Object::Integer(count),
+    };
+    let pages_id = document.add_object(Object::Dictionary(pages_dict));
+    for (_, page_id) in page_ids
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| (index + 1) % 2 == 0)
+    {
+        if let Ok(page) = document.get_object_mut(*page_id) {
+            if let Ok(dict) = page.as_dict_mut() {
+                dict.set("Parent", Object::Reference(pages_id));
+            }
+        }
+    }
+    // Update the catalog's /Pages reference.
+    if let Ok(Object::Reference(root_id)) = document.trailer.get(b"Root") {
+        if let Ok(catalog) = document.get_object_mut(*root_id) {
+            if let Ok(dict) = catalog.as_dict_mut() {
+                dict.set("Pages", Object::Reference(pages_id));
+            }
+        }
+    }
+    let mut output = Vec::new();
+    document
+        .save_to(&mut output)
+        .map_err(|error| WriteError::Serialize(error.to_string()))?;
+    Ok(output)
+}
+
 /// `translate_dual` with an optional BOLD companion output font: paragraphs
 /// whose source runs were set in a bold face (headings, emphasised body
 /// text — detected by the source font's base name) re-emit in the bold
