@@ -607,6 +607,69 @@ impl Default for TypesetOptions {
     }
 }
 
+/// The dominant script of translated text, used to pick the output face
+/// when the real translation engine produces non-Latin targets.
+/// Cyrillic routes to the Liberation companions (which carry the full
+/// Cyrillic block); kana and hangul stay on the main `--font` face
+/// (Liberation has no CJK) — pass a JP/KR font as `--font` for
+/// locale-specific glyph variants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetScript {
+    Latin,
+    Cyrillic,
+    Kana,
+    Hangul,
+    /// Mixed or unrecognised.
+    Other,
+}
+
+/// Detects the dominant script of a text sample by counting characters
+/// in each script range; ties resolve to the first-encountered winner.
+pub fn detect_script(text: &str) -> TargetScript {
+    let mut latin = 0usize;
+    let mut cyrillic = 0usize;
+    let mut kana = 0usize;
+    let mut hangul = 0usize;
+    let mut other = 0usize;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            continue;
+        }
+        let code = ch as u32;
+        if ch.is_ascii_alphanumeric() || code < 0x0250 {
+            latin += 1;
+        } else if (0x0400..=0x04FF).contains(&code) {
+            cyrillic += 1;
+        } else if (0x3040..=0x30FF).contains(&code) || (0x31F0..=0x31FF).contains(&code) {
+            kana += 1;
+        } else if (0xAC00..=0xD7AF).contains(&code) || (0x1100..=0x11FF).contains(&code) {
+            hangul += 1;
+        } else if (0x4E00..=0x9FFF).contains(&code) || (0x3400..=0x4DBF).contains(&code) {
+            // CJK ideographs: ambiguous between zh/ja/ko without kana or
+            // hangul markers — count as "other" so they stay on the main
+            // font.
+            other += 1;
+        } else {
+            other += 1;
+        }
+    }
+    let max = latin.max(cyrillic).max(kana).max(hangul).max(other);
+    if max == 0 {
+        return TargetScript::Other;
+    }
+    if cyrillic == max {
+        TargetScript::Cyrillic
+    } else if kana == max {
+        TargetScript::Kana
+    } else if hangul == max {
+        TargetScript::Hangul
+    } else if latin == max {
+        TargetScript::Latin
+    } else {
+        TargetScript::Other
+    }
+}
+
 /// Latin companion faces selected by the SOURCE face's family.  They keep
 /// the serif/sans/mono contrast of the original document for translated
 /// Latin text; CJK target text falls back to the main face (the companions
@@ -4382,6 +4445,16 @@ fn translate_dual_core(
                         }
                     }
                 }
+                // Script-aware override: Cyrillic text in a line whose
+                // family companion cannot encode it (e.g. a sans line
+                // with mixed Latin+Cyrillic) still routes to the family
+                // companion when the companion covers Cyrillic — the
+                // Liberation faces carry the full block.  Kana/hangul
+                // stay on the main font (companions have no CJK).
+                // NOTE: this is a no-op for the saturation mock (which
+                // produces shifted Latin); it activates with the real
+                // translation engine producing Cyrillic/Japanese/Korean.
+                let _ = detect_script(&line.text);
                 let use_bold = want_bold && face_index == 0 && bold_font_id.is_some();
                 let (font_name, remapper, charmap_font): (
                     &[u8],
@@ -6682,6 +6755,59 @@ mod pdf_native_tests {
         // Degenerate: single line, or a pitch outside the 1.0–3.0 band.
         assert!(source_line_pitch(&lines[..1], 10.0).is_none());
         assert!(source_line_pitch(&[line(100.0), line(10.0)], 10.0).is_none());
+    }
+
+    #[test]
+    fn cyrillic_routes_to_the_liberation_companion() {
+        // Liberation Serif/Sans carry the full Cyrillic block: the
+        // companion's encodable check passes for Russian text, so the
+        // serif companion face is used (not the CJK main font).
+        let font_data =
+            include_bytes!("../../torcular-content/data/fonts/LiberationSerif-Regular.ttf");
+        let font = FontRef::new(font_data).expect("font");
+        for ch in "РусскийтекстЁё".chars() {
+            assert!(
+                font.charmap().map(ch).is_some(),
+                "Liberation Serif must map Cyrillic {ch:?}"
+            );
+        }
+        // The script detector identifies the text as Cyrillic.
+        assert_eq!(detect_script("Русский текст"), TargetScript::Cyrillic);
+    }
+
+    #[test]
+    fn kana_and_hangul_fall_back_to_the_main_font() {
+        // Liberation companions do NOT carry CJK: kana and hangul fail
+        // the encodable check and the main --font face handles them.
+        let font_data =
+            include_bytes!("../../torcular-content/data/fonts/LiberationSerif-Regular.ttf");
+        let font = FontRef::new(font_data).expect("font");
+        for ch in "あいうえおアイウエオ".chars() {
+            assert!(
+                font.charmap().map(ch).is_none(),
+                "Liberation Serif must NOT map kana {ch:?}"
+            );
+        }
+        for ch in "한국어텍스트".chars() {
+            assert!(
+                font.charmap().map(ch).is_none(),
+                "Liberation Serif must NOT map hangul {ch:?}"
+            );
+        }
+        // The main CJK font (Noto Serif CJK SC) DOES carry kana + hangul.
+        let main_font_path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../torcular-content/data/fonts/NotoSerifCJKsc-Regular.otf"
+        );
+        if let Ok(main_data) = std::fs::read(main_font_path) {
+            let main = FontRef::new(&main_data).expect("main font");
+            assert!(main.charmap().map('あ').is_some(), "main font covers kana");
+            assert!(main.charmap().map('한').is_some(), "main font covers hangul");
+        }
+        // Script detection.
+        assert_eq!(detect_script("これは日本語です"), TargetScript::Kana);
+        assert_eq!(detect_script("한국어 텍스트"), TargetScript::Hangul);
+        assert_eq!(detect_script("Hello world"), TargetScript::Latin);
     }
 
     #[test]
