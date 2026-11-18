@@ -732,6 +732,65 @@ fn is_cjk_breakable(ch: char) -> bool {
     )
 }
 
+/// 行首禁则（不得出现在行首）：句读、结束括号/引号、省略号等。
+/// 表项说明见 docs/notes/translate-rule-tables.md T8。
+fn is_forbidden_line_start(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。' | '、' | '；' | '：' | '？' | '！' | '）' | '］' | '｝'
+            | '〉' | '》' | '」' | '』' | '】' | '〕' | '”' | '’' | '…' | '‥'
+            | '‰' | '°' | '′' | '″' | '℃' | '¢' | '·' | '．' | '，' | '、'
+            | '々' | 'ゝ' | 'ゞ' | '〆' | 'ヾ' | 'ー' | 'ぁ' | 'ぃ' | 'ぅ'
+            | 'ぇ' | 'ぉ' | 'っ' | 'ゃ' | 'ゅ' | 'ょ' | 'ゎ' | 'ァ' | 'ィ'
+            | 'ゥ' | 'ェ' | 'ォ' | 'ッ' | 'ャ' | 'ュ' | 'ョ' | 'ヮ' | 'ヵ'
+            | 'ヶ' | '.' | ',' | ';' | ':' | '?' | '!' | ')' | ']' | '}'
+            | '%'
+    )
+}
+
+/// 行末禁则（不得出现在行末）：开启括号/引号。
+fn is_forbidden_line_end(ch: char) -> bool {
+    matches!(
+        ch,
+        '（' | '［' | '｛' | '〈' | '《' | '「' | '『' | '【' | '〔' | '“' | '‘'
+            | '(' | '[' | '{'
+    )
+}
+
+/// 对折行结果应用 CJK 禁则（追い出し/push-out）：下一行以行首禁则字符
+/// 开头时，把当前行最后一个字符推到下一行；当前行以开启括号结尾时，
+/// 把该括号移到下一行。行宽只减不增（不做悬挂标点——那会超出框宽）。
+fn apply_kinsoku(lines: &mut [String]) {
+    for index in 0..lines.len().saturating_sub(1) {
+        for _ in 0..8 {
+            let current_len = lines[index].chars().count();
+            if current_len < 2 {
+                break;
+            }
+            let last = lines[index].chars().last().expect("non-empty");
+            if is_forbidden_line_end(last) {
+                let mut shortened = lines[index].clone();
+                shortened.pop();
+                lines[index] = shortened;
+                lines[index + 1].insert(0, last);
+                continue;
+            }
+            let next_bad = lines[index + 1]
+                .chars()
+                .next()
+                .is_some_and(is_forbidden_line_start);
+            if next_bad {
+                let mut shortened = lines[index].clone();
+                shortened.pop();
+                lines[index] = shortened;
+                lines[index + 1].insert(0, last);
+                continue;
+            }
+            break;
+        }
+    }
+}
+
 /// Splits text into wrap tokens: CJK runs break per character, everything
 /// else groups into whitespace-delimited words.
 fn wrap_tokens(text: &str) -> Vec<String> {
@@ -807,6 +866,7 @@ fn wrap_lines(widths: &mut WidthCache<'_>, text: &str, max_width: f64, size: f64
     if lines.is_empty() {
         lines.push(String::new());
     }
+    apply_kinsoku(&mut lines);
     lines
 }
 
@@ -3097,6 +3157,9 @@ pub struct DualTranslateReport {
     /// with the QA JSON; consumers use the Association records instead).
     #[serde(skip)]
     pub checks: Vec<OutputCheck>,
+    /// Document-level diagnostics (garbled extraction, scanned pages).
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 /// One paragraph's readback expectation: a translation line sample that
@@ -3195,6 +3258,9 @@ fn translate_dual_core(
     let mut document = input
         .document()
         .map_err(|error| WriteError::Parse(error.to_string()))?;
+    // Bookmark/outline migration reads the source tree before the writer
+    // mutates the document object graph.
+    let outline_items = torcular_content::document_outlines(&document).unwrap_or_default();
     let font = FontRef::new(font_data)
         .map_err(|error| WriteError::Edit(format!("font parse failed: {error}")))?;
 
@@ -3282,6 +3348,55 @@ fn translate_dual_core(
         ];
         page_meta.push((page.object_id, region_pt));
         page_source_lines.push(source_lines);
+    }
+
+    // Document-level prechecks (BabelDOC parity): a scanned PDF carries no
+    // extractable text and would produce an empty clone pair per page; a
+    // garbled extraction (broken ToUnicode -> U+FFFD) would "translate"
+    // replacement characters.
+    let total_pages = ir.pages.len();
+    let textless_pages = page_source_lines
+        .iter()
+        .filter(|lines| {
+            lines
+                .iter()
+                .all(|page_lines| page_lines.iter().all(|line| line.text.trim().is_empty()))
+        })
+        .count();
+    let mut precheck_warnings: Vec<String> = Vec::new();
+    if total_pages > 0 && textless_pages == total_pages {
+        // Fully image-only document: a reader never refuses — the dual
+        // output is still produced (clones carry the page graphics
+        // unchanged, zero checks), the warning marks it for the caller.
+        precheck_warnings.push(format!(
+            "scanned document: all {total_pages} pages carry no extractable text (copied unchanged)"
+        ));
+    } else if textless_pages > 0 {
+        precheck_warnings.push(format!(
+            "{textless_pages} of {total_pages} pages carry no extractable text (image-only pages are copied unchanged)"
+        ));
+    }
+    {
+        let mut replacement = 0usize;
+        let mut total = 0usize;
+        for page in &ir.pages {
+            for paragraph in &page.paragraphs {
+                for ch in paragraph.text.translatable_text().chars() {
+                    if ch.is_whitespace() {
+                        continue;
+                    }
+                    total += 1;
+                    if ch == '\u{FFFD}' {
+                        replacement += 1;
+                    }
+                }
+            }
+        }
+        if total > 0 && replacement * 20 > total {
+            precheck_warnings.push(format!(
+                "extraction garbled: {replacement} of {total} characters decode as U+FFFD (broken ToUnicode)"
+            ));
+        }
     }
 
     // Phase B: mock translation (no service wired; `mock` selects the
@@ -3786,7 +3901,10 @@ fn translate_dual_core(
             resource,
         });
     }
-    let mut report = DualTranslateReport::default();
+    let mut report = DualTranslateReport {
+        warnings: precheck_warnings,
+        ..DualTranslateReport::default()
+    };
     let mut checks: Vec<OutputCheck> = Vec::new();
     for (page_index, page_out) in typeset.iter().enumerate() {
         let mut overflowed = 0usize;
@@ -4690,6 +4808,80 @@ fn translate_dual_core(
         attach_association_file(&mut document, &json)?;
     }
 
+    // Phase H: bookmark/outline migration — titles go through the same
+    // provider (mock until the real service lands), destinations remap to
+    // the TRANSLATED clone page (source page i -> output page 2i).
+    if !outline_items.is_empty() {
+        let mut title_key: u32 = 0xE000_0000;
+        fn add_outline_items(
+            document: &mut torcular_syntax::lopdf::Document,
+            provider: &mut dyn torcular_layout::TranslationProvider,
+            items: &[torcular_content::OutlineItem],
+            clone_ids: &[ObjectId],
+            parent: Option<u32>,
+            title_key: &mut u32,
+            added: &mut usize,
+        ) {
+            use torcular_syntax::lopdf::Bookmark;
+            for item in items {
+                let Some(page) = item.page else {
+                    // Remote/URI bookmarks keep their action semantics only
+                    // by staying on the source pages; drop them from the
+                    // translated clone's outline.
+                    continue;
+                };
+                let Some(page_id) = usize::try_from(page)
+                    .ok()
+                    .and_then(|page| page.checked_sub(1))
+                    .and_then(|index| clone_ids.get(index).copied())
+                else {
+                    continue;
+                };
+                let title = if item.title.trim().is_empty() {
+                    format!("Page {page}")
+                } else {
+                    *title_key = title_key.wrapping_add(1);
+                    translate_protected(provider, *title_key, item.title.trim(), &[])
+                };
+                let format = item
+                    .style
+                    .map(|style| u32::from(style & 0x1) | (u32::from(style >> 1 & 0x1) * 2))
+                    .unwrap_or(0);
+                let color = item.color.unwrap_or([0.0, 0.0, 0.0]);
+                let bookmark = Bookmark::new(title, color, format, page_id);
+                let id = document.add_bookmark(bookmark, parent);
+                add_outline_items(
+                    document,
+                    provider,
+                    &item.children,
+                    clone_ids,
+                    Some(id),
+                    title_key,
+                    added,
+                );
+                *added += 1;
+            }
+        }
+        let mut added = 0usize;
+        add_outline_items(
+            &mut document,
+            provider.as_mut(),
+            &outline_items,
+            &clone_ids,
+            None,
+            &mut title_key,
+            &mut added,
+        );
+        if added > 0 {
+            if let Some(outline_id) = document.build_outline() {
+                if let Ok(catalog) = document.catalog_mut() {
+                    catalog.set("Outlines", Object::Reference(outline_id));
+                    catalog.set("PageMode", Object::Name("UseOutlines".into()));
+                }
+            }
+        }
+    }
+
     // Full write: the clone structure is not incremental-friendly (new pages
     // rewrite the page tree), and the model keeps the input file pristine.
     let mut output = Vec::new();
@@ -4946,13 +5138,23 @@ pub fn verify_dual(
         // twice).  The longest alphanumeric run still proves the line was
         // placed; samples without a 4-letter run are not probed (the
         // check keeps its numbering slot).
-        let longest_word = check
-            .sample
-            .split(|ch: char| !tokens(&ch.to_string()).is_empty())
-            .map(|part| tokens(part))
-            .filter(|part| part.chars().count() >= 4)
-            .max_by_key(|part| part.chars().count())
-            .unwrap_or_default();
+        let longest_word = {
+            let mut runs: Vec<String> = Vec::new();
+            let mut current = String::new();
+            for ch in check.sample.chars() {
+                let token = tokens(&ch.to_string());
+                if token.is_empty() {
+                    runs.push(std::mem::take(&mut current));
+                } else {
+                    current.push_str(&token);
+                }
+            }
+            runs.push(current);
+            runs.into_iter()
+                .filter(|run| run.chars().count() >= 4)
+                .max_by_key(|run| run.chars().count())
+                .unwrap_or_default()
+        };
         if !longest_word.is_empty() {
             if !page_glued.contains(&longest_word) {
                 missing.push((check.out_page, check.sample.clone()));
@@ -5237,6 +5439,135 @@ mod tests {
         for line in &lines {
             let width: f64 = line.chars().map(|ch| widths.width(ch, 10.0)).sum();
             assert!(width <= 24.0 + 1e-6, "line {line:?} exceeds the region");
+        }
+    }
+
+    #[test]
+    fn bookmarks_migrate_to_the_translated_clone_pages() {
+        let font_data =
+            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+        let mut document = Document::new();
+        let font_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Font".into()),
+            "Subtype" => Object::Name("Type1".into()),
+            "BaseFont" => Object::Name("Helvetica".into()),
+        }));
+        let content_id = document.add_object(Object::Stream(Stream::new(
+            dictionary! { "Length" => Object::Integer(44) },
+            b"BT /F1 12 Tf 72 720 Td (Chapter one text) Tj ET".to_vec(),
+        )));
+        let resources_id = document.add_object(Object::Dictionary(dictionary! {
+            "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+        }));
+        let pages_id = document.new_object_id();
+        let page_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Page".into()),
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => Object::Reference(resources_id),
+            "Contents" => Object::Reference(content_id),
+        }));
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => Object::Name("Pages".into()),
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => Object::Integer(1),
+            }),
+        );
+        // A bookmark pointing at the only page, spelled by hand (the
+        // lopdf bookmark builder is what the WRITER uses).
+        let outlines_id = document.new_object_id();
+        let item_id = document.new_object_id();
+        document.objects.insert(
+            item_id,
+            Object::Dictionary(dictionary! {
+                "Title" => Object::string_literal(b"Chapter".to_vec()),
+                "Parent" => Object::Reference(outlines_id),
+                "Dest" => vec![
+                    Object::Reference(page_id),
+                    Object::Name(b"Fit".to_vec().into()),
+                ],
+            }),
+        );
+        document.objects.insert(
+            outlines_id,
+            Object::Dictionary(dictionary! {
+                "Type" => Object::Name("Outlines".into()),
+                "First" => Object::Reference(item_id),
+                "Last" => Object::Reference(item_id),
+                "Count" => Object::Integer(1),
+            }),
+        );
+        let catalog_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Catalog".into()),
+            "Pages" => Object::Reference(pages_id),
+            "Outlines" => Object::Reference(outlines_id),
+        }));
+        document.trailer.set("Root", Object::Reference(catalog_id));
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("save");
+
+        let input = PdfFile::from_bytes(bytes);
+        let (output, report) =
+            translate_dual(&input, font_data, &TypesetOptions::default(), 7, TranslateMock::Shift)
+                .expect("dual");
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let out_document = PdfFile::from_bytes(output).document().expect("parse output");
+        let outlines = torcular_content::document_outlines(&out_document).expect("outlines");
+        assert!(!outlines.is_empty(), "outline must migrate");
+        assert_eq!(outlines[0].title, "Dibqufs", "title is mock-shifted");
+        // Destination remaps to the TRANSLATED clone page (page 2).
+        assert_eq!(outlines[0].page, Some(2));
+    }
+
+    #[test]
+    fn kinsoku_pushes_forbidden_characters_off_line_boundaries() {
+        // Pure push-out rules, independent of font metrics.
+        let mut lines = vec!["字母文字汉".to_string(), "，后续内容".to_string()];
+        apply_kinsoku(&mut lines);
+        assert_eq!(lines[0], "字母文字");
+        assert_eq!(lines[1], "汉，后续内容");
+
+        // An opening bracket at a line END moves down instead.
+        let mut lines = vec!["前文（".to_string(), "后文）".to_string()];
+        apply_kinsoku(&mut lines);
+        assert_eq!(lines[0], "前文");
+        assert_eq!(lines[1], "（后文）");
+
+        // One-char lines cannot give up their only character.
+        let mut lines = vec!["（".to_string(), "文字".to_string()];
+        apply_kinsoku(&mut lines);
+        assert_eq!(lines[0], "（");
+
+        // ASCII closing punctuation after a CJK break is also protected:
+        // the LAST char of the previous line is pushed down ahead of it.
+        let mut lines = vec!["汉字汉字".to_string(), ".next".to_string()];
+        apply_kinsoku(&mut lines);
+        assert_eq!(lines[0], "汉字汉");
+        assert_eq!(lines[1], "字.next");
+    }
+
+    #[test]
+    fn wrap_respects_kinsoku_for_cjk_text() {
+        let font_data =
+            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+        let font = FontRef::new(font_data).expect("font");
+        let mut widths = WidthCache::new(&font);
+        // Narrow region forces several breaks; no line may begin with a
+        // 行首禁则 character and none may end with an opening bracket.
+        let text = "这是一个比较长的中文句子，用来测试禁则处理（包含括号）是否生效。";
+        let lines = wrap_lines(&mut widths, text, 40.0, 10.0);
+        assert!(lines.len() >= 3, "expected wrapping: {lines:?}");
+        for line in &lines {
+            assert!(
+                !line.chars().next().is_some_and(is_forbidden_line_start),
+                "line starts with forbidden char: {line:?}"
+            );
+            assert!(
+                !line.chars().last().is_some_and(is_forbidden_line_end),
+                "line ends with opening bracket: {line:?}"
+            );
         }
     }
 
