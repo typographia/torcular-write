@@ -3945,14 +3945,23 @@ fn translate_dual_core(
                 .iter()
                 .any(|line| line.orientation_deg != 0);
             // NATIVE layout: prose re-flows naturally; only CONTENT
-            // (formula lines / code listings / rotated labels) keeps
-            // line anchoring (exact glyph replay).  Cell paragraphs
-            // always re-flow regardless of strategy.
+            // (formula lines / code listings / rotated labels) and
+            // TYPOGRAPHY-CARRYING lines (per-run bold/italic/colour/size
+            // — style_spans) keep line anchoring (exact glyph replay).
+            // A line whose style_spans are non-empty carries per-run
+            // typography that typeset_paragraph (the native reflow path)
+            // cannot reproduce: dropping it to the reflow path would
+            // flatten superscripts, coloured links and inline emphasis.
+            // Cell paragraphs always re-flow regardless of strategy.
             let is_content = lines_are_code(&paragraph_lines)
                 || paragraph_lines.iter().all(|line| line_is_formula(line))
                 || rotated;
+            let has_typography = paragraph_lines
+                .iter()
+                .any(|line| !line.style_spans.is_empty());
             let native_prose = options.layout == LayoutStrategy::Native
                 && !is_content
+                && !has_typography
                 && !paragraph.cell;
             let anchored = !paragraph.cell
                 && !native_prose
