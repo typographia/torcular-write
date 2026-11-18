@@ -669,6 +669,9 @@ pub struct TypesetLine {
     /// source origin with a rotated text matrix instead of being
     /// re-flowed horizontally.
     pub rotation_deg: i32,
+    /// Synthetic-oblique shear for this line: tan of the source face's
+    /// /ItalicAngle, or tan(12°) when the face carries no angle.
+    pub italic_shear: f32,
     /// Output-face family for translated text: 0 = main font (the CJK
     /// face passed to the writer), 1 = sans, 2 = serif, 3 = monospace
     /// companion.  Companion selection follows the SOURCE face's family;
@@ -860,6 +863,7 @@ pub fn typeset_cell(
             glyphs: Vec::new(),
             glyph_shift: 0.0,
             rotation_deg: 0,
+            italic_shear: SYNTHETIC_ITALIC_SHEAR as f32,
             family: 0,
         })
         .collect();
@@ -956,6 +960,7 @@ pub fn cell_slot_output(
             glyphs: Vec::new(),
             glyph_shift: 0.0,
             rotation_deg: 0,
+            italic_shear: shear_for_angle(line.italic_angle_deg),
             family: font_family(&line.font),
         });
     }
@@ -1023,6 +1028,7 @@ pub fn typeset_paragraph(
             glyphs: Vec::new(),
             glyph_shift: 0.0,
             rotation_deg: 0,
+            italic_shear: SYNTHETIC_ITALIC_SHEAR as f32,
             family: 0,
                 })
                 .collect();
@@ -1060,6 +1066,7 @@ pub fn typeset_paragraph(
             glyphs: Vec::new(),
             glyph_shift: 0.0,
             rotation_deg: 0,
+            italic_shear: SYNTHETIC_ITALIC_SHEAR as f32,
             family: 0,
         })
         .collect();
@@ -1274,7 +1281,101 @@ fn push_original_glyphs(
 /// Synthetic oblique shear applied when a translated line that was
 /// italic/oblique in the source is emitted in the upright output font.
 /// tan 12° — the angle browsers use for synthesised italics.
+/// Synthetic-oblique fallback angle: Latin italic faces typically slant
+/// 12°.  Faces that carry /FontDescriptor /ItalicAngle use tan(their own
+/// angle) instead (see `shear_for_angle`).
+const ITALIC_FALLBACK_DEG: f64 = 12.0;
+/// tan(ITALIC_FALLBACK_DEG) — const trig is unavailable, the literal is
+/// the derivation result (0.21255…).
 const SYNTHETIC_ITALIC_SHEAR: f64 = 0.2126;
+
+/// Shear for a translated italic line: tan of the source face's
+/// /ItalicAngle when the descriptor carries one (|angle| ≥ 1°), else the
+/// 12° typographic fallback.
+fn shear_for_angle(angle_deg: f32) -> f32 {
+    if angle_deg.abs() >= 1.0 {
+        angle_deg.to_radians().tan()
+    } else {
+        SYNTHETIC_ITALIC_SHEAR as f32
+    }
+}
+
+/// Placed-text row clustering tolerance (verify whitelist, leak probes):
+/// runs of one visual row can differ by fractions of a point now that
+/// each keeps its own baseline.  Corpus-measured upper bound (Jones1990
+/// formula rows differ by ≤ 0.7 pt).  Audit §5.2.
+const PLACED_ROW_TOL_PT: f64 = 0.7;
+/// Baseline-grouping tolerance for segment groups (same visual row);
+/// IR baselines are exact micro-points, the band absorbs extractor
+/// merging jitter.  Audit §5.2.
+const BASELINE_GROUP_TOL_PT: f64 = 0.5;
+/// A run is raised/lowered (sub-/superscript) when its baseline differs
+/// from the line's by more than 15 % of the size (typographic rise is
+/// 0.3–0.45 em; same-row jitter stays under 0.1 em).  Audit §5.2.
+const RUN_SHIFT_RATIO: f64 = 0.15;
+/// Code detection: a line/cell is program content when ≥ 60 % of its
+/// non-space ink is monospace (corpus: listings ≥ 95 %, prose ≤ 20 %).
+const CODE_MONO_SHARE: f64 = 0.6;
+/// …and the text carries ≥ 2 signal characters covering ≥ 5 % (the
+/// `* 20` denominator) of non-space characters.
+const CODE_MIN_SIGNALS: usize = 2;
+const CODE_SIGNAL_DENOM: usize = 20;
+/// Leak-probe discriminativeness floor: prefixes shorter than 8 tokens /
+/// 8 letters are not unique on a page (numeric labels go ambiguous at 4).
+const PROBE_MIN_TOKENS: usize = 8;
+
+/// Word-space gap threshold for a source line, in points: the median
+/// advance of the line's own painted whitespace glyphs when it has any
+/// (PDF-native measurement), else 0.2 em = 0.8 × the 0.25 em Latin
+/// standard space width.  Mirror of the layout crate's
+/// `space_gap_threshold` (docs/notes/translate-numeric-coupling-audit.md
+/// §5.3).
+fn space_gap_threshold_pt(
+    line: &torcular_layout::SourceLine,
+    fallback_size: f64,
+) -> f64 {
+    let mut widths: Vec<f64> = line
+        .runs_typography
+        .iter()
+        .flat_map(|run| run.glyphs.iter())
+        .filter(|glyph| {
+            !glyph.text.is_empty() && glyph.text.chars().all(char::is_whitespace)
+        })
+        .map(|glyph| glyph.advance_pt)
+        .filter(|advance| *advance > 0.0)
+        .collect();
+    if widths.is_empty() {
+        return fallback_size * 0.2;
+    }
+    widths.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    widths[widths.len() / 2] * 0.8
+}
+
+/// Reflow line pitch from the source layout: the median adjacent-baseline
+/// delta divided by the paragraph's modal size, accepted only inside a
+/// sane leading band (1.0–3.0).  Replaces the fixed 1.5 line-skip guess
+/// wherever the paragraph still has its source lines.
+fn source_line_pitch(
+    lines: &[torcular_layout::SourceLine],
+    size_pt: f64,
+) -> Option<f64> {
+    if lines.len() < 2 || size_pt <= 0.0 {
+        return None;
+    }
+    let mut baselines: Vec<f64> = lines.iter().map(|line| line.baseline_pt).collect();
+    baselines.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
+    let mut deltas: Vec<f64> = baselines
+        .windows(2)
+        .map(|pair| pair[0] - pair[1])
+        .filter(|delta| *delta > 0.0)
+        .collect();
+    if deltas.is_empty() {
+        return None;
+    }
+    deltas.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let pitch = deltas[deltas.len() / 2] / size_pt;
+    (1.0..=3.0).contains(&pitch).then_some(pitch)
+}
 
 /// Whether a source font's base name marks an italic/oblique face.
 /// Producers name the face in the subset base name — *Italic*, *Oblique*,
@@ -1333,17 +1434,17 @@ fn probeable_source(lines: &[torcular_layout::SourceLine], fallback: &str) -> St
                     .partial_cmp(&b.x_pt)
                     .unwrap_or(std::cmp::Ordering::Equal)
             });
+            let gap_threshold = space_gap_threshold_pt(line, line.size_pt.max(1.0));
             let mut previous_end: Option<f64> = None;
             for run in sorted {
-                if (baseline(run) - first_baseline).abs() > 0.7 {
+                if (baseline(run) - first_baseline).abs() > PLACED_ROW_TOL_PT {
                     continue;
                 }
                 if run_is_math_font(&run.font, &run.text) {
                     continue;
                 }
                 if let Some(end) = previous_end {
-                    let size = run.size_pt.max(1.0);
-                    if run.x_pt - end >= size * 0.2
+                    if run.x_pt - end >= gap_threshold
                         && !text.ends_with(char::is_whitespace)
                         && !run.text.starts_with(char::is_whitespace)
                     {
@@ -1414,15 +1515,23 @@ fn rotated_line_length(
         return None;
     }
     projections.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let mut step: Option<f64> = None;
-    for pair in projections.windows(2) {
-        let delta = pair[1] - pair[0];
-        if delta > 0.05 {
-            step = Some(step.map_or(delta, |current: f64| current.min(delta)));
-        }
-    }
+    // Tail advance = the MEDIAN positive gap between consecutive glyph
+    // projections (one glyph's advance); >0.05 pt drops duplicate
+    // coordinates.  The old 0.5 em fallback remains for degenerate
+    // projections with no measurable gaps.
+    let mut gaps: Vec<f64> = projections
+        .windows(2)
+        .map(|pair| pair[1] - pair[0])
+        .filter(|delta| *delta > 0.05)
+        .collect();
+    let tail = if gaps.is_empty() {
+        line.size_pt.max(1.0) * 0.5
+    } else {
+        gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        gaps[gaps.len() / 2]
+    };
     let max = projections.last().copied().unwrap_or(0.0);
-    Some(max + step.unwrap_or(line.size_pt.max(1.0) * 0.5))
+    Some(max + tail)
 }
 
 /// A line ending inside a URL: its last token carries URL syntax and ends
@@ -1797,7 +1906,9 @@ fn looks_like_code(text: &str) -> bool {
             signals += 1;
         }
     }
-    total > 0 && signals >= 2 && signals * 20 >= total
+    total > 0
+        && signals >= CODE_MIN_SIGNALS
+        && signals * CODE_SIGNAL_DENOM >= total
 }
 
 /// Monospace share of a line's non-space characters (0..=1).
@@ -1828,7 +1939,7 @@ fn line_is_code(line: &torcular_layout::SourceLine) -> bool {
     for run in &line.runs_typography {
         text.push_str(&run.text);
     }
-    line_monospace_ratio(line) >= 0.6 && looks_like_code(&text)
+    line_monospace_ratio(line) >= CODE_MONO_SHARE && looks_like_code(&text)
 }
 
 /// A cell paragraph is program content when its aggregated text is mostly
@@ -1851,6 +1962,7 @@ fn lines_are_code(lines: &[torcular_layout::SourceLine]) -> bool {
             text.push_str(&run.text);
         }
     }
+    // `mono * 5 >= total * 3` is the integer form of CODE_MONO_SHARE.
     total >= 4 && mono * 5 >= total * 3 && looks_like_code(&text)
 }
 
@@ -1948,7 +2060,7 @@ fn segment_run_groups<'a>(
     for run in runs {
         match groups.last_mut() {
             Some(group)
-                if (baseline(group[0]) - baseline(run)).abs() <= 0.5
+                if (baseline(group[0]) - baseline(run)).abs() <= BASELINE_GROUP_TOL_PT
                     && group.len() < 64 =>
             {
                 group.push(run);
@@ -2051,6 +2163,7 @@ fn line_anchored_output(
                         glyphs: Vec::new(),
                         glyph_shift: 0.0,
                         rotation_deg: line.orientation_deg,
+                        italic_shear: SYNTHETIC_ITALIC_SHEAR as f32,
                         family: 0,
                     });
                 }
@@ -2097,6 +2210,7 @@ fn line_anchored_output(
                     glyphs: Vec::new(),
                     glyph_shift: 0.0,
                     rotation_deg: line.orientation_deg,
+                    italic_shear: shear_for_angle(line.italic_angle_deg),
                     family: font_family(&line.font),
                 });
             }
@@ -2153,7 +2267,7 @@ fn line_anchored_output(
                     .map(|run| {
                         if run.baseline_pt > 0.0
                             && (run.baseline_pt - line.baseline_pt).abs()
-                                > (size * 0.15).max(0.5)
+                                > (size * RUN_SHIFT_RATIO).max(0.5)
                         {
                             run.baseline_pt
                         } else {
@@ -2176,6 +2290,9 @@ fn line_anchored_output(
                 let seg_family = dominant
                     .map(|run| font_family(&run.font))
                     .unwrap_or_else(|| font_family(&line.font));
+                let seg_shear = dominant
+                    .map(|run| shear_for_angle(run.italic_angle_deg))
+                    .unwrap_or_else(|| shear_for_angle(line.italic_angle_deg));
                 // A segment with several baselines is a merged cell pair:
                 // emit each baseline group as its own translated piece.
                 if !verbatim {
@@ -2185,13 +2302,13 @@ fn line_anchored_output(
                         segment.x_pt + segment.width_pt + 0.5,
                     );
                     if groups.len() > 1 {
+                        let group_gap = space_gap_threshold_pt(line, size);
                         for (group_index, group) in groups.iter().enumerate() {
                             let mut group_text = String::new();
                             let mut previous_end: Option<f64> = None;
                             for run in group {
                                 if let Some(end) = previous_end {
-                                    let size = if run.size_pt > 0.5 { run.size_pt } else { size };
-                                    if run.x_pt - end >= size * 0.2
+                                    if run.x_pt - end >= group_gap
                                         && !group_text.ends_with(char::is_whitespace)
                                         && !run.text.starts_with(char::is_whitespace)
                                     {
@@ -2266,6 +2383,7 @@ fn line_anchored_output(
                                 glyphs: Vec::new(),
                                 glyph_shift: 0.0,
                                 rotation_deg: 0,
+                                italic_shear: shear_for_angle(group_dominant.italic_angle_deg),
                                 family: font_family(&group_dominant.font),
                             });
                         }
@@ -2293,7 +2411,7 @@ fn line_anchored_output(
                             }
                             let run_shifted = run.baseline_pt > 0.0
                                 && (run.baseline_pt - line.baseline_pt).abs()
-                                    > (size * 0.15).max(0.5);
+                                    > (size * RUN_SHIFT_RATIO).max(0.5);
                             let run_sized = run.size_pt > 0.0
                                 && (run.size_pt - size).abs() > size * 0.05;
                             let encodable = run
@@ -2330,6 +2448,7 @@ fn line_anchored_output(
                                 },
                                 glyph_shift: 0.0,
                                 rotation_deg: 0,
+                                italic_shear: SYNTHETIC_ITALIC_SHEAR as f32,
                                 family: 0,
                             });
                         }
@@ -2348,6 +2467,7 @@ fn line_anchored_output(
                             glyphs: Vec::new(),
                             glyph_shift: 0.0,
                             rotation_deg: 0,
+                            italic_shear: shear_for_angle(line.italic_angle_deg),
                             family: font_family(&line.font),
                         });
                     }
@@ -2384,6 +2504,7 @@ fn line_anchored_output(
                     glyphs: Vec::new(),
                     glyph_shift: 0.0,
                     rotation_deg: 0,
+                    italic_shear: seg_shear,
                     family: seg_family,
                 });
             }
@@ -2423,7 +2544,7 @@ fn line_anchored_output(
                     }
                     let run_shifted = run.baseline_pt > 0.0
                         && (run.baseline_pt - line.baseline_pt).abs()
-                            > (size * 0.15).max(0.5);
+                            > (size * RUN_SHIFT_RATIO).max(0.5);
                     let run_sized = run.size_pt > 0.0
                         && (run.size_pt - size).abs() > size * 0.05;
                     let encodable = run
@@ -2460,6 +2581,7 @@ fn line_anchored_output(
                         },
                         glyph_shift: 0.0,
                         rotation_deg: 0,
+                        italic_shear: SYNTHETIC_ITALIC_SHEAR as f32,
                         family: 0,
                     });
                 }
@@ -2478,6 +2600,7 @@ fn line_anchored_output(
                     glyphs: Vec::new(),
                     glyph_shift: 0.0,
                     rotation_deg: 0,
+                    italic_shear: SYNTHETIC_ITALIC_SHEAR as f32,
                     family: 0,
                 });
             }
@@ -2590,7 +2713,7 @@ fn line_anchored_output(
                         line.baseline_pt
                     };
                     let inline_code = font_name_is_monospace(&word.font)
-                        && (mono_ratio < 0.6 || looks_like_code(&word.text));
+                        && (mono_ratio < CODE_MONO_SHARE || looks_like_code(&word.text));
                     if (run_is_math_font(&word.font, &word.text) || inline_code)
                         && !word.glyphs.is_empty()
                     {
@@ -2608,6 +2731,7 @@ fn line_anchored_output(
                             glyphs: word.glyphs.clone(),
                             glyph_shift: 0.0,
                             rotation_deg: 0,
+                            italic_shear: SYNTHETIC_ITALIC_SHEAR as f32,
                             family: 0,
                         });
                         continue;
@@ -2636,6 +2760,7 @@ fn line_anchored_output(
                         glyphs: Vec::new(),
                         glyph_shift: 0.0,
                         rotation_deg: 0,
+                        italic_shear: shear_for_angle(line.italic_angle_deg),
                         family: font_family(&word.font),
                     });
                 }
@@ -2834,6 +2959,7 @@ fn line_anchored_output(
                     glyphs,
                     glyph_shift,
                     rotation_deg: 0,
+                    italic_shear: shear_for_angle(line.italic_angle_deg),
                     family: span_family,
                 });
                 x += span_width;
@@ -2854,6 +2980,7 @@ fn line_anchored_output(
             glyphs: Vec::new(),
             glyph_shift: 0.0,
             rotation_deg: 0,
+            italic_shear: shear_for_angle(line.italic_angle_deg),
             family: font_family(&line.font),
         });
     }
@@ -3394,13 +3521,18 @@ fn translate_dual_core(
                         .first()
                         .map(|line| font_name_is_bold(&line.font))
                         .unwrap_or(false);
+                    let mut reflow_options = *options;
+                    if let Some(pitch) = source_line_pitch(&paragraph_lines, paragraph.size_pt)
+                    {
+                        reflow_options.line_skip = pitch;
+                    }
                     (
                         typeset_cell(
                             &font,
                             &text,
                             region_pt,
                             paragraph.size_pt,
-                            options,
+                            &reflow_options,
                             cell_fill,
                             cell_italic,
                             cell_bold,
@@ -3409,8 +3541,19 @@ fn translate_dual_core(
                     )
                 }
             } else {
+                let mut reflow_options = *options;
+                if let Some(pitch) = source_line_pitch(&paragraph_lines, paragraph.size_pt)
+                {
+                    reflow_options.line_skip = pitch;
+                }
                 (
-                    typeset_paragraph(&font, &text, region_pt, paragraph.size_pt, options),
+                    typeset_paragraph(
+                        &font,
+                        &text,
+                        region_pt,
+                        paragraph.size_pt,
+                        &reflow_options,
+                    ),
                     false,
                 )
             };
@@ -3530,7 +3673,7 @@ fn translate_dual_core(
         // baselines (formula sub/superscripts, table subscripts), so a row's
         // pieces can differ by fractions of a point: cluster on a tolerance
         // instead of demanding an exact key.
-        let row_tolerance = 0.7;
+        let row_tolerance = PLACED_ROW_TOL_PT;
         let mut flat: Vec<(f64, String)> = Vec::new();
         for (output, _, _, _, _, _, _, _) in page_out.iter() {
             if let Some(output) = output {
@@ -3735,8 +3878,8 @@ fn translate_dual_core(
                 // untranslated leak from that legitimate original.
                 let probe_letters = probe_prefix.chars().filter(|ch| ch.is_alphabetic()).count();
                 let skip_leak = lines_are_code(&paragraph_lines)
-                    || probe_tokens.len() < 8
-                    || probe_letters < 8
+                    || probe_tokens.len() < PROBE_MIN_TOKENS
+                    || probe_letters < PROBE_MIN_TOKENS
                     || page_placed_original[page_index]
                         .iter()
                         .any(|line| line.contains(&probe_tokens));
@@ -4174,7 +4317,7 @@ fn translate_dual_core(
                 // oblique shear; a rotated line rotates the whole matrix
                 // (shear and horizontal scale included) about its origin.
                 let shear = if line.italic {
-                    SYNTHETIC_ITALIC_SHEAR
+                    f64::from(line.italic_shear)
                 } else {
                     0.0
                 };
@@ -4825,7 +4968,7 @@ pub fn verify_dual(
         }
         let prefix_tokens = tokens(&check.source_prefix);
         if !check.skip_leak
-            && prefix_tokens.len() >= 8
+            && prefix_tokens.len() >= PROBE_MIN_TOKENS
             && page_lines.iter().any(|line| line.contains(&prefix_tokens))
         {
             leaked.push((check.out_page, check.source_prefix.clone()));
@@ -5289,12 +5432,14 @@ mod tests {
                 font: "Helvetica".into(),
                 glyphs: Vec::new(),
                 fill_rgb: [0, 0, 0],
+                italic_angle_deg: 0.0,
             }],
             font: "Helvetica".into(),
             span_text: String::new(),
             style_spans: Vec::new(),
             words: Vec::new(),
             orientation_deg: 0,
+            italic_angle_deg: 0.0,
             size_pt: 9.0,
         };
         let lines = vec![slot("first cell line", 100.0), slot("second line", 90.0)];
@@ -5876,6 +6021,7 @@ mod pdf_native_tests {
                     glyph("c", 30.0, 120.0),
                 ],
                 fill_rgb: [0, 0, 0],
+                italic_angle_deg: 0.0,
             }],
             ..Default::default()
         };
@@ -5891,6 +6037,63 @@ mod pdf_native_tests {
         assert_eq!(font_family("GTARZZ+NimbusRomNo9L-Medi"), 2);
         assert_eq!(font_family("OVQUHK+CourierNewPSMT"), 3);
         assert_eq!(font_family("UnknownFace"), 0);
+    }
+
+    #[test]
+    fn synthetic_shear_follows_the_source_italic_angle() {
+        // tan(/ItalicAngle) when the descriptor carries one …
+        let shear = shear_for_angle(-12.0);
+        assert!((shear - (-12.0f32).to_radians().tan()).abs() < 1e-6);
+        // … and the 12° typographic fallback for upright/unknown faces.
+        assert!(
+            (shear_for_angle(0.0) - SYNTHETIC_ITALIC_SHEAR as f32).abs() < 1e-6,
+            "fallback = tan(ITALIC_FALLBACK_DEG)"
+        );
+        assert!((ITALIC_FALLBACK_DEG.to_radians().tan() - SYNTHETIC_ITALIC_SHEAR).abs() < 1e-4);
+    }
+
+    #[test]
+    fn space_gap_uses_the_painted_whitespace_advance() {
+        let m = 1_000_000.0_f64;
+        let glyph = |text: &str, advance: f64| torcular_layout::SourceGlyph {
+            text: text.into(),
+            x_pt: 0.0,
+            y_pt: 0.0,
+            advance_pt: advance,
+        };
+        let line = torcular_layout::SourceLine {
+            size_pt: 10.0,
+            runs_typography: vec![torcular_layout::SourceRun {
+                text: "a b".into(),
+                size_pt: 10.0,
+                glyphs: vec![glyph("a", 5.0), glyph(" ", 2.5), glyph("b", 5.0)],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // 0.8 × the painted space advance (2.5 pt), not the 0.2 em fallback.
+        assert!((space_gap_threshold_pt(&line, 10.0) - 2.0).abs() < 1e-9);
+        // No painted spaces → 0.2 em = 0.8 × the 0.25 em Latin standard.
+        let bare = torcular_layout::SourceLine {
+            size_pt: 10.0,
+            ..Default::default()
+        };
+        assert!((space_gap_threshold_pt(&bare, 10.0) - 2.0).abs() < 1e-9);
+        let _ = m;
+    }
+
+    #[test]
+    fn reflow_pitch_comes_from_the_source_baselines() {
+        let line = |y: f64| torcular_layout::SourceLine {
+            baseline_pt: y,
+            ..Default::default()
+        };
+        // 12 pt leading on a 10 pt face → pitch 1.2 replaces the 1.5 guess.
+        let lines = vec![line(100.0), line(88.0), line(76.0)];
+        assert!((source_line_pitch(&lines, 10.0).unwrap() - 1.2).abs() < 1e-9);
+        // Degenerate: single line, or a pitch outside the 1.0–3.0 band.
+        assert!(source_line_pitch(&lines[..1], 10.0).is_none());
+        assert!(source_line_pitch(&[line(100.0), line(10.0)], 10.0).is_none());
     }
 
     #[test]
