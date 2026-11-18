@@ -1298,37 +1298,92 @@ fn probeable_source(lines: &[torcular_layout::SourceLine], fallback: &str) -> St
     if lines.is_empty() {
         return fallback.to_string();
     }
-    let mut out = String::new();
+    // Probe ONE visual baseline of ONE line.  A paragraph's lines can
+    // merge several baselines (a code cell, a formula row), and a prefix
+    // that spans rows can never match the per-row placed whitelist — kept
+    // content then read as a false leak (ER2003 code listing, ECS/paper
+    // formulas).  Runs on the first baseline with enough letters win;
+    // math runs and notation-heavy lines are skipped (they are kept
+    // verbatim by design).
+    let mut short: Option<String> = None;
     for line in lines {
-        let text = line.translation_text();
         if line_is_formula(line) {
             continue;
         }
-        if !line.style_spans.iter().any(|span| span_is_math(line, span)) {
-            out.push_str(text);
-            out.push(' ');
+        let mut text = String::new();
+        let runs: Vec<&torcular_layout::SourceRun> = line
+            .runs_typography
+            .iter()
+            .filter(|run| !run.text.trim().is_empty())
+            .collect();
+        if runs.is_empty() {
+            text = line.translation_text().to_string();
+        } else {
+            let baseline = |run: &torcular_layout::SourceRun| {
+                if run.baseline_pt > 0.0 {
+                    run.baseline_pt
+                } else {
+                    line.baseline_pt
+                }
+            };
+            let first_baseline = baseline(runs[0]);
+            let mut sorted = runs.clone();
+            sorted.sort_by(|a, b| {
+                a.x_pt
+                    .partial_cmp(&b.x_pt)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            let mut previous_end: Option<f64> = None;
+            for run in sorted {
+                if (baseline(run) - first_baseline).abs() > 0.7 {
+                    continue;
+                }
+                if run_is_math_font(&run.font, &run.text) {
+                    continue;
+                }
+                if let Some(end) = previous_end {
+                    let size = run.size_pt.max(1.0);
+                    if run.x_pt - end >= size * 0.2
+                        && !text.ends_with(char::is_whitespace)
+                        && !run.text.starts_with(char::is_whitespace)
+                    {
+                        text.push(' ');
+                    }
+                }
+                previous_end = Some(run.x_pt + run.advance_pt);
+                text.push_str(&run.text);
+            }
+        }
+        if text.trim().is_empty() || probe_has_notation(&text) {
             continue;
         }
-        let chars: Vec<char> = text.chars().collect();
-        let mut cursor = 0usize;
-        for span in &line.style_spans {
-            let start = (span.start as usize).min(chars.len());
-            let end = (span.end as usize).min(chars.len());
-            if start > cursor {
-                out.extend(chars[cursor..start].iter());
-            }
-            if !span_is_math(line, span) && end > start {
-                out.extend(chars[start..end].iter());
-            }
-            cursor = end.max(cursor);
+        let letters = text.chars().filter(|ch| ch.is_alphabetic()).count();
+        if letters >= 8 {
+            return text;
         }
-        if cursor < chars.len() {
-            out.extend(chars[cursor..].iter());
+        if short.is_none() {
+            short = Some(text);
         }
-        out.push(' ');
     }
-    out
+    short.unwrap_or_default()
 }
+
+/// Notation-heavy probe text: formula content kept verbatim.  Greek,
+/// relations, operators and big symbols appear in formulas, not in a
+/// translatable prose sample.
+fn probe_has_notation(text: &str) -> bool {
+    text.chars().any(|ch| {
+        matches!(ch,
+            '=' | '<' | '>' | '≤' | '≥' | '≠' | '≈' | '≡' | '∼' | '∝'
+            | '∑' | '∏' | '∫' | '∂' | '∇' | '√' | '∞' | '∀' | '∃'
+            | '∈' | '∉' | '⊂' | '⊃' | '⊆' | '∪' | '∩' | '∅'
+            | '→' | '←' | '↔' | '⇒' | '⇐' | '↦' | '∘'
+            | 'α'..='ω' | 'Α'..='Ω'
+            | '⟨' | '⟩' | '⌊' | '⌋' | '⌈' | '⌉' | '∗' | '⊕' | '⊗'
+        )
+    })
+}
+
 
 /// Translates `text` while keeping protected tokens (URLs, DOIs, e-mail
 /// addresses, arXiv identifiers) byte-identical: only the prose between
@@ -1504,8 +1559,10 @@ fn translate_protected(
     let mut out = String::new();
     let mut cursor = 0usize;
     for (index, (start, end)) in spans.iter().enumerate() {
-        let start = (*start as usize).min(chars.len());
-        let end = (*end as usize).min(chars.len());
+        // Defensive: a caller-provided range is clamped into the text and
+        // never rewinds the cursor (an inverted range used to panic here).
+        let start = (*start as usize).min(chars.len()).max(cursor);
+        let end = (*end as usize).min(chars.len()).max(start);
         if start > cursor {
             let piece: String = chars[cursor..start].iter().collect();
             out.push_str(&provider.translate(
@@ -3655,7 +3712,8 @@ fn translate_dual_core(
                 // a ghost layer, and digits alone cannot distinguish a real
                 // untranslated leak from that legitimate original.
                 let probe_letters = probe_prefix.chars().filter(|ch| ch.is_alphabetic()).count();
-                let skip_leak = probe_tokens.len() < 8
+                let skip_leak = lines_are_code(&paragraph_lines)
+                    || probe_tokens.len() < 8
                     || probe_letters < 8
                     || page_placed_original[page_index]
                         .iter()
@@ -3813,14 +3871,19 @@ fn translate_dual_core(
                         // continuation pages use the same rule).
                         let mut resource_name = line.font.as_bytes().to_vec();
                         let mut font_object: Option<&Font> = None;
+                        // Exact /BaseFont match first: several subsets of
+                        // one family (AAAABH+CambriaMath vs
+                        // AAAABG+CambriaMath) strip to the same name, and
+                        // the wrong subset cannot encode the line (this is
+                        // how formula lines were dropped).
                         if let Some(found) = clone_fonts.get(&resource_name) {
-                            if font_names_match(found.base_name.as_ref(), &line.font) {
+                            if found.base_name.as_ref() == line.font {
                                 font_object = Some(found);
                             }
                         }
                         if font_object.is_none() {
                             for (name, found) in clone_fonts.iter() {
-                                if font_names_match(found.base_name.as_ref(), &line.font) {
+                                if found.base_name.as_ref() == line.font {
                                     resource_name = name.clone();
                                     font_object = Some(found);
                                     break;
@@ -3834,11 +3897,20 @@ fn translate_dual_core(
                             }
                         }
                         if font_object.is_none() {
-                            if let Some(declared) =
-                                form_fonts.iter().find(|found| {
-                                    font_names_match(&found.base_name, &line.font)
-                                })
-                            {
+                            // Exact /BaseFont first: forms can declare
+                            // several subsets of one family (CambriaMath),
+                            // and the prefix-insensitive match used to pick
+                            // a different subset that cannot encode the
+                            // line (bold math labels were dropped).
+                            let declared = form_fonts
+                                .iter()
+                                .find(|found| found.base_name == line.font)
+                                .or_else(|| {
+                                    form_fonts.iter().find(|found| {
+                                        font_names_match(&found.base_name, &line.font)
+                                    })
+                                });
+                            if let Some(declared) = declared {
                                 // Import the form's font under a fresh page
                                 // resource name: the page stream can only
                                 // reference fonts its own resources declare.
@@ -3875,6 +3947,32 @@ fn translate_dual_core(
                                             .map(|(_, loaded)| loaded);
                                     }
                                 }
+                            }
+                        }
+                        if font_object.is_none() {
+                            // Prefix-insensitive fallback (the clone font's
+                            // base name may have dropped the subset prefix):
+                            // prefer the candidate that can actually encode
+                            // this line's text.
+                            let mut candidates: Vec<(&Vec<u8>, &Font)> = clone_fonts
+                                .iter()
+                                .filter(|(_, found)| {
+                                    font_names_match(found.base_name.as_ref(), &line.font)
+                                })
+                                .collect();
+                            if candidates.len() > 1 {
+                                if let Some(index) = candidates
+                                    .iter()
+                                    .position(|(_, found)| {
+                                        found.encodes_text_faithfully(&line.text)
+                                    })
+                                {
+                                    candidates.swap(0, index);
+                                }
+                            }
+                            if let Some((name, found)) = candidates.first() {
+                                resource_name = (*name).clone();
+                                font_object = Some(*found);
                             }
                         }
                         if let Some(font_object) = font_object {
