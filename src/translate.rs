@@ -763,6 +763,10 @@ pub struct TypesetLine {
     /// Synthetic-oblique shear for this line: tan of the source face's
     /// /ItalicAngle, or tan(12°) when the face carries no angle.
     pub italic_shear: f32,
+    /// Per-span bold override: when Some(true), this line's translated
+    /// text is emitted in the bold companion (or fill+stroke for
+    /// companion faces).  Populated from the span's bold flag.
+    pub bold_override: Option<bool>,
     /// Output-face family for translated text: 0 = main font (the CJK
     /// face passed to the writer), 1 = sans, 2 = serif, 3 = monospace
     /// companion.  Companion selection follows the SOURCE face's family;
@@ -1015,6 +1019,7 @@ pub fn typeset_cell(
             glyph_shift: 0.0,
             rotation_deg: 0,
             italic_shear: SYNTHETIC_ITALIC_SHEAR as f32,
+            bold_override: None,
             family: 0,
         })
         .collect();
@@ -1112,6 +1117,7 @@ pub fn cell_slot_output(
             glyph_shift: 0.0,
             rotation_deg: 0,
             italic_shear: shear_for_angle(line.italic_angle_deg),
+            bold_override: None,
             family: font_family(&line.font),
         });
     }
@@ -1199,6 +1205,7 @@ pub fn typeset_paragraph(
             glyph_shift: 0.0,
             rotation_deg: 0,
             italic_shear: SYNTHETIC_ITALIC_SHEAR as f32,
+            bold_override: None,
             family: 0,
                 })
                 .collect();
@@ -1237,6 +1244,7 @@ pub fn typeset_paragraph(
             glyph_shift: 0.0,
             rotation_deg: 0,
             italic_shear: SYNTHETIC_ITALIC_SHEAR as f32,
+            bold_override: None,
             family: 0,
         })
         .collect();
@@ -2516,6 +2524,7 @@ fn line_anchored_output(
                         glyph_shift: 0.0,
                         rotation_deg: line.orientation_deg,
                         italic_shear: SYNTHETIC_ITALIC_SHEAR as f32,
+                        bold_override: None,
                         family: 0,
                     });
                 }
@@ -2563,6 +2572,7 @@ fn line_anchored_output(
                     glyph_shift: 0.0,
                     rotation_deg: line.orientation_deg,
                     italic_shear: shear_for_angle(line.italic_angle_deg),
+                    bold_override: None,
                     family: font_family(&line.font),
                 });
             }
@@ -2736,6 +2746,7 @@ fn line_anchored_output(
                                 glyph_shift: 0.0,
                                 rotation_deg: 0,
                                 italic_shear: shear_for_angle(group_dominant.italic_angle_deg),
+                                bold_override: None,
                                 family: font_family(&group_dominant.font),
                             });
                         }
@@ -2801,6 +2812,7 @@ fn line_anchored_output(
                                 glyph_shift: 0.0,
                                 rotation_deg: 0,
                                 italic_shear: SYNTHETIC_ITALIC_SHEAR as f32,
+                                bold_override: None,
                                 family: 0,
                             });
                         }
@@ -2820,6 +2832,7 @@ fn line_anchored_output(
                             glyph_shift: 0.0,
                             rotation_deg: 0,
                             italic_shear: shear_for_angle(line.italic_angle_deg),
+                            bold_override: None,
                             family: font_family(&line.font),
                         });
                     }
@@ -2857,6 +2870,7 @@ fn line_anchored_output(
                     glyph_shift: 0.0,
                     rotation_deg: 0,
                     italic_shear: seg_shear,
+                    bold_override: None,
                     family: seg_family,
                 });
             }
@@ -2934,6 +2948,7 @@ fn line_anchored_output(
                         glyph_shift: 0.0,
                         rotation_deg: 0,
                         italic_shear: SYNTHETIC_ITALIC_SHEAR as f32,
+                        bold_override: None,
                         family: 0,
                     });
                 }
@@ -2953,6 +2968,7 @@ fn line_anchored_output(
                     glyph_shift: 0.0,
                     rotation_deg: 0,
                     italic_shear: SYNTHETIC_ITALIC_SHEAR as f32,
+                    bold_override: None,
                     family: 0,
                 });
             }
@@ -3084,6 +3100,7 @@ fn line_anchored_output(
                             glyph_shift: 0.0,
                             rotation_deg: 0,
                             italic_shear: SYNTHETIC_ITALIC_SHEAR as f32,
+                            bold_override: None,
                             family: 0,
                         });
                         continue;
@@ -3113,6 +3130,7 @@ fn line_anchored_output(
                         glyph_shift: 0.0,
                         rotation_deg: 0,
                         italic_shear: shear_for_angle(line.italic_angle_deg),
+                        bold_override: None,
                         family: font_family(&word.font),
                     });
                 }
@@ -3312,6 +3330,7 @@ fn line_anchored_output(
                     glyph_shift,
                     rotation_deg: 0,
                     italic_shear: shear_for_angle(line.italic_angle_deg),
+                    bold_override: Some(bold),
                     family: span_family,
                 });
                 x += span_width;
@@ -3333,6 +3352,7 @@ fn line_anchored_output(
             glyph_shift: 0.0,
             rotation_deg: 0,
             italic_shear: shear_for_angle(line.italic_angle_deg),
+            bold_override: None,
             family: font_family(&line.font),
         });
     }
@@ -4495,7 +4515,7 @@ fn translate_dual_core(
                 // Per-LINE weight: the source line's face decides (headings
                 // and emphasised body lines inside a mixed paragraph keep
                 // their contrast; verbatim lines bypass this branch).
-                let want_bold = *bold || line.bold;
+                let want_bold = *bold || line.bold || line.bold_override == Some(true);
                 // Family companion: the source face's family selects the
                 // output face; a companion that cannot map this line's
                 // characters (CJK target text) falls back to the main face.
