@@ -3513,6 +3513,11 @@ pub enum TranslateMock {
     /// non-ASCII within Unicode up to char::MAX): identical lengths and
     /// spacing, so layout comparison is exact.
     Shift,
+    /// Real LLM translation via an Anthropic-compatible Messages API
+    /// (Anthropic, DeepSeek, self-hosted proxies).  Configured via
+    /// `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_BASE_URL` / `ANTHROPIC_MODEL`
+    /// environment variables.
+    Llm,
 }
 
 pub fn translate_dual(
@@ -3790,6 +3795,19 @@ fn translate_dual_core(
         TranslateMock::Zh => Box::new(torcular_layout::MockZhProvider::default()),
         TranslateMock::Perturb => Box::new(PerturbationProvider::new(seed, 15, 60)),
         TranslateMock::Shift => Box::new(torcular_layout::ShiftMockProvider::default()),
+        TranslateMock::Llm => {
+            let lang_out = std::env::var("TARGET_LANG").unwrap_or_else(|_| "Chinese".to_string());
+            let llm = crate::llm::AnthropicProvider::from_env(&lang_out)
+                .expect(
+                    "LLM mode requires ANTHROPIC_AUTH_TOKEN environment variable"
+                );
+            eprintln!(
+                "LLM provider: base={} model={}",
+                std::env::var("ANTHROPIC_BASE_URL").as_deref().unwrap_or("default"),
+                std::env::var("ANTHROPIC_MODEL").as_deref().unwrap_or("deepseek-chat"),
+            );
+            Box::new(llm)
+        }
     };
     ir.apply_translation(provider.as_mut());
     let cross_page_units = count_cross_page_units(&ir, &page_source_lines);
@@ -3956,8 +3974,10 @@ fn translate_dual_core(
             // re-wrap in the output font's metrics.  Vertical-line
             // paragraphs stay on the reflow path (their SourceLine
             // "baseline" is an x-projection; anchoring is horizontal).
-            let force_anchored =
-                matches!(mock, TranslateMock::Shift) && !paragraph.has_vertical_line;
+            // Only the saturation mock (Shift) guarantees equal-length
+            // translations; the LLM produces variable-length text.
+            let force_anchored = matches!(mock, TranslateMock::Shift)
+                && !paragraph.has_vertical_line;
             // Cell paragraphs must re-flow inside their cell box: line
             // anchoring would emit each source line separately and break
             // the cell's translation unit.
