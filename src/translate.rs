@@ -4008,6 +4008,22 @@ fn translate_dual_core(
                 && (paragraph.line_anchored || force_anchored || rotated)
                 && !paragraph_lines.is_empty()
                 && !paragraph.has_vertical_line;
+            // NATIVE mode: prose paragraphs get an expanded region —
+            // from the paragraph's top to the page bottom — so the
+            // re-flowed text can use as many lines as it needs at the
+            // source font size (zh→en +59%, zh→ru +74% are absorbed by
+            // extra lines, not by shrinking the font).
+            let effective_region = if native_prose {
+                let page_bottom = page_h * 0.06; // 6% bottom margin
+                [
+                    region_pt[0], // left: column left
+                    page_bottom, // bottom: page bottom margin
+                    region_pt[2], // right: column right
+                    region_pt[3], // top: paragraph top (unchanged)
+                ]
+            } else {
+                region_pt
+            };
             let (output, line_anchored) = if anchored {
                 (
                     line_anchored_output(
@@ -4091,7 +4107,7 @@ fn translate_dual_core(
                     typeset_paragraph(
                         &font,
                         &text,
-                        region_pt,
+                        effective_region,
                         paragraph.size_pt,
                         &effective_options(&reflow_options),
                     ),
