@@ -3996,12 +3996,12 @@ fn translate_dual_core(
             let is_content = lines_are_code(&paragraph_lines)
                 || paragraph_lines.iter().all(|line| line_is_formula(line))
                 || rotated;
-            let has_typography = paragraph_lines
-                .iter()
-                .any(|line| !line.style_spans.is_empty());
+            // NATIVE mode: ALL prose re-flows naturally (style spans
+            // are flattened to the paragraph's dominant face — this is
+            // the native-reading-experience trade-off).  Only CONTENT
+            // (formulas, code, rotated labels) keeps line anchoring.
             let native_prose = options.layout == LayoutStrategy::Native
                 && !is_content
-                && !has_typography
                 && !paragraph.cell;
             let anchored = !paragraph.cell
                 && !native_prose
