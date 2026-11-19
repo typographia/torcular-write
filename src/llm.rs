@@ -13,6 +13,7 @@
 //!   `ANTHROPIC_MODEL`      — model name (default: `deepseek-chat`)
 
 use std::collections::HashMap;
+use std::io::Write;
 
 use torcular_layout::TranslationProvider;
 
@@ -48,6 +49,10 @@ pub struct AnthropicProvider {
     pub last_output_tokens: u32,
     pub total_input_tokens: u32,
     pub total_output_tokens: u32,
+    /// Optional JSONL log of every request/response pair (set via
+    /// `TORCULAR_LLM_LOG` env var).  Each line: {"id":N,"input":"…",
+    /// "output":"…","in_tokens":N,"out_tokens":N}
+    pub log_path: Option<std::path::PathBuf>,
 }
 
 impl AnthropicProvider {
@@ -60,6 +65,12 @@ impl AnthropicProvider {
         model: impl Into<String>,
         lang_out: impl Into<String>,
     ) -> Self {
+        let log_path = std::env::var("TORCULAR_LLM_LOG")
+            .ok()
+            .map(std::path::PathBuf::from);
+        if let Some(ref lp) = log_path {
+            eprintln!("LLM log: {lp:?}");
+        }
         Self {
             api_key: api_key.into(),
             base_url: base_url.into(),
@@ -71,6 +82,7 @@ impl AnthropicProvider {
             last_output_tokens: 0,
             total_input_tokens: 0,
             total_output_tokens: 0,
+            log_path,
         }
     }
 
@@ -83,6 +95,25 @@ impl AnthropicProvider {
         let model = std::env::var("ANTHROPIC_MODEL")
             .unwrap_or_else(|_| "deepseek-chat".to_string());
         Some(Self::new(api_key, base_url, model, lang_out))
+    }
+
+    /// Appends one request/response pair to the JSONL log.
+    fn log_call(&self, id: u32, input: &str, output: &str) {
+        let Some(path) = &self.log_path else {
+            return;
+        };
+        let entry = serde_json::json!({
+            "id": id,
+            "input": input,
+            "output": output,
+        });
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(file, "{}", entry);
+        }
     }
 
     /// Calls the Anthropic Messages API.
@@ -156,9 +187,48 @@ impl TranslationProvider for AnthropicProvider {
         if text.trim().is_empty() {
             return text.to_string();
         }
+        // Normalize Wingdings bullet markers: 'n ' and '§ ' at line starts
+        // are bullet markers from Symbol font (Wingdings maps 0x6E → ■,
+        // 0xA7 → ▪), not letters.  Replacing them with Unicode bullets
+        // ensures the LLM sees proper list markers and preserves them.
+        let normalized: String = text
+            .lines()
+            .map(|line| {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("n ") {
+                    line.replacen("n ", "\u{2022} ", 1)
+                } else if trimmed.starts_with("§ ") {
+                    line.replacen("§ ", "\u{25AA} ", 1)
+                } else if trimmed == "n" {
+                    line.replacen("n", "\u{2022}", 1)
+                } else if trimmed == "§" {
+                    line.replacen("§", "\u{25AA}", 1)
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        // Normalize Wingdings bullet markers: 'n ' and '§ ' at line starts
+        // are bullet markers from Symbol font, not letters.
+        let normalized: String = text
+            .lines()
+            .map(|line| {
+                if line.trim_start().starts_with("n ") {
+                    line.replacen("n ", "\u{2022} ", 1)
+                } else if line.trim_start().starts_with("§ ") {
+                    line.replacen("§ ", "\u{25AA} ", 1)
+                } else {
+                    line.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
         self.calls += 1;
-        match self.call_api(text) {
+        let api_text: &str = &normalized;
+        match self.call_api(api_text) {
             Ok(translation) => {
+                self.log_call(paragraph_id, api_text, &translation);
                 self.cache.insert(paragraph_id, translation.clone());
                 translation
             }
@@ -167,8 +237,7 @@ impl TranslationProvider for AnthropicProvider {
                     "LLM translate error (paragraph {}): {} — falling back to original",
                     paragraph_id, err
                 );
-                // Fallback: return the original text unchanged (the
-                // paragraph will still be placed, just untranslated).
+                self.log_call(paragraph_id, api_text, &format!("ERROR: {err}"));
                 text.to_string()
             }
         }
