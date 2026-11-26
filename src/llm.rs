@@ -117,6 +117,7 @@ impl AnthropicProvider {
     }
 
     /// Calls the Anthropic Messages API.
+    #[cfg(not(target_arch = "wasm32"))]
     fn call_api(&self, text: &str) -> Result<String, String> {
         let url = format!("{}/v1/messages", self.base_url.trim_end_matches('/'));
         let body = serde_json::json!({
@@ -174,6 +175,13 @@ impl AnthropicProvider {
             );
         }
         Ok(text)
+    }
+
+    /// wasm has no blocking HTTP client in this crate; the web build supplies
+    /// translations through its own bridge instead of the Rust provider.
+    #[cfg(target_arch = "wasm32")]
+    fn call_api(&self, _text: &str) -> Result<String, String> {
+        Err("the Anthropic provider is not available in wasm; use the JS bridge".to_string())
     }
 }
 
