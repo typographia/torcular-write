@@ -7,6 +7,7 @@ pub mod annotation;
 pub mod llm;
 pub mod translate;
 pub mod formfill;
+pub mod xfdf;
 
 use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, MetadataProvider};
