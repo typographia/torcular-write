@@ -1365,6 +1365,7 @@ fn push_original_glyphs(
                 torcular_content::DecodedText::Char(ch) => decoded.push(ch),
                 torcular_content::DecodedText::Shared(text) => decoded.push_str(&text),
                 torcular_content::DecodedText::Owned(text) => decoded.push_str(&text),
+                torcular_content::DecodedText::Unmapped => {}
             }
             (bytes, font.width(code), decoded)
         } else {
@@ -1397,6 +1398,7 @@ fn push_original_glyphs(
                                 torcular_content::DecodedText::Owned(text) => {
                                     decoded.push_str(&text)
                                 }
+                                torcular_content::DecodedText::Unmapped => {}
                             }
                         }
                         bytes.extend_from_slice(&codes);
