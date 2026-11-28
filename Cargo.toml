@@ -14,6 +14,7 @@ torcular-layout = { path = "../torcular-layout" }
 # Calculation-order execution drives `/AA` scripts through a provider; no JS
 # engine is linked here (the `qjs` feature stays a `torcular-js` choice).
 torcular-js = { path = "../torcular-js" }
+torcular-xfa = { path = "../torcular-xfa" }
 skrifa = "0.45"
 subsetter = "0.2"
 serde = { workspace = true }
