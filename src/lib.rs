@@ -395,6 +395,21 @@ impl PdfWriter {
         font_data: Option<&[u8]>,
         mode: WriteMode,
     ) -> Result<Vec<u8>, WriteError> {
+        Self::append_text_overlay_with_options_and_annotations(
+            input, items, font_data, mode, &[],
+        )
+    }
+
+    /// Overlay plus annotation text edits in one serialisation pass.  Empty
+    /// edits take exactly the no-annotation path, so existing output stays
+    /// byte-identical.
+    pub fn append_text_overlay_with_options_and_annotations(
+        input: &PdfFile,
+        items: &[OverlayText],
+        font_data: Option<&[u8]>,
+        mode: WriteMode,
+        annotations: &[annotation::AnnotationTextEdit],
+    ) -> Result<Vec<u8>, WriteError> {
         if input.version.is_none() {
             return Err(WriteError::NotPdf);
         }
@@ -404,6 +419,7 @@ impl PdfWriter {
         let original = (mode == WriteMode::Incremental).then(|| document.clone());
 
         write_overlay_body(&mut document, items, font_data)?;
+        annotation::update_annotation_texts(&mut document, annotations)?;
 
         save_edited(input, original, document)
     }
@@ -446,6 +462,21 @@ impl PdfWriter {
         font_data: Option<&[u8]>,
         mode: WriteMode,
     ) -> Result<SurgicalWrite, WriteError> {
+        Self::append_text_overlay_surgical_selected_and_annotations(
+            input, items, selection, search, font_data, mode, &[],
+        )
+    }
+
+    /// Surgical overlay plus annotation text edits in one write.
+    pub fn append_text_overlay_surgical_selected_and_annotations(
+        input: &PdfFile,
+        items: &[OverlayText],
+        selection: Option<&BTreeMap<u32, Vec<torcular_layout::Rect>>>,
+        search: &FontSearch,
+        font_data: Option<&[u8]>,
+        mode: WriteMode,
+        annotations: &[annotation::AnnotationTextEdit],
+    ) -> Result<SurgicalWrite, WriteError> {
         if input.version.is_none() {
             return Err(WriteError::NotPdf);
         }
@@ -476,6 +507,7 @@ impl PdfWriter {
             stripped.push(StrippedPageStats { page, stats });
         }
         write_overlay_body(&mut document, items, font_data)?;
+        annotation::update_annotation_texts(&mut document, annotations)?;
         let bytes = save_edited(input, original, document)?;
         Ok(SurgicalWrite {
             bytes,
@@ -500,6 +532,7 @@ impl PdfWriter {
             &FontSearch::default(),
             None,
             WriteMode::Full,
+            &[],
         )
     }
 
@@ -510,7 +543,7 @@ impl PdfWriter {
         replacements: &[TextReplacement],
         search: &FontSearch,
     ) -> Result<Vec<u8>, WriteError> {
-        Self::replace_text_in_place_impl(input, replacements, search, None, WriteMode::Full)
+        Self::replace_text_in_place_impl(input, replacements, search, None, WriteMode::Full, &[])
     }
 
     /// In-place replacement with an embedded fallback font for targets the
@@ -527,6 +560,7 @@ impl PdfWriter {
             &FontSearch::default(),
             Some(font_data),
             WriteMode::Full,
+            &[],
         )
     }
 
@@ -544,6 +578,7 @@ impl PdfWriter {
             search,
             Some(font_data),
             WriteMode::Full,
+            &[],
         )
     }
 
@@ -557,7 +592,28 @@ impl PdfWriter {
         font_data: Option<&[u8]>,
         mode: WriteMode,
     ) -> Result<Vec<u8>, WriteError> {
-        Self::replace_text_in_place_impl(input, replacements, search, font_data, mode)
+        Self::replace_text_in_place_impl(input, replacements, search, font_data, mode, &[])
+    }
+
+    /// In-place text replacement plus annotation text edits in one write.
+    /// When only annotations need editing, an empty replacement list is
+    /// allowed.
+    pub fn replace_text_in_place_with_options_and_annotations(
+        input: &PdfFile,
+        replacements: &[TextReplacement],
+        search: &FontSearch,
+        font_data: Option<&[u8]>,
+        mode: WriteMode,
+        annotations: &[annotation::AnnotationTextEdit],
+    ) -> Result<Vec<u8>, WriteError> {
+        Self::replace_text_in_place_impl(
+            input,
+            replacements,
+            search,
+            font_data,
+            mode,
+            annotations,
+        )
     }
 
     fn replace_text_in_place_impl(
@@ -566,11 +622,12 @@ impl PdfWriter {
         search: &FontSearch,
         font_data: Option<&[u8]>,
         mode: WriteMode,
+        annotations: &[annotation::AnnotationTextEdit],
     ) -> Result<Vec<u8>, WriteError> {
         if input.version.is_none() {
             return Err(WriteError::NotPdf);
         }
-        if replacements.is_empty() {
+        if replacements.is_empty() && annotations.is_empty() {
             return Err(WriteError::Edit("no replacements supplied".to_string()));
         }
         let mut document = input
@@ -627,25 +684,28 @@ impl PdfWriter {
                 &mut stats,
             )?;
         }
-        if stats.replaced == 0 {
-            return Err(WriteError::Edit(
-                "no matching text operators were found".to_string(),
-            ));
+        if !replacements.is_empty() {
+            if stats.replaced == 0 {
+                return Err(WriteError::Edit(
+                    "no matching text operators were found".to_string(),
+                ));
+            }
+            let expected = replacements
+                .iter()
+                .map(|replacement| normalize_source(&replacement.source))
+                .collect::<BTreeSet<_>>();
+            let missing = expected
+                .difference(&stats.matched)
+                .cloned()
+                .collect::<Vec<_>>();
+            if !missing.is_empty() {
+                return Err(WriteError::Edit(format!(
+                    "text not found in the page content streams: {}",
+                    missing.join(", ")
+                )));
+            }
         }
-        let expected = replacements
-            .iter()
-            .map(|replacement| normalize_source(&replacement.source))
-            .collect::<BTreeSet<_>>();
-        let missing = expected
-            .difference(&stats.matched)
-            .cloned()
-            .collect::<Vec<_>>();
-        if !missing.is_empty() {
-            return Err(WriteError::Edit(format!(
-                "text not found in the page content streams: {}",
-                missing.join(", ")
-            )));
-        }
+        annotation::update_annotation_texts(&mut document, annotations)?;
         save_edited(input, original, document)
     }
 
