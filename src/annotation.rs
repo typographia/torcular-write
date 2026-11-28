@@ -724,7 +724,7 @@ fn update_annotation_texts_impl(
             .map(|name| String::from_utf8_lossy(name).into_owned())
             .unwrap_or_default();
         if subtype == "Widget" {
-            let Ok(plan) = plan_text_widget(document, edit.annotation, &edit.text, search) else {
+            let Ok(plan) = plan_text_widget(document, edit.annotation, &edit.text, search, font_data) else {
                 continue;
             };
             apply_text_widget(document, plan)?;
@@ -1329,8 +1329,9 @@ pub fn preflight_text_widget(
     widget: ObjectId,
     value: &str,
     search: &FontSearch,
+    font_data: Option<&[u8]>,
 ) -> Result<(), WidgetTextSkip> {
-    plan_text_widget(document, widget, value, search).map(|_| ())
+    plan_text_widget(document, widget, value, search, font_data).map(|_| ())
 }
 
 struct TextWidgetPlan {
@@ -1353,6 +1354,7 @@ fn plan_text_widget(
     widget: ObjectId,
     value: &str,
     search: &FontSearch,
+    font_data: Option<&[u8]>,
 ) -> Result<TextWidgetPlan, WidgetTextSkip> {
     let Some(facts) = widget_facts(document, widget) else {
         return Err(widget_skip("not_a_widget"));
@@ -1418,13 +1420,6 @@ fn plan_text_widget(
         acroform.as_ref(),
     )
     .ok_or_else(|| widget_skip("layout"))?;
-    if !generated.missing_glyphs.is_empty() {
-        return Err(WidgetTextSkip {
-            reason: "font_coverage",
-            detail: Some(font_name),
-            missing_glyphs: generated.missing_glyphs,
-        });
-    }
     let opacity = widget_dict
         .get(b"CA")
         .ok()
@@ -1438,6 +1433,58 @@ fn plan_text_widget(
         .and_then(|object| object.as_name().ok())
         .map(|name| name.to_vec())
         .unwrap_or_else(|| b"Normal".to_vec());
+    if !generated.missing_glyphs.is_empty() {
+        // The /DA face cannot paint the target.  With a caller-supplied face,
+        // rebuild the appearance through the same embedded-subset path the
+        // FreeText writer uses; without one, keep the old skip.
+        if let Some(data) = font_data {
+            if let Ok(mut face) = FreeTextFace::new(data) {
+                if face.covers(value) {
+                    let texts = vec![value.to_string()];
+                    if face.ensure_subset(document, &texts).is_ok() {
+                        let (embedded_id, remapper) =
+                            face.built.as_ref().expect("subset was just built");
+                        let spec = FreeTextAnnotation {
+                            page: 1,
+                            rect: [
+                                rect[0] as f32,
+                                rect[1] as f32,
+                                rect[2] as f32,
+                                rect[3] as f32,
+                            ],
+                            text: value.to_string(),
+                            font_size: if style.size > 0.0 { style.size } else { 12.0 },
+                            text_color: style.colour.unwrap_or([0.0, 0.0, 0.0]),
+                            ..FreeTextAnnotation::default()
+                        };
+                        if let Ok(content) = generate_free_text_appearance_with_face(
+                            &spec,
+                            &face.font,
+                            remapper,
+                            FREE_TEXT_RESOURCE,
+                        ) {
+                            return Ok(TextWidgetPlan {
+                                field: facts.value_owner.unwrap_or(field),
+                                widget,
+                                value: value.to_string(),
+                                font_name: FREE_TEXT_RESOURCE.to_string(),
+                                font_id: *embedded_id,
+                                content,
+                                bbox: rect,
+                                opacity,
+                                blend,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        return Err(WidgetTextSkip {
+            reason: "font_coverage",
+            detail: Some(font_name),
+            missing_glyphs: generated.missing_glyphs,
+        });
+    }
     Ok(TextWidgetPlan {
         field: facts.value_owner.unwrap_or(field),
         widget,
@@ -2052,6 +2099,8 @@ mod tests {
 
 #[cfg(test)]
 mod widget_tests {
+    const TEST_CJK_FONT: &[u8] =
+        include_bytes!("../../torcular-content/data/fonts/test/droid-fallback-subset.ttf");
     use super::*;
 
     fn literal(text: &str) -> Object {
@@ -2184,7 +2233,7 @@ mod widget_tests {
         set(&mut doc, widget, "DA", literal("/Helv 20 Tf 0 g"));
         set(&mut doc, widget, "V", literal("test"));
 
-        preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default())
+        preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default(), None)
             .expect("the widget /DA face covers the target");
         update_annotation_texts(
             &mut doc,
@@ -2207,7 +2256,8 @@ mod widget_tests {
         set(&mut doc, widget, "V", literal("test"));
 
         let problem =
-            preflight_text_widget(&mut doc, widget, "测试", &FontSearch::default()).unwrap_err();
+            preflight_text_widget(&mut doc, widget, "测试", &FontSearch::default(), None)
+            .unwrap_err();
         assert_eq!(problem.reason, "font_coverage");
         assert_eq!(problem.missing_glyphs, vec!['测', '试']);
         assert_eq!(text_of(&doc, widget, b"V").as_deref(), Some("test"));
@@ -2228,25 +2278,59 @@ mod widget_tests {
         assert!(doc.get_dictionary(widget).unwrap().get(b"AP").is_err());
     }
 
+
+    #[test]
+    fn cjk_text_widget_uses_the_supplied_face() {
+        let (mut doc, _, _, widget) = base_document("/Helv 12 Tf 0 g");
+        set(&mut doc, widget, "FT", Object::Name(b"Tx".to_vec().into()));
+        set(&mut doc, widget, "V", literal("test"));
+
+        preflight_text_widget(
+            &mut doc,
+            widget,
+            "日本",
+            &FontSearch::default(),
+            Some(TEST_CJK_FONT),
+        )
+        .expect("the supplied face covers the target");
+        let applied = update_annotation_texts_with_search_and_font(
+            &mut doc,
+            &[AnnotationTextEdit {
+                page: 1,
+                annotation: widget,
+                text: "日本".to_string(),
+            }],
+            &FontSearch::default(),
+            Some(TEST_CJK_FONT),
+        )
+        .unwrap();
+        assert_eq!(applied.len(), 1);
+        assert_eq!(text_of(&doc, widget, b"V").as_deref(), Some("日本"));
+        let content = appearance_content(&doc, widget);
+        assert!(content.contains("/FAnn"), "{content}");
+        assert!(content.contains("Tj"), "{content}");
+        assert!(!content.contains("(日本)"), "the value must be GID-encoded");
+    }
+
     #[test]
     fn read_only_hidden_and_non_text_widgets_are_skipped() {
         let (mut doc, _, field, widget) = base_document("/Helv 12 Tf 0 g");
         set(&mut doc, field, "V", literal("test"));
         set(&mut doc, field, "Ff", Object::Integer(1));
         let problem =
-            preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default()).unwrap_err();
+            preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default(), None).unwrap_err();
         assert_eq!(problem.reason, "read_only");
 
         set(&mut doc, field, "Ff", Object::Integer(0));
         set(&mut doc, widget, "F", Object::Integer(2));
         let problem =
-            preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default()).unwrap_err();
+            preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default(), None).unwrap_err();
         assert_eq!(problem.reason, "hidden");
 
         set(&mut doc, widget, "F", Object::Integer(4));
         set(&mut doc, field, "FT", Object::Name(b"Btn".to_vec().into()));
         let problem =
-            preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default()).unwrap_err();
+            preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default(), None).unwrap_err();
         assert_eq!(problem.reason, "not_text_field");
         assert_eq!(problem.detail.as_deref(), Some("Btn"));
     }
