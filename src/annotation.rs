@@ -6,6 +6,8 @@
 //! restyle or replace the text later.  Per ISO 32000-1 §12.5.5 (FreeText) and
 //! §12.7.3.3 (default appearance /DA).
 
+use skrifa::instance::{LocationRef, Size};
+use skrifa::{FontRef, MetadataProvider};
 use torcular_content::interp::generate_text_field_appearance;
 use torcular_content::metadata::decode_pdf_string;
 use torcular_content::{Font, FontSearch};
@@ -170,28 +172,9 @@ fn appearance_dictionary(width: f32, height: f32, resources: Dictionary) -> Dict
 pub fn generate_free_text_appearance(spec: &FreeTextAnnotation) -> Vec<u8> {
     let width = spec.rect[2] - spec.rect[0];
     let height = spec.rect[3] - spec.rect[1];
-    let mut content = String::new();
     // The form space is the /BBox space: run_annotations maps it onto the
     // /Rect, so the content draws directly in BBox units — no extra cm.
-    if let Some(background) = spec.background {
-        content.push_str(&format!(
-            "{} {} {} rg 0 0 {width:.2} {height:.2} re f\n",
-            background[0], background[1], background[2]
-        ));
-    }
-    if let Some(border) = spec.border {
-        let line = spec.border_width.max(0.0);
-        // Keep the stroke inside the /BBox: inset by half the line width.
-        let half = line / 2.0;
-        content.push_str(&format!(
-            "{} {} {} RG {line:.2} w {half:.2} {half:.2} {:.2} {:.2} re S\n",
-            border[0],
-            border[1],
-            border[2],
-            (width - line).max(0.0),
-            (height - line).max(0.0)
-        ));
-    }
+    let mut content = appearance_background(spec, width, height);
     content.push_str(&format!(
         "BT\n/Helv {:.2} Tf {} {} {} rg\n{:.2} TL\n",
         spec.font_size,
@@ -229,6 +212,228 @@ pub fn generate_free_text_appearance(spec: &FreeTextAnnotation) -> Vec<u8> {
     }
     content.push_str("ET\n");
     content.into_bytes()
+}
+
+/// Resource name of the embedded face in a FreeText appearance.
+const FREE_TEXT_RESOURCE: &str = "FAnn";
+
+/// The characters the standard Helvetica /WinAnsiEncoding can paint.  Newlines
+/// are line breaks, not glyphs.
+fn helvetica_covers(text: &str) -> bool {
+    text.chars()
+        .all(|ch| ch == '\n' || crate::win_ansi_code(ch).is_some())
+}
+
+/// Why a FreeText edit was skipped before touching the dictionary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FreeTextSkip {
+    /// Stable machine-readable reason (`font_coverage`).
+    pub reason: &'static str,
+    /// Characters the standard Helvetica and the supplied face cannot paint.
+    pub missing_glyphs: Vec<char>,
+}
+
+/// Checks whether a FreeText `/Contents` target can be painted with the
+/// standard Helvetica, or with `font_data` when Helvetica cannot encode it.
+/// `None` means the edit can proceed; `Some` is the skip the caller reports
+/// without rewriting `/Contents`.
+pub fn preflight_free_text(text: &str, font_data: Option<&[u8]>) -> Option<FreeTextSkip> {
+    if helvetica_covers(text) {
+        return None;
+    }
+    let font = font_data.and_then(|data| FontRef::new(data).ok());
+    let mut missing: Vec<char> = text
+        .chars()
+        .filter(|ch| {
+            *ch != '\n'
+                && match &font {
+                    Some(font) => font.charmap().map(*ch).is_none(),
+                    None => crate::win_ansi_code(*ch).is_none(),
+                }
+        })
+        .collect();
+    missing.sort_unstable();
+    missing.dedup();
+    if missing.is_empty() {
+        return None;
+    }
+    Some(FreeTextSkip {
+        reason: "font_coverage",
+        missing_glyphs: missing,
+    })
+}
+
+/// A caller-supplied face that a FreeText appearance can embed when the
+/// standard Helvetica cannot encode the target.
+struct FreeTextFace<'a> {
+    data: &'a [u8],
+    font: FontRef<'a>,
+    /// The subset font and its glyph remapper, built once so every FreeText
+    /// annotation in the write shares one embedded font.
+    built: Option<(ObjectId, subsetter::GlyphRemapper)>,
+}
+
+impl<'a> FreeTextFace<'a> {
+    fn new(data: &'a [u8]) -> Result<Self, WriteError> {
+        let font = FontRef::new(data)
+            .map_err(|error| WriteError::Edit(format!("font parse failed: {error}")))?;
+        Ok(Self {
+            data,
+            font,
+            built: None,
+        })
+    }
+
+    /// True when the face has a glyph for every character the appearance draws.
+    fn covers(&self, text: &str) -> bool {
+        text.chars()
+            .all(|ch| ch == '\n' || self.font.charmap().map(ch).is_some())
+    }
+
+    fn ensure_subset(
+        &mut self,
+        document: &mut Document,
+        texts: &[String],
+    ) -> Result<(), WriteError> {
+        if self.built.is_none() {
+            let built = crate::create_subset_font(
+                document,
+                self.data,
+                texts.iter().map(String::as_str),
+                &self.font,
+                "CJKAnnot",
+            )?;
+            self.built = Some(built);
+        }
+        Ok(())
+    }
+}
+
+/// Generates a FreeText appearance that paints `spec.text` with a subset face:
+/// Identity-H two-byte glyph codes selected through `remapper`, wrapped and
+/// aligned with the face's real advances (ISO 32000-1 9.7.5, 12.5.5).
+fn generate_free_text_appearance_with_face(
+    spec: &FreeTextAnnotation,
+    font: &FontRef<'_>,
+    remapper: &subsetter::GlyphRemapper,
+    resource: &str,
+) -> Result<Vec<u8>, WriteError> {
+    let width = spec.rect[2] - spec.rect[0];
+    let height = spec.rect[3] - spec.rect[1];
+    let metrics = font.glyph_metrics(Size::new(1000.0), LocationRef::default());
+    let measure = |text: &str| -> f32 {
+        text.chars()
+            .map(|ch| {
+                let gid = font.charmap().map(ch).unwrap_or(skrifa::GlyphId::NOTDEF);
+                metrics.advance_width(gid).unwrap_or(0.0) * spec.font_size / 1000.0
+            })
+            .sum()
+    };
+
+    let mut content = appearance_background(spec, width, height);
+    content.push_str(&format!(
+        "BT\n/{resource} {:.2} Tf {} {} {} rg\n{:.2} TL\n",
+        spec.font_size,
+        spec.text_color[0],
+        spec.text_color[1],
+        spec.text_color[2],
+        spec.font_size * 1.2
+    ));
+
+    let line_height = spec.font_size * 1.2;
+    let usable = width - 4.0; // 2pt padding each side
+    let mut baseline_y = height - spec.font_size - 2.0;
+    for line in wrap_text_measured(&spec.text, &mut |candidate| measure(candidate) <= usable) {
+        if baseline_y < 0.0 {
+            break; // The rectangle is full; keep the text that fit.
+        }
+        let line_width = measure(&line);
+        let x = match spec.align {
+            1 => ((width - line_width) / 2.0).max(2.0),
+            2 => (width - line_width - 2.0).max(2.0),
+            _ => 2.0,
+        };
+        let mut hex = String::with_capacity(line.chars().count() * 4);
+        for ch in line.chars() {
+            let gid = font.charmap().map(ch).ok_or_else(|| {
+                WriteError::Edit(format!("FreeText face has no glyph for {ch:?}"))
+            })?;
+            let subset_gid = remapper.get(gid.to_u32() as u16).ok_or_else(|| {
+                WriteError::Edit(format!("FreeText face has no subset glyph for {ch:?}"))
+            })?;
+            hex.push_str(&format!("{subset_gid:04X}"));
+        }
+        content.push_str(&format!(
+            "1 0 0 1 {x:.2} {baseline_y:.2} Tm <{hex}> Tj\n"
+        ));
+        baseline_y -= line_height;
+    }
+    content.push_str("ET\n");
+    Ok(content.into_bytes())
+}
+
+/// Greedy wrap for measured text: split on spaces, and break a word that alone
+/// exceeds the line at character boundaries (CJK has no spaces to break at).
+fn wrap_text_measured(text: &str, fits: &mut impl FnMut(&str) -> bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    for paragraph in text.split('\n') {
+        let mut current = String::new();
+        for word in paragraph.split(' ') {
+            let candidate = if current.is_empty() {
+                word.to_string()
+            } else {
+                format!("{current} {word}")
+            };
+            if fits(&candidate) || current.is_empty() && fits(word) {
+                current = candidate;
+                continue;
+            }
+            if !current.is_empty() {
+                lines.push(std::mem::take(&mut current));
+                if fits(word) {
+                    current = word.to_string();
+                    continue;
+                }
+            }
+            for ch in word.chars() {
+                let candidate = format!("{current}{ch}");
+                if current.is_empty() || fits(&candidate) {
+                    current.push(ch);
+                } else {
+                    lines.push(std::mem::take(&mut current));
+                    current.push(ch);
+                }
+            }
+        }
+        lines.push(current);
+    }
+    lines
+}
+
+/// Background and border of an appearance stream, shared by both text paths.
+fn appearance_background(spec: &FreeTextAnnotation, width: f32, height: f32) -> String {
+    let mut content = String::new();
+    if let Some(background) = spec.background {
+        content.push_str(&format!(
+            "{} {} {} rg 0 0 {width:.2} {height:.2} re f
+",
+            background[0], background[1], background[2]
+        ));
+    }
+    if let Some(border) = spec.border {
+        let line = spec.border_width.max(0.0);
+        let half = line / 2.0;
+        content.push_str(&format!(
+            "{} {} {} RG {line:.2} w {half:.2} {half:.2} {:.2} {:.2} re S
+",
+            border[0],
+            border[1],
+            border[2],
+            (width - line).max(0.0),
+            (height - line).max(0.0)
+        ));
+    }
+    content
 }
 
 /// Greedy word wrap driven by a caller-supplied width predicate.
@@ -464,7 +669,40 @@ pub fn update_annotation_texts_with_search(
     edits: &[AnnotationTextEdit],
     search: &FontSearch,
 ) -> Result<Vec<AppliedAnnotation>, WriteError> {
+    update_annotation_texts_impl(document, edits, search, None)
+}
+
+/// [`update_annotation_texts_with_search`] plus a caller-supplied face.
+///
+/// When a FreeText target cannot be painted with the standard Helvetica
+/// (WinAnsi), the face is subset-embedded as Type0/Identity-H into the new
+/// appearance and the text is drawn with the subset's glyphs.  Without a
+/// covering face the annotation is left untouched (the `font_coverage` skip),
+/// so `/Contents` never changes to a string no appearance can paint.
+pub fn update_annotation_texts_with_search_and_font(
+    document: &mut Document,
+    edits: &[AnnotationTextEdit],
+    search: &FontSearch,
+    font_data: Option<&[u8]>,
+) -> Result<Vec<AppliedAnnotation>, WriteError> {
+    update_annotation_texts_impl(document, edits, search, font_data)
+}
+
+fn update_annotation_texts_impl(
+    document: &mut Document,
+    edits: &[AnnotationTextEdit],
+    search: &FontSearch,
+    font_data: Option<&[u8]>,
+) -> Result<Vec<AppliedAnnotation>, WriteError> {
     let mut applied = Vec::new();
+    // One subset serves every FreeText appearance in this write; it is built
+    // lazily on the first target the standard Helvetica cannot encode.
+    let mut face: Option<FreeTextFace<'_>> = None;
+    let texts: Vec<String> = if font_data.is_some() {
+        edits.iter().map(|edit| edit.text.clone()).collect()
+    } else {
+        Vec::new()
+    };
     for edit in edits {
         let Ok(object) = document.get_object(edit.annotation) else {
             return Err(WriteError::Edit(format!(
@@ -530,21 +768,69 @@ pub fn update_annotation_texts_with_search(
         }
         dict.set("Contents", pdf_text_string(&edit.text));
 
-        let mut appearance_regenerated = false;
+        // Paint the FreeText appearance.  A target the standard Helvetica
+        // cannot encode needs a covering face; without one the whole edit is
+        // skipped so /Contents and /AP stay as they were (font_coverage).
+        let mut free_text_painted: Option<(Dictionary, Vec<u8>)> = None;
+        let mut embedded_da: Option<String> = None;
         if subtype == "FreeText" {
             let spec = free_text_spec(document, &dict, edit)?;
-            let font_id = document.add_object(dictionary! {
-                "Type" => Object::Name(b"Font".to_vec().into()),
-                "Subtype" => Object::Name(b"Type1".to_vec().into()),
-                "BaseFont" => Object::Name(b"Helvetica".to_vec().into()),
-                "Encoding" => Object::Name(b"WinAnsiEncoding".to_vec().into()),
-            });
             let width = spec.rect[2] - spec.rect[0];
             let height = spec.rect[3] - spec.rect[1];
-            let appearance_id = document.add_object(Stream::new(
-                appearance_dictionary(width, height, appearance_resources(font_id)),
-                generate_free_text_appearance(&spec),
-            ));
+            if helvetica_covers(&spec.text) {
+                let font_id = document.add_object(dictionary! {
+                    "Type" => Object::Name(b"Font".to_vec().into()),
+                    "Subtype" => Object::Name(b"Type1".to_vec().into()),
+                    "BaseFont" => Object::Name(b"Helvetica".to_vec().into()),
+                    "Encoding" => Object::Name(b"WinAnsiEncoding".to_vec().into()),
+                });
+                free_text_painted = Some((
+                    appearance_dictionary(width, height, appearance_resources(font_id)),
+                    generate_free_text_appearance(&spec),
+                ));
+            } else {
+                let Some(data) = font_data else {
+                    continue;
+                };
+                if face.is_none() {
+                    face = Some(FreeTextFace::new(data)?);
+                }
+                let current = face.as_mut().expect("the face was just created");
+                if !current.covers(&spec.text) {
+                    continue;
+                }
+                current.ensure_subset(document, &texts)?;
+                let (font_id, remapper) = current
+                    .built
+                    .as_ref()
+                    .expect("the subset was just built");
+                let content = generate_free_text_appearance_with_face(
+                    &spec,
+                    &current.font,
+                    remapper,
+                    FREE_TEXT_RESOURCE,
+                )?;
+                let mut fonts = Dictionary::new();
+                fonts.set(FREE_TEXT_RESOURCE.as_bytes().to_vec(), Object::Reference(*font_id));
+                let mut resources = Dictionary::new();
+                resources.set(b"Font", Object::Dictionary(fonts));
+                free_text_painted = Some((
+                    appearance_dictionary(width, height, resources),
+                    content,
+                ));
+                embedded_da = Some(format!(
+                    "/{FREE_TEXT_RESOURCE} {:.2} Tf {} {} {} rg",
+                    spec.font_size,
+                    spec.text_color[0],
+                    spec.text_color[1],
+                    spec.text_color[2]
+                ));
+            }
+        }
+
+        let mut appearance_regenerated = false;
+        if let Some((appearance_dict, content)) = free_text_painted {
+            let appearance_id = document.add_object(Stream::new(appearance_dict, content));
             let mut appearance = dict
                 .get_deref(b"AP", document)
                 .ok()
@@ -553,6 +839,12 @@ pub fn update_annotation_texts_with_search(
                 .unwrap_or_default();
             appearance.set("N", Object::Reference(appearance_id));
             dict.set("AP", Object::Dictionary(appearance));
+            if let Some(da) = embedded_da {
+                dict.set(
+                    "DA",
+                    Object::String(da.into_bytes().into(), StringFormat::Literal),
+                );
+            }
             appearance_regenerated = true;
         }
 
@@ -1528,6 +1820,233 @@ mod tests {
         assert_eq!(annotation.name.as_deref(), Some("a1"));
         // /Rect is normalised bottom-left/top-right.
         assert_eq!(annotation.rect, Some([10.0, 20.0, 30.0, 40.0]));
+    }
+    /// A 2-glyph CJK face (U+65E5, U+672C) from the renderer's test fixtures;
+    /// using it keeps the unit test independent of installed system fonts.
+    const TEST_CJK_FONT: &[u8] =
+        include_bytes!("../../torcular-content/data/fonts/test/droid-fallback-subset.ttf");
+
+    fn free_text_dict(contents: &str) -> Dictionary {
+        dictionary! {
+            "Type" => Object::Name(b"Annot".to_vec().into()),
+            "Subtype" => Object::Name(b"FreeText".to_vec().into()),
+            "Rect" => vec![72.into(), 600.into(), 300.into(), 660.into()],
+            "Contents" => Object::String(contents.as_bytes().to_vec().into(), StringFormat::Literal),
+            "DA" => Object::String(b"/Helv 9 Tf".to_vec().into(), StringFormat::Literal),
+        }
+    }
+
+    fn appearance_stream(doc: &Document, annot: ObjectId) -> (Dictionary, Vec<u8>) {
+        let dict = doc.get_dictionary(annot).unwrap();
+        let appearance = dict.get_deref(b"AP", doc).unwrap().as_dict().unwrap();
+        let Object::Reference(stream_id) = appearance.get(b"N").unwrap() else {
+            panic!("AP /N is a reference");
+        };
+        let Object::Stream(stream) = doc.get_object(*stream_id).unwrap() else {
+            panic!("AP /N is a stream");
+        };
+        (stream.dict.clone(), stream.get_plain_content().unwrap())
+    }
+
+    fn type0_font_id(doc: &Document, resources: &Dictionary) -> ObjectId {
+        let fonts = resources
+            .get_deref(b"Font", doc)
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        let Object::Reference(font_id) = fonts.get(b"FAnn").unwrap() else {
+            panic!("FAnn is a reference");
+        };
+        *font_id
+    }
+
+    #[test]
+    fn freetext_cjk_target_embeds_the_supplied_face() {
+        let (mut doc, ids) = document_with_annotations(&[free_text_dict("Hello")]);
+        let applied = update_annotation_texts_with_search_and_font(
+            &mut doc,
+            &[AnnotationTextEdit {
+                page: 1,
+                annotation: ids[0],
+                text: "\u{65E5}\u{672C}".to_string(),
+            }],
+            &FontSearch::default(),
+            Some(TEST_CJK_FONT),
+        )
+        .unwrap();
+        assert_eq!(applied.len(), 1);
+        assert!(applied[0].appearance_regenerated);
+
+        // /Contents is UTF-16BE so viewers show the CJK text, not mojibake.
+        let dict = doc.get_dictionary(ids[0]).unwrap();
+        let Object::String(contents, _) = dict.get_deref(b"Contents", &doc).unwrap() else {
+            panic!("/Contents is a string");
+        };
+        assert_eq!(
+            contents.as_slice(),
+            [0xFE, 0xFF, 0x65, 0xE5, 0x67, 0x2C]
+        );
+        // /DA now names the embedded face so a viewer editing the annotation
+        // resolves a real font, not the old /Helv.
+        let da = dict
+            .get_deref(b"DA", &doc)
+            .unwrap()
+            .as_str()
+            .map(decode_pdf_string)
+            .unwrap();
+        assert!(da.starts_with("/FAnn 9.00 Tf"), "{da}");
+
+        let (stream_dict, content) = appearance_stream(&doc, ids[0]);
+        let text = String::from_utf8_lossy(&content).into_owned();
+        assert!(text.contains("/FAnn 9.00 Tf"), "{text}");
+        // Identity-H glyph codes, not the literal characters.
+        assert!(text.contains(" Tm <"), "{text}");
+        assert!(!text.contains('\u{65E5}'), "{text}");
+
+        let resources = stream_dict.get(b"Resources").unwrap().as_dict().unwrap();
+        let font_id = type0_font_id(&doc, resources);
+        let font = doc.get_dictionary(font_id).unwrap();
+        assert_eq!(
+            font.get(b"Subtype").unwrap().as_name().unwrap(),
+            b"Type0"
+        );
+        assert_eq!(
+            font.get(b"Encoding").unwrap().as_name().unwrap(),
+            b"Identity-H"
+        );
+        assert!(font.get(b"ToUnicode").is_ok());
+        let Object::Array(descendants) = font.get(b"DescendantFonts").unwrap() else {
+            panic!("DescendantFonts array");
+        };
+        let Object::Reference(cid_id) = &descendants[0] else {
+            panic!("CIDFont reference");
+        };
+        let cid = doc.get_dictionary(*cid_id).unwrap();
+        assert_eq!(
+            cid.get(b"Subtype").unwrap().as_name().unwrap(),
+            b"CIDFontType2"
+        );
+        let descriptor = cid
+            .get_deref(b"FontDescriptor", &doc)
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        let Object::Reference(font_file) = descriptor.get(b"FontFile2").unwrap() else {
+            panic!("FontFile2 reference");
+        };
+        let Object::Stream(font_file) = doc.get_object(*font_file).unwrap() else {
+            panic!("FontFile2 stream");
+        };
+        assert!(!font_file.get_plain_content().unwrap().is_empty());
+    }
+
+    #[test]
+    fn freetext_cjk_without_a_face_is_skipped_without_touching_contents() {
+        let (mut doc, ids) = document_with_annotations(&[free_text_dict("Hello")]);
+        let before = doc.objects.len();
+        let applied = update_annotation_texts(
+            &mut doc,
+            &[AnnotationTextEdit {
+                page: 1,
+                annotation: ids[0],
+                text: "\u{65E5}\u{672C}".to_string(),
+            }],
+        )
+        .unwrap();
+        assert!(applied.is_empty(), "no face: the edit is skipped");
+        assert_eq!(contents_of(&doc, ids[0]), "Hello");
+        assert_eq!(doc.objects.len(), before, "a skip adds no objects");
+        assert!(doc.get_dictionary(ids[0]).unwrap().get(b"AP").is_err());
+    }
+
+    #[test]
+    fn freetext_cjk_with_a_non_covering_face_is_skipped() {
+        let (mut doc, ids) = document_with_annotations(&[free_text_dict("Hello")]);
+        let applied = update_annotation_texts_with_search_and_font(
+            &mut doc,
+            &[AnnotationTextEdit {
+                page: 1,
+                annotation: ids[0],
+                text: "\u{65E5}\u{672C}".to_string(),
+            }],
+            &FontSearch::default(),
+            Some(include_bytes!(
+                "../../torcular-content/data/fonts/LiberationSans-Regular.ttf"
+            )),
+        )
+        .unwrap();
+        assert!(applied.is_empty());
+        assert_eq!(contents_of(&doc, ids[0]), "Hello");
+    }
+
+    #[test]
+    fn freetext_latin_targets_keep_the_helvetica_path() {
+        let (mut doc, ids) = document_with_annotations(&[free_text_dict("Hello")]);
+        let applied = update_annotation_texts_with_search_and_font(
+            &mut doc,
+            &[AnnotationTextEdit {
+                page: 1,
+                annotation: ids[0],
+                text: "Bonjour".to_string(),
+            }],
+            &FontSearch::default(),
+            Some(TEST_CJK_FONT),
+        )
+        .unwrap();
+        assert_eq!(applied.len(), 1);
+        let (_, content) = appearance_stream(&doc, ids[0]);
+        let text = String::from_utf8_lossy(&content).into_owned();
+        assert!(text.contains("(Bonjour)"), "{text}");
+        assert!(text.contains("/Helv 9.00 Tf"), "{text}");
+    }
+
+    #[test]
+    fn preflight_free_text_reports_font_coverage() {
+        assert!(preflight_free_text("Bonjour", None).is_none());
+        let skip = preflight_free_text("\u{65E5}\u{672C}", None).unwrap();
+        assert_eq!(skip.reason, "font_coverage");
+        assert_eq!(skip.missing_glyphs.len(), 2);
+        assert!(preflight_free_text("\u{65E5}\u{672C}", Some(TEST_CJK_FONT)).is_none());
+        let skip = preflight_free_text(
+            "\u{4F60}\u{597D}",
+            Some(TEST_CJK_FONT),
+        )
+        .unwrap();
+        assert_eq!(skip.missing_glyphs.len(), 2);
+    }
+
+    #[test]
+    fn freetext_annotations_share_one_embedded_subset() {
+        let (mut doc, ids) =
+            document_with_annotations(&[free_text_dict("Hello"), free_text_dict("Hello")]);
+        let applied = update_annotation_texts_with_search_and_font(
+            &mut doc,
+            &[
+                AnnotationTextEdit {
+                    page: 1,
+                    annotation: ids[0],
+                    text: "\u{65E5}".to_string(),
+                },
+                AnnotationTextEdit {
+                    page: 1,
+                    annotation: ids[1],
+                    text: "\u{672C}".to_string(),
+                },
+            ],
+            &FontSearch::default(),
+            Some(TEST_CJK_FONT),
+        )
+        .unwrap();
+        assert_eq!(applied.len(), 2);
+        let (first, _) = appearance_stream(&doc, ids[0]);
+        let (second, _) = appearance_stream(&doc, ids[1]);
+        let first_resources = first.get(b"Resources").unwrap().as_dict().unwrap();
+        let second_resources = second.get(b"Resources").unwrap().as_dict().unwrap();
+        assert_eq!(
+            type0_font_id(&doc, first_resources),
+            type0_font_id(&doc, second_resources),
+            "one subset font serves both appearances"
+        );
     }
 }
 

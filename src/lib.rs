@@ -419,7 +419,12 @@ impl PdfWriter {
         let original = (mode == WriteMode::Incremental).then(|| document.clone());
 
         write_overlay_body(&mut document, items, font_data)?;
-        annotation::update_annotation_texts(&mut document, annotations)?;
+        annotation::update_annotation_texts_with_search_and_font(
+            &mut document,
+            annotations,
+            &FontSearch::default(),
+            font_data,
+        )?;
 
         save_edited(input, original, document)
     }
@@ -507,7 +512,12 @@ impl PdfWriter {
             stripped.push(StrippedPageStats { page, stats });
         }
         write_overlay_body(&mut document, items, font_data)?;
-        annotation::update_annotation_texts_with_search(&mut document, annotations, search)?;
+        annotation::update_annotation_texts_with_search_and_font(
+            &mut document,
+            annotations,
+            search,
+            font_data,
+        )?;
         let bytes = save_edited(input, original, document)?;
         Ok(SurgicalWrite {
             bytes,
@@ -705,7 +715,12 @@ impl PdfWriter {
                 )));
             }
         }
-        annotation::update_annotation_texts_with_search(&mut document, annotations, search)?;
+        annotation::update_annotation_texts_with_search_and_font(
+            &mut document,
+            annotations,
+            search,
+            font_data,
+        )?;
         save_edited(input, original, document)
     }
 
@@ -1728,7 +1743,7 @@ fn replace_operation_with_bytes(
     Ok(())
 }
 
-fn create_subset_font<'a>(
+pub(crate) fn create_subset_font<'a>(
     document: &mut Document,
     font_data: &[u8],
     texts: impl IntoIterator<Item = &'a str>,
