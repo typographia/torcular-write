@@ -5,6 +5,7 @@
 //! annotations and metadata all need the original object structure.
 pub mod annotation;
 pub mod llm;
+mod select;
 pub mod translate;
 pub mod formfill;
 pub mod xfdf;
@@ -421,6 +422,30 @@ impl PdfWriter {
         font_data: Option<&[u8]>,
         mode: WriteMode,
     ) -> Result<SurgicalWrite, WriteError> {
+        Self::append_text_overlay_surgical_selected(
+            input,
+            items,
+            None,
+            &FontSearch::default(),
+            font_data,
+            mode,
+        )
+    }
+
+    /// [`PdfWriter::append_text_overlay_surgical`] with a rectangle-scoped
+    /// strip: each page with translations deletes only the source text whose
+    /// box intersects one of its selection rectangles (the source line boxes
+    /// of the lines the map translated).  Untranslated lines keep their
+    /// original text operators.  `None` selects every text operator, which is
+    /// the legacy whole-page behaviour.
+    pub fn append_text_overlay_surgical_selected(
+        input: &PdfFile,
+        items: &[OverlayText],
+        selection: Option<&BTreeMap<u32, Vec<torcular_layout::Rect>>>,
+        search: &FontSearch,
+        font_data: Option<&[u8]>,
+        mode: WriteMode,
+    ) -> Result<SurgicalWrite, WriteError> {
         if input.version.is_none() {
             return Err(WriteError::NotPdf);
         }
@@ -439,7 +464,15 @@ impl PdfWriter {
         let mut stripped = Vec::with_capacity(page_numbers.len());
         for page in page_numbers {
             let page_id = pages[&page];
-            let stats = crate::translate::strip_text_in_place(&mut document, page_id)?;
+            let stats = match selection.and_then(|selection| selection.get(&page)) {
+                Some(boxes) => crate::translate::strip_text_spans_in_place(
+                    &mut document,
+                    page_id,
+                    boxes,
+                    search,
+                )?,
+                None => crate::translate::strip_text_in_place(&mut document, page_id)?,
+            };
             stripped.push(StrippedPageStats { page, stats });
         }
         write_overlay_body(&mut document, items, font_data)?;

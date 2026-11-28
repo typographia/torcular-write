@@ -14,13 +14,28 @@
 //! objects so pages still sharing them keep theirs).  Text spans come from
 //! [`torcular_content::scan_text_spans`].
 
+use torcular_content::substitute::FontSearch;
 use torcular_content::{page_fonts, scan_text_spans, Font, TextPiece, TextSpans};
+use torcular_layout::Rect;
 use unicode_normalization::UnicodeNormalization;
 use torcular_syntax::lopdf::content::{Content, Operation};
 use torcular_syntax::lopdf::{dictionary, Dictionary, ObjectId, Stream, StringFormat};
 use torcular_syntax::{Document, Object, PdfFile};
 
+use crate::select::ShowSelection;
 use crate::{add_font_resource, add_named_font_resource, create_subset_font, win_ansi_code, WriteError};
+
+/// The stream-dictionary whitelist spliced content keeps: decoded bytes must
+/// not travel with a filter claim, and page/content identity stays put.
+fn stream_dict(dict: &Dictionary) -> Dictionary {
+    let mut out = Dictionary::new();
+    for key in ["Type", "Subtype", "BBox", "Matrix", "Group", "Resources", "Metadata"] {
+        if let Ok(value) = dict.get(key.as_bytes()) {
+            out.set(key, value.clone());
+        }
+    }
+    out
+}
 
 /// What one page clone did, for the QA report.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -47,6 +62,20 @@ pub struct ClonePageStats {
     /// Streams whose bytes could not be decoded for scanning; they are
     /// shared unchanged and the verification pass must catch any text left.
     pub unscanned_streams: usize,
+    /// Show operators deleted by a rectangle-scoped strip (0 for the
+    /// whole-page strip and the clone path).
+    pub selected_show_ops: usize,
+    /// Show operators kept because their box missed every selection
+    /// rectangle.
+    pub kept_show_ops: usize,
+    /// Show operators kept because their geometry was unknown (unresolved
+    /// font, vertical writing mode, unaddressable stream).
+    pub unresolved_show_ops: usize,
+    /// Forms left text-bearing because the selection could not address them.
+    pub kept_forms: usize,
+    /// Forms reached from more than one matrix with differing selections;
+    /// the union of their selections is removed.
+    pub shared_forms: usize,
 }
 
 /// A cloned, text-free twin of one source page.
@@ -90,11 +119,11 @@ pub fn clone_page_without_text(
     // font without touching anything the source page still points at.
     let resources_value = source_dict.get(b"Resources").cloned().unwrap_or(Object::Null);
     let mut visited: std::collections::HashMap<ObjectId, Option<ObjectId>> = Default::default();
-    let resources_id = clone_resources(document, &resources_value, &mut stats, &mut visited)?;
+    let resources_id = clone_resources(document, &resources_value, &mut stats, &mut visited, None)?;
     page_dict.set("Resources", Object::Reference(resources_id));
 
     // Content streams: shared when text-free, spliced when they carry text.
-    let contents = spliced_contents(document, source_page, &mut stats, false)?;
+    let contents = spliced_contents(document, source_page, &mut stats, false, None)?;
     page_dict.set("Contents", contents);
 
     let page_id = document.add_object(Object::Dictionary(page_dict));
@@ -115,6 +144,7 @@ fn spliced_contents(
     page_id: ObjectId,
     stats: &mut ClonePageStats,
     keep_clip_text: bool,
+    selection: Option<&ShowSelection>,
 ) -> Result<Object, WriteError> {
     let content_ids = document.get_page_contents(page_id);
     let q_id = document.add_object(Stream::new(Dictionary::new(), b"q\n".to_vec()));
@@ -135,6 +165,32 @@ fn spliced_contents(
         };
         let spans = scan_text_spans(&data);
         stats.kept_inline_text_objects += spans.objects_with_inline.len();
+        // Rectangle-scoped strip: the selection already names the show
+        // operators to delete (page geometry, clip objects and unresolved
+        // fonts handled by the walker), so the stream keeps every other
+        // byte, including the text state of partially selected objects.
+        if let Some(selection) = selection {
+            let selected: Vec<std::ops::Range<usize>> = selection.stream(content_id).to_vec();
+            if selected.is_empty() {
+                stats.shared_streams += 1;
+                contents.push(Object::Reference(content_id));
+                continue;
+            }
+            stats.removed_text_objects += spans
+                .objects
+                .iter()
+                .filter(|object| {
+                    selected
+                        .iter()
+                        .any(|range| object.start <= range.start && range.end <= object.end)
+                })
+                .count();
+            stats.removed_bytes += selected.iter().map(|range| range.len()).sum::<usize>();
+            let kept = splice_ranges(&data, 0, selected);
+            let new_id = document.add_object(Stream::new(stream_dict(&stream.dict), kept));
+            contents.push(Object::Reference(new_id));
+            continue;
+        }
         // Text render mode 4-7 adds the glyph outlines to the clip path and
         // paints nothing.  Removing the show operators would empty that
         // clip, so the artwork the clip reveals (a shading painted through
@@ -198,13 +254,7 @@ fn spliced_contents(
         ranges.extend(spans.stray_show_ops.iter().cloned());
         ranges.extend(spans.inline_object_show_ops.iter().cloned());
         let kept = splice_ranges(&data, 0, ranges);
-        let mut dict = Dictionary::new();
-        for key in ["Type", "Subtype", "BBox", "Matrix", "Group", "Resources", "Metadata"] {
-            if let Ok(value) = stream.dict.get(key.as_bytes()) {
-                dict.set(key, value.clone());
-            }
-        }
-        let new_id = document.add_object(Stream::new(dict, kept));
+        let new_id = document.add_object(Stream::new(stream_dict(&stream.dict), kept));
         contents.push(Object::Reference(new_id));
     }
     contents.push(Object::Reference(q_close_id));
@@ -228,6 +278,49 @@ pub fn strip_text_in_place(
     document: &mut Document,
     page_id: ObjectId,
 ) -> Result<ClonePageStats, WriteError> {
+    strip_with_selection(document, page_id, None)
+}
+
+/// Removes only the text-showing operators whose page-space box intersects
+/// one of `selection`, keeping every other byte of the page.
+///
+/// This is the region-scoped variant of [`strip_text_in_place`]: rectangles
+/// are the source line boxes of the lines a translation replaced (PDF points,
+/// bottom-left origin).  A text object that holds both selected and
+/// unselected lines is split at the show-operator level, so its text state
+/// and the unselected lines stay.  Geometry is resolved from the page's own
+/// fonts; a show operator whose box cannot be established (unknown font,
+/// vertical writing mode, undecodable stream) is kept and counted in the
+/// stats.  An empty `selection` leaves the page untouched.
+pub fn strip_text_spans_in_place(
+    document: &mut Document,
+    page_id: ObjectId,
+    selection: &[Rect],
+    search: &FontSearch,
+) -> Result<ClonePageStats, WriteError> {
+    if selection.is_empty() {
+        return Ok(ClonePageStats::default());
+    }
+    let plan = crate::select::select_show_ops(document, page_id, selection, search);
+    let mut stats = if plan.selected_ops == 0 {
+        // Nothing intersected: leave the page object byte-for-byte alone.
+        ClonePageStats::default()
+    } else {
+        strip_with_selection(document, page_id, Some(&plan))?
+    };
+    stats.selected_show_ops = plan.selected_ops;
+    stats.kept_show_ops = plan.kept_ops;
+    stats.unresolved_show_ops = plan.unresolved_ops;
+    stats.kept_forms += plan.unscanned_forms;
+    stats.shared_forms = plan.shared_forms;
+    Ok(stats)
+}
+
+fn strip_with_selection(
+    document: &mut Document,
+    page_id: ObjectId,
+    selection: Option<&ShowSelection>,
+) -> Result<ClonePageStats, WriteError> {
     let mut stats = ClonePageStats::default();
     let page_dict = document
         .get_dictionary(page_id)
@@ -243,11 +336,13 @@ pub fn strip_text_in_place(
     let resources = effective_page_resources(document, &page_dict);
     let mut visited: std::collections::HashMap<ObjectId, Option<ObjectId>> = Default::default();
     let new_resources = match resources.as_ref() {
-        Some(value) => cloned_resources_if_needed(document, value, &mut stats, &mut visited)?,
+        Some(value) => {
+            cloned_resources_if_needed(document, value, &mut stats, &mut visited, selection)?
+        }
         None => None,
     };
 
-    let contents = spliced_contents(document, page_id, &mut stats, true)?;
+    let contents = spliced_contents(document, page_id, &mut stats, true, selection)?;
     let page = document
         .get_dictionary_mut(page_id)
         .map_err(|error| WriteError::Edit(error.to_string()))?;
@@ -289,6 +384,7 @@ fn cloned_resources_if_needed(
     resources: &Object,
     stats: &mut ClonePageStats,
     visited: &mut std::collections::HashMap<ObjectId, Option<ObjectId>>,
+    selection: Option<&ShowSelection>,
 ) -> Result<Option<ObjectId>, WriteError> {
     let Some(dict) = resolve_object(document, resources)
         .and_then(|resolved| resolved.as_dict().ok().cloned())
@@ -296,7 +392,7 @@ fn cloned_resources_if_needed(
         return Ok(None);
     };
     let xobject_value = dict.get(b"XObject").ok();
-    let Some(xobjects) = cloned_xobject_dict(document, xobject_value, 0, stats, visited)? else {
+    let Some(xobjects) = cloned_xobject_dict(document, xobject_value, 0, stats, visited, selection)? else {
         return Ok(None);
     };
     let mut new_dict = dict;
@@ -466,12 +562,13 @@ fn clone_resources(
     resources: &Object,
     stats: &mut ClonePageStats,
     visited: &mut std::collections::HashMap<ObjectId, Option<ObjectId>>,
+    selection: Option<&ShowSelection>,
 ) -> Result<ObjectId, WriteError> {
     let mut dict = resolve_object(document, resources)
         .and_then(|resolved| resolved.as_dict().ok().cloned())
         .unwrap_or_default();
     let xobject_value = dict.get(b"XObject").ok();
-    if let Some(xobjects) = cloned_xobject_dict(document, xobject_value, 0, stats, visited)? {
+    if let Some(xobjects) = cloned_xobject_dict(document, xobject_value, 0, stats, visited, selection)? {
         dict.set("XObject", Object::Dictionary(xobjects));
     }
     Ok(document.add_object(Object::Dictionary(dict)))
@@ -486,6 +583,7 @@ fn cloned_xobject_dict(
     depth: usize,
     stats: &mut ClonePageStats,
     visited: &mut std::collections::HashMap<ObjectId, Option<ObjectId>>,
+    selection: Option<&ShowSelection>,
 ) -> Result<Option<Dictionary>, WriteError> {
     let Some(value) = value else {
         return Ok(None);
@@ -506,7 +604,7 @@ fn cloned_xobject_dict(
                 _ => None,
             };
             if let Some(cloned) =
-                clone_form(document, &resolved, depth + 1, stats, visited, key)?
+                clone_form(document, &resolved, depth + 1, stats, visited, key, selection)?
             {
                 out.set(name.clone(), cloned);
                 changed = true;
@@ -631,6 +729,7 @@ fn clone_form(
     stats: &mut ClonePageStats,
     visited: &mut std::collections::HashMap<ObjectId, Option<ObjectId>>,
     key: Option<ObjectId>,
+    selection: Option<&ShowSelection>,
 ) -> Result<Option<Object>, WriteError> {
     // Shared forms resolve ONCE: a resource graph where several parents
     // reference the same form (a Gartner deck's nested XObject tree hung
@@ -674,7 +773,7 @@ fn clone_form(
         if let Some(resources_dict) = resources_dict {
             let xobject_value = resources_dict.get(b"XObject").ok();
             if let Some(xobjects) =
-                cloned_xobject_dict(document, xobject_value, depth, stats, visited)?
+                cloned_xobject_dict(document, xobject_value, depth, stats, visited, selection)?
             {
                 let mut new_resources = resources_dict.clone();
                 new_resources.set("XObject", Object::Dictionary(xobjects));
@@ -684,35 +783,60 @@ fn clone_form(
         }
     }
 
-    if spans.op_spans.is_empty()
+    let has_text = !(spans.op_spans.is_empty()
         && spans.inline_object_show_ops.is_empty()
-        && spans.stray_show_ops.is_empty()
-        && !nested_changed
-    {
+        && spans.stray_show_ops.is_empty());
+    let selected: Vec<std::ops::Range<usize>> = match (selection, key) {
+        (Some(selection), Some(key)) => selection.form(key).to_vec(),
+        (Some(_), None) => {
+            // An inline form dictionary has no object id, so its text cannot
+            // be addressed by a rectangle-scoped strip; keep it and report.
+            if has_text {
+                stats.kept_forms += 1;
+            }
+            Vec::new()
+        }
+        (None, _) => Vec::new(),
+    };
+    let strip_all = selection.is_none();
+    let nothing_to_strip = if strip_all { !has_text } else { selected.is_empty() };
+    if nothing_to_strip && !nested_changed {
         if let Some(key) = key {
             visited.insert(key, None);
         }
         return Ok(None);
     }
-    stats.removed_text_objects += spans.objects.len()
-        + spans.stray_show_ops.len()
-        + spans.inline_object_show_ops.len();
-    stats.removed_bytes += spans.removed_bytes()
-        + spans.stray_show_ops.iter().map(|range| range.len()).sum::<usize>()
-        + spans.inline_object_show_ops.iter().map(|range| range.len()).sum::<usize>();
+    if strip_all {
+        stats.removed_text_objects += spans.objects.len()
+            + spans.stray_show_ops.len()
+            + spans.inline_object_show_ops.len();
+        stats.removed_bytes += spans.removed_bytes()
+            + spans.stray_show_ops.iter().map(|range| range.len()).sum::<usize>()
+            + spans.inline_object_show_ops.iter().map(|range| range.len()).sum::<usize>();
+    } else {
+        stats.removed_text_objects += spans
+            .objects
+            .iter()
+            .filter(|object| {
+                selected
+                    .iter()
+                    .any(|range| object.start <= range.start && range.end <= object.end)
+            })
+            .count();
+        stats.removed_bytes += selected.iter().map(|range| range.len()).sum::<usize>();
+    }
     stats.kept_inline_text_objects += spans.objects_with_inline.len();
     stats.cloned_forms += 1;
 
     // Same stream-dict whitelist as page content streams: decoded bytes must
-    // not travel with a filter claim.  `dict_snapshot` may carry the updated
+    // not travel with a filter claim.  dict_snapshot may carry the updated
     // Resources from above.
-    let mut dict = Dictionary::new();
-    for key in ["Type", "Subtype", "BBox", "Matrix", "Group", "Resources", "Metadata"] {
-        if let Ok(value) = dict_snapshot.get(key.as_bytes()) {
-            dict.set(key, value.clone());
-        }
-    }
-    let kept = splice_out_spans(&data, &spans);
+    let dict = stream_dict(&dict_snapshot);
+    let kept = if strip_all {
+        splice_out_spans(&data, &spans)
+    } else {
+        splice_ranges(&data, 0, selected)
+    };
     let id = document.add_object(Stream::new(dict, kept));
     if let Some(key) = key {
         visited.insert(key, Some(id));
@@ -7218,6 +7342,223 @@ mod tests {
             .get_plain_content()
             .expect("plain");
         assert!(String::from_utf8_lossy(&data).contains("form text"));
+    }
+
+    #[test]
+    fn selective_strip_removes_only_the_selected_row() {
+        // Two lines in ONE text object: the strip must split at the show
+        // operator, not delete the whole object.
+        let content = b"BT /F1 12 Tf 1 0 0 1 50 700 Tm (First line) Tj 0 -20 Td (Second line) Tj ET";
+        let (mut document, page_id) = page_with_text(content);
+        let selection = [Rect::new(40_000_000, 690_000_000, 200_000_000, 715_000_000)];
+        let stats = strip_text_spans_in_place(
+            &mut document,
+            page_id,
+            &selection,
+            &FontSearch::default(),
+        )
+        .expect("strip");
+        let text = page_text(&document, page_id);
+        assert!(!text.contains("First line"), "selected line left: {text}");
+        assert!(text.contains("Second line"), "unselected line removed: {text}");
+        assert_eq!(stats.selected_show_ops, 1);
+        assert!(stats.removed_bytes > 0);
+        // The shared text state survives, so the remaining line still paints.
+        assert!(text.contains("/F1 12 Tf"), "text state lost: {text}");
+        assert!(text.contains("1 0 0 1 50 700 Tm"), "text matrix lost: {text}");
+    }
+
+    #[test]
+    fn selective_strip_keeps_two_objects_when_only_one_is_selected() {
+        let content = b"BT /F1 12 Tf 1 0 0 1 50 700 Tm (Top row) Tj ET BT /F1 12 Tf 1 0 0 1 50 600 Tm (Bottom row) Tj ET";
+        let (mut document, page_id) = page_with_text(content);
+        let selection = [Rect::new(40_000_000, 590_000_000, 200_000_000, 615_000_000)];
+        strip_text_spans_in_place(&mut document, page_id, &selection, &FontSearch::default())
+            .expect("strip");
+        let text = page_text(&document, page_id);
+        assert!(text.contains("Top row"), "top row removed: {text}");
+        assert!(!text.contains("Bottom row"), "bottom row left: {text}");
+    }
+
+    #[test]
+    fn selective_strip_leaves_the_page_byte_identical_when_nothing_intersects() {
+        let content = b"BT /F1 12 Tf 1 0 0 1 50 700 Tm (Only text) Tj ET 0 0 1 rg";
+        let (mut document, page_id) = page_with_text(content);
+        let before = page_text(&document, page_id);
+        let selection = [Rect::new(0, 0, 10_000_000, 10_000_000)];
+        let stats = strip_text_spans_in_place(
+            &mut document,
+            page_id,
+            &selection,
+            &FontSearch::default(),
+        )
+        .expect("strip");
+        assert_eq!(stats.removed_bytes, 0);
+        assert_eq!(stats.selected_show_ops, 0);
+        assert_eq!(page_text(&document, page_id), before);
+    }
+
+    #[test]
+    fn selective_strip_with_an_empty_selection_is_a_no_op() {
+        let content = b"BT /F1 12 Tf 1 0 0 1 50 700 Tm (Only text) Tj ET";
+        let (mut document, page_id) = page_with_text(content);
+        let before = page_text(&document, page_id);
+        let stats = strip_text_spans_in_place(&mut document, page_id, &[], &FontSearch::default())
+            .expect("strip");
+        assert_eq!(stats.removed_bytes, 0);
+        assert_eq!(page_text(&document, page_id), before);
+    }
+
+    #[test]
+    fn whole_page_strip_still_removes_every_row() {
+        // The rectangle-scoped path must not change the legacy behaviour.
+        let content = b"BT /F1 12 Tf 1 0 0 1 50 700 Tm (First line) Tj 0 -20 Td (Second line) Tj ET";
+        let (mut document, page_id) = page_with_text(content);
+        strip_text_in_place(&mut document, page_id).expect("strip");
+        let text = page_text(&document, page_id);
+        assert!(!text.contains("First line"));
+        assert!(!text.contains("Second line"));
+    }
+
+    #[test]
+    fn selective_strip_keeps_a_clip_text_object_whole() {
+        // Text render mode 7 builds a clip path; deleting its show operator
+        // would reshape the artwork it reveals.
+        let content = b"BT /F1 12 Tf 7 Tr 1 0 0 1 50 700 Tm (Clip) Tj ET";
+        let (mut document, page_id) = page_with_text(content);
+        let selection = [Rect::new(0, 0, 612_000_000, 792_000_000)];
+        let stats = strip_text_spans_in_place(
+            &mut document,
+            page_id,
+            &selection,
+            &FontSearch::default(),
+        )
+        .expect("strip");
+        let text = page_text(&document, page_id);
+        assert!(text.contains("Clip"), "clip text removed: {text}");
+        assert_eq!(stats.selected_show_ops, 0);
+        assert_eq!(stats.unresolved_show_ops, 1);
+    }
+
+    /// Page with a form that draws its own line at page y=500 (identity
+    /// /Matrix), used to exercise form-scoped selection.
+    fn page_with_form_text() -> (Document, ObjectId, ObjectId) {
+        let mut document = Document::new();
+        let font_ref = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Font".into()),
+            "Subtype" => Object::Name("Type1".into()),
+            "BaseFont" => Object::Name("Helvetica".into()),
+        }));
+        let form_id = document.add_object(stream_object(
+            b"BT /F1 12 Tf 1 0 0 1 50 500 Tm (form line) Tj ET",
+            &[("Subtype", Object::Name("Form".into()))],
+        ));
+        let resources = Object::Dictionary(dictionary! {
+            "Font" => Object::Dictionary(dictionary! { "F1" => Object::Reference(font_ref) }),
+            "XObject" => Object::Dictionary(dictionary! { "Fr1" => Object::Reference(form_id) }),
+        });
+        let content_id = document.add_object(stream_object(
+            b"BT /F1 12 Tf 1 0 0 1 50 700 Tm (page line) Tj ET q /Fr1 Do Q",
+            &[],
+        ));
+        let page_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Page".into()),
+            "MediaBox" => Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(612),
+                Object::Integer(792),
+            ]),
+            "Resources" => resources,
+            "Contents" => Object::Reference(content_id),
+        }));
+        let kids_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Pages".into()),
+            "Kids" => Object::Array(vec![Object::Reference(page_id)]),
+            "Count" => Object::Integer(1),
+        }));
+        let catalog_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Catalog".into()),
+            "Pages" => Object::Reference(kids_id),
+        }));
+        document.trailer.set("Root", catalog_id);
+        if let Ok(page) = document.get_dictionary_mut(page_id) {
+            page.set("Parent", Object::Reference(kids_id));
+        }
+        (document, page_id, form_id)
+    }
+
+    #[test]
+    fn selective_strip_removes_form_text_only_when_the_form_line_is_selected() {
+        let (mut document, page_id, form_id) = page_with_form_text();
+        // Select the form line (y 490..515) only.
+        let selection = [Rect::new(40_000_000, 490_000_000, 200_000_000, 515_000_000)];
+        let stats = strip_text_spans_in_place(
+            &mut document,
+            page_id,
+            &selection,
+            &FontSearch::default(),
+        )
+        .expect("strip");
+        assert_eq!(stats.cloned_forms, 1);
+        assert!(stats.removed_bytes > 0);
+        let page = page_text(&document, page_id);
+        assert!(page.contains("page line"), "page text lost: {page}");
+        let form = document
+            .get_object(form_id)
+            .and_then(Object::as_stream)
+            .and_then(|stream| stream.get_plain_content())
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .expect("form content");
+        // The form object was replaced, so read it through the page resources.
+        let resources = document
+            .get_dictionary(page_id)
+            .and_then(|page| page.get(b"Resources"))
+            .ok()
+            .and_then(|value| match value {
+                Object::Reference(id) => document.get_dictionary(*id).ok(),
+                Object::Dictionary(dict) => Some(dict),
+                _ => None,
+            })
+            .expect("resources");
+        let new_form_id = resources
+            .get(b"XObject")
+            .and_then(Object::as_dict)
+            .and_then(|xobjects| xobjects.get(b"Fr1"))
+            .and_then(Object::as_reference)
+            .expect("form ref");
+        assert_ne!(new_form_id, form_id, "form should be cloned");
+        let cloned = document
+            .get_object(new_form_id)
+            .and_then(Object::as_stream)
+            .and_then(|stream| stream.get_plain_content())
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .expect("cloned form content");
+        assert!(!cloned.contains("form line"), "form line left: {cloned}");
+        // The original form keeps its text for any other page.
+        assert!(form.contains("form line"));
+    }
+
+    #[test]
+    fn selective_strip_leaves_a_form_alone_when_its_line_is_not_selected() {
+        let (mut document, page_id, form_id) = page_with_form_text();
+        let selection = [Rect::new(40_000_000, 690_000_000, 200_000_000, 715_000_000)];
+        let stats = strip_text_spans_in_place(
+            &mut document,
+            page_id,
+            &selection,
+            &FontSearch::default(),
+        )
+        .expect("strip");
+        assert_eq!(stats.cloned_forms, 0);
+        let form = document
+            .get_object(form_id)
+            .and_then(Object::as_stream)
+            .and_then(|stream| stream.get_plain_content())
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .expect("form content");
+        assert!(form.contains("form line"), "form text lost: {form}");
+        assert!(!page_text(&document, page_id).contains("page line"));
     }
 }
 
