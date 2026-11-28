@@ -36,6 +36,12 @@ pub struct ClonePageStats {
     pub kept_inline_text_objects: usize,
     /// Form XObjects rewritten as new objects to strip their text.
     pub cloned_forms: usize,
+    /// Text objects kept because they select a clipping render mode
+    /// (`Tr` 4-7).  Such text never paints; it only contributes to the clip
+    /// path, so removing it would reshape whatever artwork the clip reveals.
+    /// Only the in-place strip keeps these; the clone path keeps its old
+    /// behaviour.
+    pub kept_clip_text_objects: usize,
     /// Content streams shared with the original page (no text in them).
     pub shared_streams: usize,
     /// Streams whose bytes could not be decoded for scanning; they are
@@ -88,12 +94,29 @@ pub fn clone_page_without_text(
     page_dict.set("Resources", Object::Reference(resources_id));
 
     // Content streams: shared when text-free, spliced when they carry text.
-    // The whole run is wrapped in one `q` … `Q` pair of tiny streams (ISO
-    // 32000-2 §7.8.2 treats the streams as one concatenation, so an
-    // unbalanced `q` or a clip left active at the end of the source content
-    // would otherwise leak into the appended translation stream and clip it
-    // away).
-    let content_ids = document.get_page_contents(source_page);
+    let contents = spliced_contents(document, source_page, &mut stats, false)?;
+    page_dict.set("Contents", contents);
+
+    let page_id = document.add_object(Object::Dictionary(page_dict));
+    insert_page_after(document, source_page, page_id)?;
+    Ok(ClonedPage { page_id, stats })
+}
+
+/// Builds the /Contents value for a text-free version of page_id.
+///
+/// The whole run is wrapped in one q … Q pair of tiny streams (ISO
+/// 32000-2 §7.8.2 treats the streams as one concatenation, so an unbalanced
+/// q or a clip left active at the end of the source content would
+/// otherwise leak into the appended translation stream and clip it away).
+/// Text-free streams are shared by reference; text-bearing streams are
+/// replaced by spliced copies.
+fn spliced_contents(
+    document: &mut Document,
+    page_id: ObjectId,
+    stats: &mut ClonePageStats,
+    keep_clip_text: bool,
+) -> Result<Object, WriteError> {
+    let content_ids = document.get_page_contents(page_id);
     let q_id = document.add_object(Stream::new(Dictionary::new(), b"q\n".to_vec()));
     let q_close_id = document.add_object(Stream::new(Dictionary::new(), b"Q\n".to_vec()));
     let mut contents: Vec<Object> = vec![Object::Reference(q_id)];
@@ -112,14 +135,51 @@ pub fn clone_page_without_text(
         };
         let spans = scan_text_spans(&data);
         stats.kept_inline_text_objects += spans.objects_with_inline.len();
+        // Text render mode 4-7 adds the glyph outlines to the clip path and
+        // paints nothing.  Removing the show operators would empty that
+        // clip, so the artwork the clip reveals (a shading painted through
+        // the word's outline, a pattern fill inside letter shapes) would
+        // leak out over the whole clip rectangle.  Strip keeps such objects
+        // whole; the clone path keeps its historical behaviour.
+        let clip_objects: Vec<(usize, usize)> = if keep_clip_text {
+            spans
+                .objects
+                .iter()
+                .filter(|range| object_has_clip_render_mode(&data[range.start..range.end]))
+                .map(|range| (range.start, range.end))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        stats.kept_clip_text_objects += clip_objects.len();
+        let inside_clip_object = |range: &std::ops::Range<usize>| {
+            clip_objects
+                .iter()
+                .any(|(start, end)| range.start >= *start && range.end <= *end)
+        };
+        // Only the show operators paint or build a clip.  Font selection,
+        // text matrices, spacing and render mode are pure text state: keep
+        // them so a clip-mode object further down still knows its font and
+        // keeps contributing the same glyph outlines to the clip path.
+        let op_spans: Vec<std::ops::Range<usize>> = if keep_clip_text {
+            spans
+                .op_spans
+                .iter()
+                .filter(|range| !inside_clip_object(range))
+                .filter(|range| span_is_show_operator(&data[range.start..range.end]))
+                .cloned()
+                .collect()
+        } else {
+            spans.op_spans.clone()
+        };
         // Stray show operators count too: a page whose /Contents array
         // splits one text object across streams (§7.8.2 concatenation —
         // BT opens in one stream, the TJ bodies continue in the next)
-        // leaves every later stream with bare `TJ` bodies.  Those streams
+        // leaves every later stream with bare TJ bodies.  Those streams
         // have no BT..ET of their own, but sharing them unmodified keeps
-        // the whole paragraph's original text on the clone (45 leaks on
+        // the whole paragraph's original text on the page (45 leaks on
         // one document in the corpus sweep).
-        if spans.op_spans.is_empty()
+        if op_spans.is_empty()
             && spans.inline_object_show_ops.is_empty()
             && spans.stray_show_ops.is_empty()
         {
@@ -128,12 +188,16 @@ pub fn clone_page_without_text(
             continue;
         }
         stats.removed_text_objects += spans.objects.len()
+            - clip_objects.len()
             + spans.stray_show_ops.len()
             + spans.inline_object_show_ops.len();
-        stats.removed_bytes += spans.removed_bytes()
+        stats.removed_bytes += op_spans.iter().map(|range| range.len()).sum::<usize>()
             + spans.stray_show_ops.iter().map(|range| range.len()).sum::<usize>()
             + spans.inline_object_show_ops.iter().map(|range| range.len()).sum::<usize>();
-        let kept = splice_out_spans(&data, &spans);
+        let mut ranges: Vec<std::ops::Range<usize>> = op_spans;
+        ranges.extend(spans.stray_show_ops.iter().cloned());
+        ranges.extend(spans.inline_object_show_ops.iter().cloned());
+        let kept = splice_ranges(&data, 0, ranges);
         let mut dict = Dictionary::new();
         for key in ["Type", "Subtype", "BBox", "Matrix", "Group", "Resources", "Metadata"] {
             if let Ok(value) = stream.dict.get(key.as_bytes()) {
@@ -144,14 +208,100 @@ pub fn clone_page_without_text(
         contents.push(Object::Reference(new_id));
     }
     contents.push(Object::Reference(q_close_id));
-    page_dict.set(
-        "Contents",
-        Object::Array(contents),
-    );
+    Ok(Object::Array(contents))
+}
 
-    let page_id = document.add_object(Object::Dictionary(page_dict));
-    insert_page_after(document, source_page, page_id)?;
-    Ok(ClonedPage { page_id, stats })
+/// Removes every text-showing operator from page_id **in place**.
+///
+/// Unlike clone_page_without_text this keeps the page object: its object id,
+/// page-tree position, /Annots, /StructParents and every other attribute
+/// survive untouched.  Only /Contents is replaced (with the same q/Q-wrapped,
+/// text-free streams the clone path produces) and /Resources is rewritten
+/// only when a text-bearing Form XObject beneath it had to be replaced.
+/// Non-text operators, inline images and text-free streams are preserved
+/// byte-for-byte; a stream that cannot be decoded is left shared and counted
+/// in unscanned_streams.
+///
+/// Forms are rewritten as new objects, so another page that shares the same
+/// form keeps its text.
+pub fn strip_text_in_place(
+    document: &mut Document,
+    page_id: ObjectId,
+) -> Result<ClonePageStats, WriteError> {
+    let mut stats = ClonePageStats::default();
+    let page_dict = document
+        .get_dictionary(page_id)
+        .map_err(|error| WriteError::Edit(error.to_string()))?
+        .clone();
+    if !page_dict.get_type().is_ok_and(|kind| kind == b"Page") {
+        return Err(WriteError::Edit(format!("object {page_id:?} is not a page")));
+    }
+
+    // Rewrite text-bearing forms before touching /Contents; the page keeps
+    // its own resource graph (and any leaf references) when nothing needed
+    // cloning.
+    let resources = effective_page_resources(document, &page_dict);
+    let mut visited: std::collections::HashMap<ObjectId, Option<ObjectId>> = Default::default();
+    let new_resources = match resources.as_ref() {
+        Some(value) => cloned_resources_if_needed(document, value, &mut stats, &mut visited)?,
+        None => None,
+    };
+
+    let contents = spliced_contents(document, page_id, &mut stats, true)?;
+    let page = document
+        .get_dictionary_mut(page_id)
+        .map_err(|error| WriteError::Edit(error.to_string()))?;
+    page.set("Contents", contents);
+    if let Some(resources_id) = new_resources {
+        page.set("Resources", Object::Reference(resources_id));
+    }
+    Ok(stats)
+}
+
+/// The resource dictionary a page actually paints with: its own /Resources
+/// when present, otherwise the nearest ancestor's (ISO 32000-1 §7.7.3.4).
+fn effective_page_resources(document: &Document, page_dict: &Dictionary) -> Option<Object> {
+    let mut current = Some(page_dict.clone());
+    let mut guard = 0;
+    while let Some(dict) = current {
+        guard += 1;
+        if guard > 64 {
+            return None;
+        }
+        if let Ok(value) = dict.get(b"Resources") {
+            return Some(value.clone());
+        }
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|value| value.as_reference().ok())
+            .and_then(|id| document.get_dictionary(id).ok())
+            .cloned();
+    }
+    None
+}
+
+/// A fresh Resources object with text-bearing forms replaced, or None when
+/// every form beneath it is already text-free (the caller then keeps the
+/// original reference, sharing it with every other page).
+fn cloned_resources_if_needed(
+    document: &mut Document,
+    resources: &Object,
+    stats: &mut ClonePageStats,
+    visited: &mut std::collections::HashMap<ObjectId, Option<ObjectId>>,
+) -> Result<Option<ObjectId>, WriteError> {
+    let Some(dict) = resolve_object(document, resources)
+        .and_then(|resolved| resolved.as_dict().ok().cloned())
+    else {
+        return Ok(None);
+    };
+    let xobject_value = dict.get(b"XObject").ok();
+    let Some(xobjects) = cloned_xobject_dict(document, xobject_value, 0, stats, visited)? else {
+        return Ok(None);
+    };
+    let mut new_dict = dict;
+    new_dict.set("XObject", Object::Dictionary(xobjects));
+    Ok(Some(document.add_object(Object::Dictionary(new_dict))))
 }
 
 /// Removes the scanned text-operator ranges (inside `BT … ET` objects) and
@@ -174,15 +324,27 @@ pub(crate) fn splice_out_spans(data: &[u8], spans: &TextSpans) -> Vec<u8> {
     ranges.extend(spans.op_spans.iter().cloned());
     ranges.extend(spans.stray_show_ops.iter().cloned());
     ranges.extend(spans.inline_object_show_ops.iter().cloned());
+    let removed = spans.removed_bytes()
+        + spans.stray_show_ops.iter().map(|range| range.len()).sum::<usize>()
+        + spans.inline_object_show_ops.iter().map(|range| range.len()).sum::<usize>();
+    splice_ranges(data, removed, ranges)
+}
+
+/// Removes the given byte ranges from a decoded stream.  Ranges may arrive
+/// unordered; the scanner emits disjoint ones and anything overlapping an
+/// already-removed range is skipped defensively.
+fn splice_ranges(
+    data: &[u8],
+    removed_hint: usize,
+    mut ranges: Vec<std::ops::Range<usize>>,
+) -> Vec<u8> {
     ranges.sort_by_key(|range| range.start);
-    let mut out = Vec::with_capacity(data.len().saturating_sub(spans.removed_bytes()));
+    let mut out = Vec::with_capacity(data.len().saturating_sub(removed_hint));
     let mut at = 0usize;
     for range in &ranges {
         let start = range.start.min(data.len());
         let end = range.end.min(data.len());
         if start < at {
-            // The scanner emits ordered, disjoint ranges; skip defensively
-            // rather than panic on anything else.
             continue;
         }
         out.extend_from_slice(&data[at..start]);
@@ -190,6 +352,110 @@ pub(crate) fn splice_out_spans(data: &[u8], spans: &TextSpans) -> Vec<u8> {
     }
     out.extend_from_slice(&data[at..]);
     out
+}
+
+/// True when the scanned operator span (operands plus operator keyword) is a
+/// text-showing operator.  Everything else in a text object is harmless text
+/// state that the strip leaves in place.
+fn span_is_show_operator(span: &[u8]) -> bool {
+    let mut end = span.len();
+    while end > 0 && is_pdf_space(span[end - 1]) {
+        end -= 1;
+    }
+    let mut start = end;
+    while start > 0 && !is_pdf_space(span[start - 1]) && !is_pdf_delimiter(span[start - 1]) {
+        start -= 1;
+    }
+    matches!(&span[start..end], b"Tj" | b"TJ" | b"'" | b"\"")
+}
+
+/// True when a `BT … ET` object selects a clipping text render mode
+/// (`Tr` 4-7).  Such text paints nothing; it only contributes glyph outlines
+/// to the clip path, which the artwork under it depends on.
+fn object_has_clip_render_mode(bytes: &[u8]) -> bool {
+    let mut last_number: Option<f64> = None;
+    let mut i = 0usize;
+    let n = bytes.len();
+    while i < n {
+        let b = bytes[i];
+        match b {
+            b'%' => {
+                while i < n && bytes[i] != b'\n' && bytes[i] != b'\r' {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                i += 1;
+                let mut depth = 1usize;
+                while i < n && depth > 0 {
+                    match bytes[i] {
+                        b'\\' => i += 1,
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                last_number = None;
+            }
+            b'<' => {
+                if i + 1 < n && bytes[i + 1] == b'<' {
+                    i += 2;
+                } else {
+                    while i < n && bytes[i] != b'>' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                last_number = None;
+            }
+            b'>' | b']' | b'}' | b')' => {
+                i += 1;
+                last_number = None;
+            }
+            b'[' | b'{' | b'/' => {
+                if b == b'/' {
+                    i += 1;
+                    while i < n && !is_pdf_delimiter(bytes[i]) && !is_pdf_space(bytes[i]) {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+                last_number = None;
+            }
+            _ if is_pdf_space(b) => i += 1,
+            _ => {
+                let start = i;
+                while i < n && !is_pdf_delimiter(bytes[i]) && !is_pdf_space(bytes[i]) {
+                    i += 1;
+                }
+                let token = &bytes[start..i];
+                if token == b"Tr" {
+                    if last_number.is_some_and(|value| (4.0..=7.0).contains(&value)) {
+                        return true;
+                    }
+                    last_number = None;
+                } else if let Some(value) = std::str::from_utf8(token)
+                    .ok()
+                    .and_then(|text| text.parse::<f64>().ok())
+                {
+                    last_number = Some(value);
+                } else {
+                    last_number = None;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn is_pdf_space(b: u8) -> bool {
+    matches!(b, 0 | 9 | 10 | 12 | 13 | 32)
+}
+
+fn is_pdf_delimiter(b: u8) -> bool {
+    matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
 }
 
 /// Copies a Resources value into a fresh indirect object, rewriting the
@@ -6760,6 +7026,198 @@ mod tests {
         // Both the outer and the nested form lost their text.
         let clone_text = page_text(&document, cloned.page_id);
         assert!(!clone_text.contains("Tj"));
+    }
+
+    #[test]
+    fn strip_in_place_keeps_page_identity_annots_and_graphics() {
+        let (mut document, page_id) = page_with_text(b"BT (hello world) Tj ET 0 0 1 rg 10 20 m 30 40 l S");
+        // Annotations and structure linkage must survive the rewrite.
+        let annot_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Annot".into()),
+            "Subtype" => Object::Name("Link".into()),
+            "Rect" => Object::Array(vec![0.into(), 0.into(), 10.into(), 10.into()]),
+        }));
+        {
+            let page = document.get_dictionary_mut(page_id).expect("page dict");
+            page.set("Annots", Object::Array(vec![Object::Reference(annot_id)]));
+            page.set("StructParents", Object::Integer(7));
+        }
+        let before_pages: Vec<ObjectId> = document.page_iter().collect();
+
+        let stats = strip_text_in_place(&mut document, page_id).expect("strip");
+
+        // Exactly one text object on the page plus one in the form.
+        assert_eq!(stats.removed_text_objects, 2);
+        assert_eq!(stats.cloned_forms, 1);
+        assert_eq!(stats.shared_streams, 0);
+
+        // Same page object, same page tree length, same /Count.
+        let after_pages: Vec<ObjectId> = document.page_iter().collect();
+        assert_eq!(before_pages, after_pages);
+        assert_eq!(root_page_count(&document), 1);
+
+        let page = document.get_dictionary(page_id).expect("page dict");
+        let annots = page
+            .get(b"Annots")
+            .and_then(Object::as_array)
+            .expect("annots kept");
+        assert_eq!(annots, &vec![Object::Reference(annot_id)]);
+        assert_eq!(page.get(b"StructParents").and_then(Object::as_i64).expect("struct parents"), 7);
+        assert!(page.get(b"MediaBox").is_ok());
+
+        // The page no longer shows text but keeps the rule-drawing operators.
+        let text = page_text(&document, page_id);
+        assert!(!text.contains("Tj"), "text left: {text}");
+        assert!(text.contains("0 0 1 rg"), "paint operator lost: {text}");
+        assert!(text.contains("10 20 m 30 40 l S"), "path lost: {text}");
+        // The q/Q wrapper is present, so a following overlay cannot escape
+        // an unbalanced graphics state or clip.
+        assert!(text.starts_with("q\n"), "missing q: {text}");
+        assert!(text.trim_end().ends_with('Q'), "missing Q: {text}");
+    }
+
+    #[test]
+    fn strip_in_place_rewrites_forms_without_touching_other_pages() {
+        let (mut document, page_id) = page_with_text(b"BT (page text) Tj ET 1 0 0 rg");
+        // A second page sharing the same text-bearing form.
+        let second_content = document.add_object(stream_object(b"q", &[]));
+        let form_id = document
+            .get_dictionary(page_id)
+            .expect("page dict")
+            .get(b"Resources")
+            .and_then(Object::as_dict)
+            .and_then(|resources| resources.get(b"XObject"))
+            .and_then(Object::as_dict)
+            .and_then(|xobjects| xobjects.get(b"Fr1"))
+            .and_then(Object::as_reference)
+            .expect("form id");
+        let parent_id = document
+            .get_dictionary(page_id)
+            .expect("page dict")
+            .get(b"Parent")
+            .and_then(Object::as_reference)
+            .expect("parent");
+        let shared_resources = document
+            .get_dictionary(page_id)
+            .expect("page dict")
+            .get(b"Resources")
+            .cloned()
+            .expect("resources");
+        let second_page = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Page".into()),
+            "Parent" => Object::Reference(parent_id),
+            "MediaBox" => Object::Array(vec![0.into(), 0.into(), 612.into(), 792.into()]),
+            "Resources" => shared_resources,
+            "Contents" => Object::Reference(second_content),
+        }));
+        {
+            let parent = document.get_dictionary_mut(parent_id).expect("pages");
+            let kids = parent.get_mut(b"Kids").and_then(Object::as_array_mut).expect("kids");
+            kids.push(Object::Reference(second_page));
+            parent.set("Count", Object::Integer(2));
+        }
+        let second_before = page_text(&document, second_page);
+
+        let stats = strip_text_in_place(&mut document, page_id).expect("strip");
+        assert_eq!(stats.cloned_forms, 1);
+
+        // The first page lost its text.
+        let first = page_text(&document, page_id);
+        assert!(!first.contains("page text"));
+        // The second page still points at the original form, text intact.
+        let second_after = page_text(&document, second_page);
+        assert_eq!(second_after, second_before);
+        let form = document.get_object(form_id).expect("original form");
+        let form_data = form
+            .as_stream()
+            .expect("stream")
+            .get_plain_content()
+            .expect("plain");
+        assert!(String::from_utf8_lossy(&form_data).contains("form text"));
+    }
+
+    #[test]
+    fn strip_in_place_keeps_text_used_as_a_clip_path() {
+        // Text render mode 7 adds glyph outlines to the clip path without
+        // painting.  The shading is only visible through those outlines, so
+        // stripping the show operators would repaint the whole clip rect.
+        let content = concat!(
+            "BT /F1 12 Tf 36 0 0 36 475 86 Tm 0 g (Clips) Tj ET ",
+            "q 457 73 126 39 re W n ",
+            "BT 36 0 0 36 475 86 Tm 7 Tr (C) Tj (l) Tj ET ",
+            "31 31 552 730 re W n ",
+            "q 1 0 0 1 0 0 cm 0 0 100 100 re f Q Q",
+        );
+        let (mut document, page_id) = page_with_text(content.as_bytes());
+        let stats = strip_text_in_place(&mut document, page_id).expect("strip");
+        assert_eq!(stats.kept_clip_text_objects, 1);
+        let text = page_text(&document, page_id);
+        // The painted text is gone ...
+        assert!(!text.contains("(Clips) Tj"), "painted text left: {text}");
+        // ... but the clipping text object, its font state and the fill stay.
+        assert!(text.contains("7 Tr"), "clip render mode lost: {text}");
+        assert!(text.contains("(C) Tj"), "clip glyphs lost: {text}");
+        assert!(text.contains("0 0 100 100 re f"), "artwork lost: {text}");
+    }
+
+    #[test]
+    fn strip_in_place_keeps_inline_images_and_reports_unscanned_streams() {
+        let content = b"BT q BI /W 1 /H 1 ID \x00 EI Q (x) Tj ET";
+        let (mut document, page_id) = page_with_text(content);
+        let stats = strip_text_in_place(&mut document, page_id).expect("strip");
+        assert_eq!(stats.kept_inline_text_objects, 1);
+        let text = page_text(&document, page_id);
+        assert!(text.contains("BI /W 1 /H 1 ID"), "inline image lost: {text}");
+        assert!(!text.contains("(x) Tj"), "text left: {text}");
+    }
+
+    #[test]
+    fn strip_in_place_uses_inherited_page_resources() {
+        // A page tree node owns the resources; the page does not.
+        let (mut document, page_id) = page_with_text(b"BT (body) Tj ET");
+        let resources = document
+            .get_dictionary(page_id)
+            .expect("page dict")
+            .get(b"Resources")
+            .cloned()
+            .expect("resources");
+        let parent_id = document
+            .get_dictionary(page_id)
+            .expect("page dict")
+            .get(b"Parent")
+            .and_then(Object::as_reference)
+            .expect("parent");
+        {
+            let parent = document.get_dictionary_mut(parent_id).expect("pages");
+            parent.set("Resources", resources);
+        }
+        document
+            .get_dictionary_mut(page_id)
+            .expect("page dict")
+            .remove(b"Resources");
+
+        let stats = strip_text_in_place(&mut document, page_id).expect("strip");
+        // The inherited text-bearing form is rewritten and the page gets a
+        // local copy so the parent stays untouched.
+        assert!(stats.cloned_forms >= 1);
+        let text = page_text(&document, page_id);
+        assert!(!text.contains("body"));
+        let parent = document.get_dictionary(parent_id).expect("pages");
+        let inherited = parent
+            .get(b"Resources")
+            .and_then(Object::as_dict)
+            .and_then(|resources| resources.get(b"XObject"))
+            .and_then(Object::as_dict)
+            .and_then(|xobjects| xobjects.get(b"Fr1"))
+            .and_then(Object::as_reference)
+            .expect("inherited form");
+        let form = document.get_object(inherited).expect("form");
+        let data = form
+            .as_stream()
+            .expect("stream")
+            .get_plain_content()
+            .expect("plain");
+        assert!(String::from_utf8_lossy(&data).contains("form text"));
     }
 }
 

@@ -120,6 +120,22 @@ pub struct OverlayText {
     pub cover: Option<[f32; 4]>,
 }
 
+/// What the surgical write did to one page, for the QA report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StrippedPageStats {
+    /// 1-based page number.
+    pub page: u32,
+    pub stats: crate::translate::ClonePageStats,
+}
+
+/// Output of [`PdfWriter::append_text_overlay_surgical`]: the rewritten file
+/// plus per-page strip statistics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SurgicalWrite {
+    pub bytes: Vec<u8>,
+    pub pages: Vec<StrippedPageStats>,
+}
+
 /// One source string to replace in a page content stream.  Unlike
 /// [`OverlayText`], this edits the original text operators instead of painting
 /// a cover and a new run on top.
@@ -386,51 +402,52 @@ impl PdfWriter {
             .map_err(|error| WriteError::Parse(error.to_string()))?;
         let original = (mode == WriteMode::Incremental).then(|| document.clone());
 
-        if let Some(font_data) = font_data {
-            let font = FontRef::new(font_data)
-                .map_err(|error| WriteError::Edit(format!("font parse failed: {error}")))?;
-            let missing: Vec<char> = items
-                .iter()
-                .flat_map(|item| item.text.chars())
-                .filter(|ch| !ch.is_whitespace() && font.charmap().map(*ch).is_none())
-                .collect();
-            if !missing.is_empty() {
-                return Err(WriteError::Edit(format!(
-                    "font does not cover: {}",
-                    missing.into_iter().collect::<String>()
-                )));
-            }
-            let (font_id, remapper) = create_subset_font(
-                &mut document,
-                font_data,
-                items.iter().map(|item| item.text.as_str()),
-                &font,
-                "CJKOverlay",
-            )?;
-            let pages = document.get_pages();
-            for item in items {
-                let page_id = *pages
-                    .get(&item.page)
-                    .ok_or_else(|| WriteError::Edit(format!("page {} not found", item.page)))?;
-                add_font_resource(&mut document, page_id, font_id)?;
-                let content = overlay_content_cjk(item, &font, &remapper)?;
-                let stream = document.add_object(Stream::new(dictionary! {}, content));
-                append_page_content(&mut document, page_id, stream)?;
-            }
-        } else {
-            let pages = document.get_pages();
-            for item in items {
-                let page_id = *pages
-                    .get(&item.page)
-                    .ok_or_else(|| WriteError::Edit(format!("page {} not found", item.page)))?;
-                ensure_overlay_font(&mut document, page_id)?;
-                let content = overlay_content(item)?;
-                let stream = document.add_object(Stream::new(dictionary! {}, content));
-                append_page_content(&mut document, page_id, stream)?;
-            }
-        }
+        write_overlay_body(&mut document, items, font_data)?;
 
         save_edited(input, original, document)
+    }
+
+    /// Strips the source text of every page that has overlay items, then
+    /// appends the translated overlay to the same page objects.  This is the
+    /// non-destructive mono write-back: the page keeps its identity, /Annots
+    /// and every non-text operator, and no white cover is painted (callers
+    /// set `OverlayText::cover` to `None`).
+    ///
+    /// Only pages referenced by `items` are stripped; a page without a
+    /// translation keeps its original text.
+    pub fn append_text_overlay_surgical(
+        input: &PdfFile,
+        items: &[OverlayText],
+        font_data: Option<&[u8]>,
+        mode: WriteMode,
+    ) -> Result<SurgicalWrite, WriteError> {
+        if input.version.is_none() {
+            return Err(WriteError::NotPdf);
+        }
+        let mut document = input
+            .document()
+            .map_err(|error| WriteError::Parse(error.to_string()))?;
+        let original = (mode == WriteMode::Incremental).then(|| document.clone());
+        let pages = document.get_pages();
+        let mut page_numbers: BTreeSet<u32> = BTreeSet::new();
+        for item in items {
+            if !pages.contains_key(&item.page) {
+                return Err(WriteError::Edit(format!("page {} not found", item.page)));
+            }
+            page_numbers.insert(item.page);
+        }
+        let mut stripped = Vec::with_capacity(page_numbers.len());
+        for page in page_numbers {
+            let page_id = pages[&page];
+            let stats = crate::translate::strip_text_in_place(&mut document, page_id)?;
+            stripped.push(StrippedPageStats { page, stats });
+        }
+        write_overlay_body(&mut document, items, font_data)?;
+        let bytes = save_edited(input, original, document)?;
+        Ok(SurgicalWrite {
+            bytes,
+            pages: stripped,
+        })
     }
 
     /// Replaces text inside the existing page content streams.
@@ -1965,6 +1982,57 @@ fn add_named_font_resource(
         .and_then(Object::as_dict_mut)
         .map_err(|error| WriteError::Edit(error.to_string()))?
         .set(name.to_vec(), font_id);
+    Ok(())
+}
+
+fn write_overlay_body(
+    document: &mut Document,
+    items: &[OverlayText],
+    font_data: Option<&[u8]>,
+) -> Result<(), WriteError> {
+    if let Some(font_data) = font_data {
+        let font = FontRef::new(font_data)
+            .map_err(|error| WriteError::Edit(format!("font parse failed: {error}")))?;
+        let missing: Vec<char> = items
+            .iter()
+            .flat_map(|item| item.text.chars())
+            .filter(|ch| !ch.is_whitespace() && font.charmap().map(*ch).is_none())
+            .collect();
+        if !missing.is_empty() {
+            return Err(WriteError::Edit(format!(
+                "font does not cover: {}",
+                missing.into_iter().collect::<String>()
+            )));
+        }
+        let (font_id, remapper) = create_subset_font(
+            document,
+            font_data,
+            items.iter().map(|item| item.text.as_str()),
+            &font,
+            "CJKOverlay",
+        )?;
+        let pages = document.get_pages();
+        for item in items {
+            let page_id = *pages
+                .get(&item.page)
+                .ok_or_else(|| WriteError::Edit(format!("page {} not found", item.page)))?;
+            add_font_resource(document, page_id, font_id)?;
+            let content = overlay_content_cjk(item, &font, &remapper)?;
+            let stream = document.add_object(Stream::new(dictionary! {}, content));
+            append_page_content(document, page_id, stream)?;
+        }
+    } else {
+        let pages = document.get_pages();
+        for item in items {
+            let page_id = *pages
+                .get(&item.page)
+                .ok_or_else(|| WriteError::Edit(format!("page {} not found", item.page)))?;
+            ensure_overlay_font(document, page_id)?;
+            let content = overlay_content(item)?;
+            let stream = document.add_object(Stream::new(dictionary! {}, content));
+            append_page_content(document, page_id, stream)?;
+        }
+    }
     Ok(())
 }
 
