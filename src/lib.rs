@@ -9,6 +9,7 @@ pub mod shaping;
 mod select;
 pub mod translate;
 pub mod formfill;
+pub mod xfa_datasets;
 pub mod xfdf;
 
 use skrifa::instance::{LocationRef, Size};
