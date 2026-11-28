@@ -1615,7 +1615,7 @@ fn generate_widget_appearance(
 /// The /DA font name resolved through widget/field `/DR`, AcroForm `/DR`,
 /// then the page `/Resources /Font` (pdfium cpdf_formcontrol.cpp:213-270;
 /// pdf.js annotation.js:2017-2030).
-fn da_font_resource(
+pub(crate) fn da_font_resource(
     document: &mut Document,
     field_id: ObjectId,
     widget_id: ObjectId,

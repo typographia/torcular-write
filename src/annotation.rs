@@ -6,7 +6,9 @@
 //! restyle or replace the text later.  Per ISO 32000-1 §12.5.5 (FreeText) and
 //! §12.7.3.3 (default appearance /DA).
 
+use torcular_content::interp::generate_text_field_appearance;
 use torcular_content::metadata::decode_pdf_string;
+use torcular_content::{Font, FontSearch};
 use torcular_syntax::lopdf::{dictionary, Dictionary, ObjectId, Stream, StringFormat};
 use torcular_syntax::{Document, Object, PdfFile};
 
@@ -444,11 +446,23 @@ pub struct AppliedAnnotation {
 ///
 /// /FreeText gets a new /AP /N built from its own /DA, /C, /Q, /BS and /Rect;
 /// /Text and the markup subtypes only get /Contents (and a mirrored /RC).
-/// Widgets and every other subtype are ignored, so callers can pass whatever
-/// they matched without changing form appearance.
+/// A /Widget whose field is a writable /FT /Tx text field gets a new /V and a
+/// regenerated /AP /N from the renderer's widget layout; every other widget
+/// and annotation subtype is ignored.  A widget whose /DA face cannot paint
+/// the target, or that is read-only/hidden, is left untouched.
 pub fn update_annotation_texts(
     document: &mut Document,
     edits: &[AnnotationTextEdit],
+) -> Result<Vec<AppliedAnnotation>, WriteError> {
+    update_annotation_texts_with_search(document, edits, &FontSearch::default())
+}
+
+/// update_annotation_texts with an explicit substitute-font search for
+/// regenerated widget appearances.
+pub fn update_annotation_texts_with_search(
+    document: &mut Document,
+    edits: &[AnnotationTextEdit],
+    search: &FontSearch,
 ) -> Result<Vec<AppliedAnnotation>, WriteError> {
     let mut applied = Vec::new();
     for edit in edits {
@@ -471,6 +485,19 @@ pub fn update_annotation_texts(
             .and_then(|value| value.as_name().ok())
             .map(|name| String::from_utf8_lossy(name).into_owned())
             .unwrap_or_default();
+        if subtype == "Widget" {
+            let Ok(plan) = plan_text_widget(document, edit.annotation, &edit.text, search) else {
+                continue;
+            };
+            apply_text_widget(document, plan)?;
+            applied.push(AppliedAnnotation {
+                page: edit.page,
+                annotation: edit.annotation,
+                subtype,
+                appearance_regenerated: true,
+            });
+            continue;
+        }
         if !matches!(
             subtype.as_str(),
             "FreeText" | "Text" | "Highlight" | "Underline" | "Squiggly" | "StrikeOut"
@@ -618,20 +645,28 @@ fn free_text_spec(
     })
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct DefaultAppearanceStyle {
+    /// The font resource name before Tf, without the leading slash.
+    font: Option<String>,
     size: f32,
     colour: Option<[f32; 3]>,
 }
 
-/// Minimal /DA reader: the text size from Tf and the last colour operator
-/// (g, rg, k, sc/scn).  Names and other operators clear pending operands so
-/// a DA like "/Invalid_font 9 Tf" still yields the size.
+/// Minimal /DA reader: the font name and size from Tf and the last colour
+/// operator (g, rg, k, sc/scn).  Names and other operators clear pending
+/// operands so a DA like "/Invalid_font 9 Tf" still yields the size.
 fn parse_default_appearance(da: &str) -> DefaultAppearanceStyle {
     let mut style = DefaultAppearanceStyle::default();
     let mut operands: Vec<f64> = Vec::new();
+    let mut pending_font: Option<String> = None;
     for token in da.split_whitespace() {
-        if token.starts_with('/') || token.starts_with('<') || token.starts_with('(') {
+        if token.starts_with('/') {
+            pending_font = Some(token.trim_start_matches('/').to_string());
+            operands.clear();
+            continue;
+        }
+        if token.starts_with('<') || token.starts_with('(') {
             operands.clear();
             continue;
         }
@@ -639,13 +674,16 @@ fn parse_default_appearance(da: &str) -> DefaultAppearanceStyle {
             operands.push(number);
             continue;
         }
-        match token {
-            "Tf" => {
-                if let Some(size) = operands.last() {
-                    style.size = *size as f32;
-                }
-                operands.clear();
+        if token == "Tf" {
+            style.font = pending_font.take();
+            if let Some(size) = operands.last() {
+                style.size = *size as f32;
             }
+            operands.clear();
+            continue;
+        }
+        pending_font = None;
+        match token {
             "g" | "G" => {
                 if let Some(gray) = operands.last() {
                     let value = gray.clamp(0.0, 1.0) as f32;
@@ -764,6 +802,409 @@ fn pdf_text_string(text: &str) -> Object {
         bytes.extend_from_slice(&unit.to_be_bytes());
     }
     Object::String(bytes.into(), StringFormat::Literal)
+}
+
+/// One annotation /Subtype /Widget with the form properties the
+/// translation pass needs to classify it.  Field attributes follow the
+/// /Parent chain (ISO 32000-1 12.7.3.1).
+#[derive(Clone, Debug, PartialEq)]
+pub struct PageWidget {
+    pub page: u32,
+    pub widget: ObjectId,
+    /// The dictionary that owns /FT, where /V is written.
+    pub field: Option<ObjectId>,
+    /// Inherited /FT name without the slash.
+    pub field_type: Option<String>,
+    /// Inherited /V and how it decoded.
+    pub value: FieldValueKind,
+    /// Normalised /Rect in points.
+    pub rect: Option<[f64; 4]>,
+    /// /NM, else the field /T.
+    pub name: Option<String>,
+    /// Inherited /Ff bit 1 (ReadOnly).
+    pub read_only: bool,
+    /// Annotation /F Invisible or Hidden.
+    pub hidden: bool,
+}
+
+/// How a widget's inherited /V decoded.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FieldValueKind {
+    Missing,
+    Empty,
+    Text(String),
+    Other,
+}
+
+#[derive(Clone, Debug)]
+struct WidgetFacts {
+    field: Option<ObjectId>,
+    field_type: Option<String>,
+    value: FieldValueKind,
+    /// The dictionary that supplied the inherited /V, so the write shadows
+    /// nothing: a widget-level /V must be rewritten on the widget.
+    value_owner: Option<ObjectId>,
+    rect: Option<[f64; 4]>,
+    name: Option<String>,
+    flags: Option<i64>,
+    da: Option<String>,
+    hidden: bool,
+}
+
+/// Returns the widgets attached to a page, in /Annots order.  Inline
+/// (direct-dictionary) annotations are skipped: they cannot be edited in
+/// place and have no stable object id.
+pub fn page_widgets(document: &Document, page: u32, page_id: ObjectId) -> Vec<PageWidget> {
+    let Ok(page_dict) = document.get_dictionary(page_id) else {
+        return Vec::new();
+    };
+    let Ok(annots) = page_dict
+        .get_deref(b"Annots", document)
+        .and_then(Object::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for annot in annots {
+        let Object::Reference(object) = annot else {
+            continue;
+        };
+        let Some(facts) = widget_facts(document, *object) else {
+            continue;
+        };
+        found.push(PageWidget {
+            page,
+            widget: *object,
+            field: facts.field,
+            field_type: facts.field_type,
+            value: facts.value,
+            rect: facts.rect,
+            name: facts.name,
+            read_only: facts.flags.unwrap_or(0) & 1 != 0,
+            hidden: facts.hidden,
+        });
+    }
+    found
+}
+
+fn widget_facts(document: &Document, widget: ObjectId) -> Option<WidgetFacts> {
+    let dict = document.get_dictionary(widget).ok()?;
+    if dict
+        .get(b"Subtype")
+        .ok()
+        .and_then(|object| object.as_name().ok())
+        != Some(b"Widget")
+    {
+        return None;
+    }
+    let hidden = dict
+        .get(b"F")
+        .ok()
+        .and_then(|object| object.as_i64().ok())
+        .is_some_and(|flags| flags & 0x03 != 0);
+    let name = dict
+        .get_deref(b"NM", document)
+        .ok()
+        .and_then(|object| object.as_str().ok())
+        .map(decode_pdf_string)
+        .filter(|text| !text.is_empty());
+    let mut facts = WidgetFacts {
+        field: None,
+        field_type: None,
+        value: FieldValueKind::Missing,
+        value_owner: None,
+        rect: widget_rect(document, dict),
+        name,
+        flags: None,
+        da: None,
+        hidden,
+    };
+    let mut current = Some(widget);
+    let mut depth = 0;
+    while let Some(id) = current {
+        if depth > 32 {
+            break;
+        }
+        depth += 1;
+        let Ok(source) = document.get_dictionary(id) else {
+            break;
+        };
+        let dict = source.clone();
+        if facts.field_type.is_none() {
+            if let Ok(field_type) = dict.get(b"FT").and_then(Object::as_name) {
+                facts.field_type = Some(String::from_utf8_lossy(field_type).into_owned());
+                facts.field = Some(id);
+            }
+        }
+        if facts.flags.is_none() {
+            facts.flags = dict.get(b"Ff").ok().and_then(|object| object.as_i64().ok());
+        }
+        if facts.value == FieldValueKind::Missing {
+            facts.value = match dict.get_deref(b"V", document) {
+                Ok(Object::String(bytes, _)) => {
+                    let text = decode_pdf_string(bytes);
+                    if text.is_empty() {
+                        FieldValueKind::Empty
+                    } else {
+                        FieldValueKind::Text(text)
+                    }
+                }
+                Ok(_) => FieldValueKind::Other,
+                Err(_) => FieldValueKind::Missing,
+            };
+            if facts.value != FieldValueKind::Missing {
+                facts.value_owner = Some(id);
+            }
+        }
+        if facts.da.is_none() {
+            facts.da = dict
+                .get_deref(b"DA", document)
+                .ok()
+                .and_then(|object| object.as_str().ok())
+                .map(decode_pdf_string);
+        }
+        if facts.name.is_none() {
+            facts.name = dict
+                .get_deref(b"T", document)
+                .ok()
+                .and_then(|object| object.as_str().ok())
+                .map(decode_pdf_string)
+                .filter(|text| !text.is_empty());
+        }
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|object| object.as_reference().ok());
+    }
+    Some(facts)
+}
+
+fn widget_rect(document: &Document, dict: &Dictionary) -> Option<[f64; 4]> {
+    let array = dict.get_deref(b"Rect", document).ok()?.as_array().ok()?;
+    let values = array
+        .iter()
+        .filter_map(|value| {
+            document
+                .dereference(value)
+                .ok()
+                .and_then(|(_, value)| value.as_float().ok())
+        })
+        .collect::<Vec<_>>();
+    (values.len() >= 4).then(|| {
+        [
+            f64::from(values[0].min(values[2])),
+            f64::from(values[1].min(values[3])),
+            f64::from(values[0].max(values[2])),
+            f64::from(values[1].max(values[3])),
+        ]
+    })
+}
+
+fn acroform_dictionary(document: &Document) -> Option<Dictionary> {
+    let catalog = document.catalog().ok()?;
+    match catalog.get(b"AcroForm").ok()? {
+        Object::Reference(id) => document.get_dictionary(*id).ok().cloned(),
+        Object::Dictionary(dict) => Some(dict.clone()),
+        _ => None,
+    }
+}
+
+/// Why a text widget cannot be edited: the field is not a writable text
+/// field, or its /DA face cannot paint the target.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WidgetTextSkip {
+    /// Stable machine reason: not_a_widget, not_a_field, not_text_field,
+    /// read_only, hidden, no_rect, missing_font, font_coverage or layout.
+    pub reason: &'static str,
+    /// Extra context, e.g. the /FT value or the /DA font name.
+    pub detail: Option<String>,
+    /// Characters the /DA face cannot encode (font_coverage only).
+    pub missing_glyphs: Vec<char>,
+}
+
+fn widget_skip(reason: &'static str) -> WidgetTextSkip {
+    WidgetTextSkip {
+        reason,
+        detail: None,
+        missing_glyphs: Vec::new(),
+    }
+}
+
+/// Checks whether a text widget can be rewritten without touching the
+/// document, so the CLI can report the same outcome the write will produce.
+pub fn preflight_text_widget(
+    document: &mut Document,
+    widget: ObjectId,
+    value: &str,
+    search: &FontSearch,
+) -> Result<(), WidgetTextSkip> {
+    plan_text_widget(document, widget, value, search).map(|_| ())
+}
+
+struct TextWidgetPlan {
+    field: ObjectId,
+    widget: ObjectId,
+    value: String,
+    font_name: String,
+    font_id: ObjectId,
+    content: Vec<u8>,
+    bbox: [f64; 4],
+    opacity: f64,
+    blend: Vec<u8>,
+}
+
+/// Resolves everything a text-widget rewrite needs: the /FT owner, the
+/// inherited /DA face from /DR, and the appearance content generated by the
+/// renderer's own widget layout.
+fn plan_text_widget(
+    document: &mut Document,
+    widget: ObjectId,
+    value: &str,
+    search: &FontSearch,
+) -> Result<TextWidgetPlan, WidgetTextSkip> {
+    let Some(facts) = widget_facts(document, widget) else {
+        return Err(widget_skip("not_a_widget"));
+    };
+    let Some(field) = facts.field else {
+        return Err(widget_skip("not_a_field"));
+    };
+    match facts.field_type.as_deref() {
+        Some("Tx") => {}
+        other => {
+            let mut skip = widget_skip("not_text_field");
+            skip.detail = other.map(str::to_string);
+            return Err(skip);
+        }
+    }
+    if facts.flags.unwrap_or(0) & 1 != 0 {
+        return Err(widget_skip("read_only"));
+    }
+    if facts.hidden {
+        return Err(widget_skip("hidden"));
+    }
+    let Some(rect) = facts.rect else {
+        return Err(widget_skip("no_rect"));
+    };
+    if rect[2] <= rect[0] || rect[3] <= rect[1] {
+        return Err(widget_skip("no_rect"));
+    }
+    let acroform = acroform_dictionary(document);
+    let da_text = facts
+        .da
+        .or_else(|| {
+            acroform
+                .as_ref()
+                .and_then(|acroform| acroform.get_deref(b"DA", document).ok())
+                .and_then(|object| object.as_str().ok())
+                .map(decode_pdf_string)
+        })
+        .unwrap_or_else(|| "/Helv 0 Tf 0 0 0 rg".to_string());
+    let style = parse_default_appearance(&da_text);
+    let font_name = style.font.unwrap_or_else(|| "Helv".to_string());
+    let widget_dict = document
+        .get_dictionary(widget)
+        .map_err(|_| widget_skip("not_a_widget"))?
+        .clone();
+    let Some(font_id) = crate::formfill::da_font_resource(document, field, widget, &font_name)
+    else {
+        let mut skip = widget_skip("missing_font");
+        skip.detail = Some(font_name);
+        return Err(skip);
+    };
+    let Ok(font_dict) = document.get_dictionary(font_id).cloned() else {
+        let mut skip = widget_skip("missing_font");
+        skip.detail = Some(font_name);
+        return Err(skip);
+    };
+    let font = Font::from_dict_with_search(document, &font_dict, search);
+    let generated = generate_text_field_appearance(
+        document,
+        &widget_dict,
+        rect,
+        value,
+        &font,
+        acroform.as_ref(),
+    )
+    .ok_or_else(|| widget_skip("layout"))?;
+    if !generated.missing_glyphs.is_empty() {
+        return Err(WidgetTextSkip {
+            reason: "font_coverage",
+            detail: Some(font_name),
+            missing_glyphs: generated.missing_glyphs,
+        });
+    }
+    let opacity = widget_dict
+        .get(b"CA")
+        .ok()
+        .and_then(|object| object.as_float().ok())
+        .map(f64::from)
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0);
+    let blend = widget_dict
+        .get(b"BM")
+        .ok()
+        .and_then(|object| object.as_name().ok())
+        .map(|name| name.to_vec())
+        .unwrap_or_else(|| b"Normal".to_vec());
+    Ok(TextWidgetPlan {
+        field: facts.value_owner.unwrap_or(field),
+        widget,
+        value: value.to_string(),
+        font_name,
+        font_id,
+        content: generated.content,
+        bbox: generated.bbox,
+        opacity,
+        blend,
+    })
+}
+
+fn apply_text_widget(document: &mut Document, plan: TextWidgetPlan) -> Result<(), WriteError> {
+    document
+        .get_dictionary_mut(plan.field)
+        .map_err(|error| WriteError::Edit(format!("widget field {:?}: {error}", plan.field)))?
+        .set("V", pdf_text_string(&plan.value));
+    let mut font_map = Dictionary::default();
+    font_map.set(plan.font_name.clone(), Object::Reference(plan.font_id));
+    let mut extgstates = Dictionary::default();
+    extgstates.set(
+        "GS",
+        Object::Dictionary(dictionary! {
+            "Type" => Object::Name(b"ExtGState".to_vec().into()),
+            "CA" => plan.opacity,
+            "ca" => plan.opacity,
+            "BM" => Object::Name(plan.blend.clone().into()),
+        }),
+    );
+    let mut resources = Dictionary::default();
+    resources.set("Font", Object::Dictionary(font_map));
+    resources.set("ExtGState", Object::Dictionary(extgstates));
+    let appearance_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => Object::Name(b"XObject".to_vec().into()),
+            "Subtype" => Object::Name(b"Form".to_vec().into()),
+            "FormType" => Object::Integer(1),
+            "BBox" => plan.bbox.iter().map(|value| (*value).into()).collect::<Vec<Object>>(),
+            "Resources" => Object::Dictionary(resources),
+        },
+        plan.content,
+    ));
+    let mut widget = document
+        .get_dictionary(plan.widget)
+        .map_err(|error| WriteError::Edit(format!("widget {:?}: {error}", plan.widget)))?
+        .clone();
+    let mut appearance = widget
+        .get_deref(b"AP", document)
+        .ok()
+        .and_then(|object| object.as_dict().ok())
+        .cloned()
+        .unwrap_or_default();
+    appearance.set("N", Object::Reference(appearance_id));
+    widget.set("AP", Object::Dictionary(appearance));
+    *document
+        .get_dictionary_mut(plan.widget)
+        .map_err(|error| WriteError::Edit(format!("widget {:?}: {error}", plan.widget)))? = widget;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1087,5 +1528,218 @@ mod tests {
         assert_eq!(annotation.name.as_deref(), Some("a1"));
         // /Rect is normalised bottom-left/top-right.
         assert_eq!(annotation.rect, Some([10.0, 20.0, 30.0, 40.0]));
+    }
+}
+
+#[cfg(test)]
+mod widget_tests {
+    use super::*;
+
+    fn literal(text: &str) -> Object {
+        Object::String(text.as_bytes().to_vec().into(), StringFormat::Literal)
+    }
+
+    fn base_document(acro_da: &str) -> (Document, ObjectId, ObjectId, ObjectId) {
+        let mut doc = Document::new();
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+        });
+        let mut fonts = Dictionary::default();
+        fonts.set("Helv", Object::Reference(font_id));
+        let dr = dictionary! { "Font" => Object::Dictionary(fonts) };
+        let acroform_id = doc.add_object(dictionary! {
+            "DA" => literal(acro_da),
+            "DR" => Object::Dictionary(dr),
+            "Fields" => Vec::<Object>::new(),
+        });
+        let pages_id = doc.new_object_id();
+        let page_id = doc.new_object_id();
+        let field_id = doc.new_object_id();
+        let widget_id = doc.new_object_id();
+        doc.objects.insert(
+            field_id,
+            Object::Dictionary(dictionary! {
+                "FT" => "Tx",
+                "T" => literal("Field"),
+                "Kids" => vec![Object::Reference(widget_id)],
+            }),
+        );
+        doc.objects.insert(
+            widget_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Annot",
+                "Subtype" => "Widget",
+                "Rect" => vec![72.0.into(), 400.0.into(), 300.0.into(), 440.0.into()],
+                "Parent" => Object::Reference(field_id),
+                "P" => Object::Reference(page_id),
+            }),
+        );
+        doc.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => Object::Reference(pages_id),
+                "MediaBox" => vec![0.0.into(), 0.0.into(), 612.0.into(), 792.0.into()],
+                "Annots" => vec![Object::Reference(widget_id)],
+            }),
+        );
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        doc.trailer.set("Root", catalog_id);
+        (doc, page_id, field_id, widget_id)
+    }
+
+    fn set(doc: &mut Document, id: ObjectId, key: &str, value: Object) {
+        doc.get_dictionary_mut(id).unwrap().set(key, value);
+    }
+
+    fn text_of(doc: &Document, id: ObjectId, key: &[u8]) -> Option<String> {
+        doc.get_dictionary(id)
+            .ok()?
+            .get_deref(key, doc)
+            .ok()?
+            .as_str()
+            .ok()
+            .map(decode_pdf_string)
+    }
+
+    fn appearance_content(doc: &Document, widget: ObjectId) -> String {
+        let dict = doc.get_dictionary(widget).expect("widget");
+        let ap = dict.get(b"AP").expect("AP").as_dict().expect("AP dict");
+        let Object::Reference(id) = ap.get(b"N").expect("N") else {
+            panic!("N is a reference");
+        };
+        let Object::Stream(stream) = doc.get_object(*id).expect("stream") else {
+            panic!("N is a stream");
+        };
+        String::from_utf8_lossy(&stream.get_plain_content().unwrap()).into_owned()
+    }
+
+    #[test]
+    fn inherits_value_and_da_through_parent() {
+        let (mut doc, page, field, widget) = base_document("/Helv 12 Tf 0 g");
+        set(&mut doc, field, "DA", literal("/Helv 12 Tf 0 g"));
+        set(&mut doc, field, "V", literal("test"));
+
+        let widgets = page_widgets(&doc, 1, page);
+        assert_eq!(widgets.len(), 1);
+        assert_eq!(widgets[0].widget, widget);
+        assert_eq!(widgets[0].field, Some(field));
+        assert_eq!(widgets[0].field_type.as_deref(), Some("Tx"));
+        assert_eq!(widgets[0].value, FieldValueKind::Text("test".to_string()));
+
+        let applied = update_annotation_texts(
+            &mut doc,
+            &[AnnotationTextEdit {
+                page: 1,
+                annotation: widget,
+                text: "essai".to_string(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(applied.len(), 1);
+        assert!(applied[0].appearance_regenerated);
+        assert_eq!(text_of(&doc, field, b"V").as_deref(), Some("essai"));
+        let content = appearance_content(&doc, widget);
+        assert!(content.contains("(essai) Tj"), "{content}");
+    }
+
+    #[test]
+    fn widget_da_overrides_the_acroform_da() {
+        let (mut doc, _, _, widget) = base_document("/Missing 9 Tf 0 g");
+        set(&mut doc, widget, "FT", Object::Name(b"Tx".to_vec().into()));
+        set(&mut doc, widget, "DA", literal("/Helv 20 Tf 0 g"));
+        set(&mut doc, widget, "V", literal("test"));
+
+        preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default())
+            .expect("the widget /DA face covers the target");
+        update_annotation_texts(
+            &mut doc,
+            &[AnnotationTextEdit {
+                page: 1,
+                annotation: widget,
+                text: "essai".to_string(),
+            }],
+        )
+        .unwrap();
+        let content = appearance_content(&doc, widget);
+        assert!(content.contains("/Helv 20 Tf"), "{content}");
+        assert!(content.contains("(essai) Tj"), "{content}");
+    }
+
+    #[test]
+    fn font_coverage_skip_leaves_the_value_untouched() {
+        let (mut doc, _, _, widget) = base_document("/Helv 12 Tf 0 g");
+        set(&mut doc, widget, "FT", Object::Name(b"Tx".to_vec().into()));
+        set(&mut doc, widget, "V", literal("test"));
+
+        let problem =
+            preflight_text_widget(&mut doc, widget, "测试", &FontSearch::default()).unwrap_err();
+        assert_eq!(problem.reason, "font_coverage");
+        assert_eq!(problem.missing_glyphs, vec!['测', '试']);
+        assert_eq!(text_of(&doc, widget, b"V").as_deref(), Some("test"));
+
+        let before = doc.objects.len();
+        let applied = update_annotation_texts(
+            &mut doc,
+            &[AnnotationTextEdit {
+                page: 1,
+                annotation: widget,
+                text: "测试".to_string(),
+            }],
+        )
+        .unwrap();
+        assert!(applied.is_empty());
+        assert_eq!(doc.objects.len(), before, "a skip adds no objects");
+        assert_eq!(text_of(&doc, widget, b"V").as_deref(), Some("test"));
+        assert!(doc.get_dictionary(widget).unwrap().get(b"AP").is_err());
+    }
+
+    #[test]
+    fn read_only_hidden_and_non_text_widgets_are_skipped() {
+        let (mut doc, _, field, widget) = base_document("/Helv 12 Tf 0 g");
+        set(&mut doc, field, "V", literal("test"));
+        set(&mut doc, field, "Ff", Object::Integer(1));
+        let problem =
+            preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default()).unwrap_err();
+        assert_eq!(problem.reason, "read_only");
+
+        set(&mut doc, field, "Ff", Object::Integer(0));
+        set(&mut doc, widget, "F", Object::Integer(2));
+        let problem =
+            preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default()).unwrap_err();
+        assert_eq!(problem.reason, "hidden");
+
+        set(&mut doc, widget, "F", Object::Integer(4));
+        set(&mut doc, field, "FT", Object::Name(b"Btn".to_vec().into()));
+        let problem =
+            preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default()).unwrap_err();
+        assert_eq!(problem.reason, "not_text_field");
+        assert_eq!(problem.detail.as_deref(), Some("Btn"));
+    }
+
+    #[test]
+    fn a_document_without_widget_edits_is_unchanged() {
+        let (mut doc, _, field, widget) = base_document("/Helv 12 Tf 0 g");
+        let before = doc.objects.len();
+
+        update_annotation_texts(&mut doc, &[]).unwrap();
+        assert_eq!(doc.objects.len(), before, "no edits add no objects");
+        assert!(doc.get_dictionary(field).unwrap().get(b"V").is_err());
+        assert!(doc.get_dictionary(widget).unwrap().get(b"AP").is_err());
     }
 }

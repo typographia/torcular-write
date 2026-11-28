@@ -507,7 +507,7 @@ impl PdfWriter {
             stripped.push(StrippedPageStats { page, stats });
         }
         write_overlay_body(&mut document, items, font_data)?;
-        annotation::update_annotation_texts(&mut document, annotations)?;
+        annotation::update_annotation_texts_with_search(&mut document, annotations, search)?;
         let bytes = save_edited(input, original, document)?;
         Ok(SurgicalWrite {
             bytes,
@@ -705,7 +705,7 @@ impl PdfWriter {
                 )));
             }
         }
-        annotation::update_annotation_texts(&mut document, annotations)?;
+        annotation::update_annotation_texts_with_search(&mut document, annotations, search)?;
         save_edited(input, original, document)
     }
 
