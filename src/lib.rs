@@ -5,6 +5,7 @@
 //! annotations and metadata all need the original object structure.
 pub mod annotation;
 pub mod llm;
+pub mod shaping;
 mod select;
 pub mod translate;
 pub mod formfill;
@@ -84,6 +85,10 @@ impl std::error::Error for WriteError {}
 
 /// Measures a string with a TrueType font at `size` points, in points.
 /// Returns `None` when the font or a glyph cannot be resolved.
+///
+/// Per-character advances only: no kerning, ligatures or script joining.  The
+/// reflow layout measures through [`shaping::measure_text_width_shaped`], which
+/// shapes first and falls back to this function.
 pub fn measure_text_width(font_data: &[u8], text: &str, size: f64) -> Option<f64> {
     let font = FontRef::new(font_data).ok()?;
     let metrics = font.glyph_metrics(Size::new(1000.0), LocationRef::default());
