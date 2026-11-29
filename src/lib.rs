@@ -125,6 +125,12 @@ pub struct OverlayText {
     pub text: String,
     /// Optional opaque background `[x, y, width, height]` in PDF points.
     pub cover: Option<[f32; 4]>,
+    /// Paint with shaped advances: a Type0/Identity-H run whose glyphs advance
+    /// by `hmtx` gets per-glyph TJ adjustments so the ink width matches the
+    /// shaped measurement.  Only plain one-to-one runs qualify; ligatures and
+    /// joined scripts fall back to `Tj`.  Off (the default) is byte-identical
+    /// to the unshaped writer.
+    pub shaped: bool,
 }
 
 /// What the surgical write did to one page, for the QA report.
@@ -1860,6 +1866,7 @@ fn overlay_content_cjk(
     item: &OverlayText,
     font: &FontRef<'_>,
     remapper: &subsetter::GlyphRemapper,
+    font_data: &[u8],
 ) -> Result<Vec<u8>, WriteError> {
     let mut bytes = Vec::new();
     for ch in item.text.chars() {
@@ -1867,6 +1874,17 @@ fn overlay_content_cjk(
         let gid = remapper.get(old_gid.to_u32() as u16).unwrap_or(0);
         bytes.extend_from_slice(&gid.to_be_bytes());
     }
+    let show = if item.shaped {
+        shaped_show(font_data, item, font, remapper)
+    } else {
+        None
+    }
+    .unwrap_or_else(|| {
+        Operation::new(
+            "Tj",
+            vec![Object::String(bytes.into(), StringFormat::Hexadecimal)],
+        )
+    });
     let mut operations = cover_operations(item.cover);
     operations.extend([
         Operation::new("q", vec![]),
@@ -1889,13 +1907,68 @@ fn overlay_content_cjk(
                 Object::Real(item.y),
             ],
         ),
-        Operation::new("Tj", vec![Object::String(bytes.into(), StringFormat::Hexadecimal)]),
+        show,
         Operation::new("ET", vec![]),
         Operation::new("Q", vec![]),
     ]);
     Content { operations }
         .encode()
         .map_err(|error| WriteError::Edit(error.to_string()))
+}
+
+/// TJ operator that paints `item.text` at its shaped advances, or `None` when
+/// the run cannot be expressed glyph-by-glyph (a ligature or a joined script)
+/// or when shaping leaves every glyph on its `hmtx` advance.
+///
+/// The subset font's `/W` carries each `hmtx` advance rounded to thousandths
+/// of an em, so the adjustment is measured from that same rounded value: a
+/// positive number tightens a glyph whose shaped advance is smaller, exactly
+/// the kern the measurement applied.
+fn shaped_show(
+    font_data: &[u8],
+    item: &OverlayText,
+    font: &FontRef<'_>,
+    remapper: &subsetter::GlyphRemapper,
+) -> Option<Operation> {
+    let (glyphs, units_per_em) = crate::shaping::shape_one_to_one(font_data, &item.text)?;
+    let units_per_em = f64::from(units_per_em.max(1));
+    let metrics = font.glyph_metrics(Size::new(1000.0), LocationRef::default());
+    let mut diffs = Vec::with_capacity(glyphs.len());
+    let mut gids = Vec::with_capacity(glyphs.len());
+    for glyph in &glyphs {
+        let gid = remapper.get(u16::try_from(glyph.glyph_id).ok()?)?;
+        let advance = f64::from(
+            metrics
+                .advance_width(skrifa::GlyphId::new(glyph.glyph_id))
+                .unwrap_or(1000.0)
+                .round(),
+        );
+        let shaped = f64::from(glyph.x_advance) * 1000.0 / units_per_em;
+        gids.push(gid);
+        diffs.push(advance - shaped);
+    }
+    // Unkerned text keeps the plain Tj bytes: nothing to adjust means the
+    // shaped run paints exactly what the unshaped writer paints.
+    if diffs.iter().all(|diff| diff.round() == 0.0) {
+        return None;
+    }
+    let mut items = Vec::with_capacity(gids.len() * 2);
+    // Carry the rounding remainder into the next glyph so the adjustments sum
+    // to the shaped width rather than drifting by half a thousandth each.
+    let mut carry = 0.0;
+    for (gid, diff) in gids.into_iter().zip(diffs) {
+        let want = diff + carry;
+        let adjustment = want.round();
+        carry = want - adjustment;
+        items.push(Object::String(
+            gid.to_be_bytes().to_vec().into(),
+            StringFormat::Hexadecimal,
+        ));
+        if adjustment != 0.0 {
+            items.push(Object::Integer(adjustment as i64));
+        }
+    }
+    Some(Operation::new("TJ", vec![Object::Array(items)]))
 }
 
 fn cover_operations(cover: Option<[f32; 4]>) -> Vec<Operation> {
@@ -2131,7 +2204,7 @@ fn write_overlay_body(
                 .get(&item.page)
                 .ok_or_else(|| WriteError::Edit(format!("page {} not found", item.page)))?;
             add_font_resource(document, page_id, font_id)?;
-            let content = overlay_content_cjk(item, &font, &remapper)?;
+            let content = overlay_content_cjk(item, &font, &remapper, font_data)?;
             let stream = document.add_object(Stream::new(dictionary! {}, content));
             append_page_content(document, page_id, stream)?;
         }
@@ -2710,6 +2783,7 @@ mod tests {
                 size: 12.0,
                 text: "Hallo".to_string(),
                 cover: None,
+                shaped: false,
             }],
             None,
             WriteMode::Incremental,
@@ -3301,6 +3375,7 @@ mod tests {
                 size: 12.0,
                 text: "Hello".to_string(),
                 cover: None,
+                shaped: false,
             }],
         )
         .unwrap();
@@ -3324,6 +3399,7 @@ mod tests {
                 size: 12.0,
                 text: "café €".to_string(),
                 cover: None,
+                shaped: false,
             }],
         )
         .unwrap();
@@ -3343,10 +3419,154 @@ mod tests {
                 size: 12.0,
                 text: "日本語".to_string(),
                 cover: None,
+                shaped: false,
             }],
         )
         .unwrap_err();
         assert!(matches!(err, WriteError::Edit(_)));
+    }
+
+    /// Sum of the glyph count and the numeric adjustments in the last TJ array
+    /// of a content stream.  The overlay appends its run last, so this reads
+    /// back exactly the operator the writer produced.
+    fn overlay_tj_sum(content: &[u8]) -> Option<(usize, f64)> {
+        let text = String::from_utf8_lossy(content);
+        let end = text.rfind("] TJ")?;
+        let start = text[..end].rfind('[')?;
+        let mut glyphs = 0;
+        let mut adjustment = 0.0;
+        // The encoder may glue an integer straight onto the next hex string
+        // ("111<0005>"), so split on tokens rather than on whitespace.
+        let mut rest = &text[start + 1..end];
+        loop {
+            let trimmed = rest.trim_start();
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some(hex) = trimmed.strip_prefix('<') {
+                let close = hex.find('>')?;
+                glyphs += 1;
+                rest = &hex[close + 1..];
+            } else {
+                let len = trimmed
+                    .find(|ch: char| ch.is_whitespace() || ch == '<')
+                    .unwrap_or(trimmed.len());
+                adjustment += trimmed[..len].parse::<f64>().ok()?;
+                rest = &trimmed[len..];
+            }
+        }
+        Some((glyphs, adjustment))
+    }
+
+    /// The `/W` advances the writer emits: `hmtx` rounded to thousandths.
+    fn rounded_hmtx_sum(font_data: &[u8], text: &str) -> f64 {
+        let font = FontRef::new(font_data).unwrap();
+        let metrics = font.glyph_metrics(Size::new(1000.0), LocationRef::default());
+        text.chars()
+            .map(|ch| {
+                let gid = font.charmap().map(ch).expect("covered char");
+                f64::from(metrics.advance_width(gid).unwrap_or(1000.0).round())
+            })
+            .sum()
+    }
+
+    fn overlay_with_font(text: &str, shaped: bool) -> Vec<u8> {
+        let input = PdfFile::from_bytes(sample_pdf());
+        PdfWriter::append_text_overlay_with_options(
+            &input,
+            &[OverlayText {
+                page: 1,
+                x: 100.0,
+                y: 200.0,
+                size: 12.0,
+                text: text.to_string(),
+                cover: None,
+                shaped,
+            }],
+            Some(bundled_fallback_font()),
+            WriteMode::Full,
+        )
+        .unwrap()
+    }
+
+    fn page_content(bytes: &[u8]) -> Vec<u8> {
+        let document = Document::load_mem(bytes).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        document.get_page_content(page_id)
+    }
+
+    #[test]
+    fn a_shaped_overlay_pulls_the_kern_into_the_tj_array() {
+        // "To AV" has two kern pairs; the shaped run is narrower than the
+        // hmtx advances the subset font declares.
+        let content = page_content(&overlay_with_font("To AV", true));
+        let (glyphs, adjustment) = overlay_tj_sum(&content).expect("TJ array");
+        assert_eq!(glyphs, 5, "one glyph per character");
+        // A positive TJ number moves the pen left, tightening the run.
+        assert!(
+            adjustment > 0.5,
+            "kerning must tighten the run, got {adjustment}"
+        );
+        // A positive TJ number shortens the advance, so the painted width is
+        // the hmtx sum minus the adjustments.
+        let painted =
+            (rounded_hmtx_sum(bundled_fallback_font(), "To AV") - adjustment) / 1000.0 * 12.0;
+        let shaped =
+            crate::shaping::measure_shaped_text_width(bundled_fallback_font(), "To AV", 12.0)
+                .unwrap();
+        assert!(
+            (painted - shaped).abs() < 0.01,
+            "painted {painted} must match shaped {shaped}"
+        );
+    }
+
+    #[test]
+    fn an_unshaped_overlay_keeps_a_plain_tj_operator() {
+        let content = page_content(&overlay_with_font("To AV", false));
+        let text = String::from_utf8_lossy(&content);
+        assert!(text.contains(" Tj"), "uns shaped overlay must stay Tj");
+        assert!(!text.contains("] TJ"));
+    }
+
+    #[test]
+    fn a_run_without_kerning_is_byte_identical_either_way() {
+        // "lll" has no GPOS pair, so shaping has nothing to adjust: the
+        // writer must keep the plain Tj bytes instead of an all-zero TJ array.
+        assert_eq!(
+            overlay_with_font("lll", true),
+            overlay_with_font("lll", false)
+        );
+        let content = page_content(&overlay_with_font("lll", true));
+        assert!(!String::from_utf8_lossy(&content).contains("] TJ"));
+    }
+
+    #[test]
+    fn a_liga_font_falls_back_to_plain_tj() {
+        // Noto Serif CJK subset to f/i and their liga glyph: "fi" shapes to
+        // one glyph, which a byte-level TJ cannot express.
+        let liga = include_bytes!(
+            "../../torcular-content/data/fonts/test/noto-serif-fi-liga-subset.otf"
+        );
+        let input = PdfFile::from_bytes(sample_pdf());
+        let output = PdfWriter::append_text_overlay_with_options(
+            &input,
+            &[OverlayText {
+                page: 1,
+                x: 100.0,
+                y: 200.0,
+                size: 12.0,
+                text: "fi".to_string(),
+                cover: None,
+                shaped: true,
+            }],
+            Some(liga),
+            WriteMode::Full,
+        )
+        .unwrap();
+        let content = page_content(&output);
+        let text = String::from_utf8_lossy(&content);
+        assert!(text.contains(" Tj"), "ligature must paint as Tj: {text}");
+        assert!(!text.contains("] TJ"));
     }
 
     #[test]
