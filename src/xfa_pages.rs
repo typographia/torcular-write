@@ -30,8 +30,9 @@ pub struct XfaWriteOptions {
     /// viewer may otherwise re-layout the page tree this writer built).
     pub keep_xfa: bool,
     /// Wrap static text that declares an explicit h (see
-    /// [torcular_xfa::layout]).  Off by default so the written page keeps
-    /// the checked-in layout geometry.
+    /// [torcular_xfa::layout]).  On by default: pdfium reflows static text to
+    /// its content width, and with the XFA typeface map in place the corpus
+    /// shows no page worse than the one-line clamp.
     pub wrap_fixed: bool,
 }
 
@@ -40,7 +41,7 @@ impl Default for XfaWriteOptions {
         Self {
             mode: WriteMode::Incremental,
             keep_xfa: false,
-            wrap_fixed: false,
+            wrap_fixed: true,
         }
     }
 }
