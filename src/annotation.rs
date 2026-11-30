@@ -1354,6 +1354,84 @@ fn opt_entry(document: &Document, item: &Object) -> Option<(String, String)> {
     }
 }
 
+/// Finds the dictionary that actually holds /Opt, walking the /Parent chain.
+/// Writing the rebuilt array back here shadows a shared indirect /Opt for one
+/// field instead of mutating an object another field also references.
+fn opt_owner(document: &Document, widget: ObjectId) -> Option<ObjectId> {
+    let mut current = Some(widget);
+    let mut depth = 0;
+    while let Some(id) = current {
+        if depth > 32 {
+            break;
+        }
+        depth += 1;
+        let dict = document.get_dictionary(id).ok()?;
+        if dict.get(b"Opt").is_ok() {
+            return Some(id);
+        }
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|parent| parent.as_reference().ok());
+    }
+    None
+}
+
+/// Rebuilds an /Opt array with the display text of translated options.
+///
+/// A string entry is both export and display, so it is promoted to an
+/// `[export, display]` pair that keeps the source text as the export.  An
+/// existing pair replaces only its second element.  Entries not in `updates`,
+/// and entries whose display is already the requested text, are left
+/// byte-for-byte unchanged.
+fn rewrite_opt_displays(
+    document: &Document,
+    array: &[Object],
+    updates: &[(usize, &str)],
+) -> (Vec<Object>, bool) {
+    let mut entries = array.to_vec();
+    let mut changed = false;
+    for (index, display) in updates {
+        let Some(current) = entries.get(*index).cloned() else {
+            continue;
+        };
+        let replacement = match document.dereference(&current).ok().map(|(_, value)| value) {
+            Some(Object::String(bytes, _)) => {
+                // A plain string is both export and display.  Keep the source
+                // text as the export by promoting the entry to an
+                // [export, display] pair, so only the visible label changes.
+                (decode_pdf_string(bytes) != *display).then(|| {
+                    Object::Array(vec![current.clone(), pdf_text_string(display)])
+                })
+            }
+            Some(Object::Array(values)) => {
+                let existing = values
+                    .get(1)
+                    .and_then(|value| document.dereference(value).ok())
+                    .and_then(|(_, value)| value.as_str().ok())
+                    .map(decode_pdf_string);
+                if existing.as_deref() == Some(*display) {
+                    None
+                } else {
+                    let mut pair = values.clone();
+                    if pair.len() >= 2 {
+                        pair[1] = pdf_text_string(display);
+                    } else {
+                        pair.push(pdf_text_string(display));
+                    }
+                    Some(Object::Array(pair))
+                }
+            }
+            _ => None,
+        };
+        if let Some(replacement) = replacement {
+            entries[*index] = replacement;
+            changed = true;
+        }
+    }
+    (entries, changed)
+}
+
 /// Reads key from widget or the nearest /Parent that defines it,
 /// dereferencing a reference so the caller sees the array/dictionary itself.
 fn inherited_deref<'a>(
@@ -1438,13 +1516,24 @@ pub fn choice_selections(document: &Document, widget: ObjectId) -> Vec<ChoiceSel
         .collect()
 }
 
+/// One translated value in a choice-field write: the /V string plus the new
+/// display text for the same option, when the option was translated.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChoiceValue {
+    /// The /V string written for this selected option.
+    pub value: String,
+    /// Replacement display text for the matching /Opt entry.  `None` leaves
+    /// /Opt untouched (an unmatched option keeps its original label).
+    pub display: Option<String>,
+}
+
 /// How one widget's value should be rewritten.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WidgetValueTarget {
     /// Replacement /V values for a /FT /Ch field: one entry per selected
     /// option, in /I order.  A single-element list writes a string; a
     /// multi-select keeps an array.
-    Choice(Vec<String>),
+    Choice(Vec<ChoiceValue>),
     /// Check/radio state: Off or an on-state name that exists in /AP /N.
     ButtonState(String),
 }
@@ -1494,7 +1583,7 @@ pub struct AppliedWidgetValue {
 struct ChoicePlan {
     widget: ObjectId,
     value_owner: ObjectId,
-    values: Vec<String>,
+    values: Vec<ChoiceValue>,
     selected: Vec<i64>,
     multi: bool,
     font_name: String,
@@ -1503,6 +1592,9 @@ struct ChoicePlan {
     bbox: [f64; 4],
     opacity: f64,
     blend: Vec<u8>,
+    /// The /Opt owner and its rewritten array, when a translated display
+    /// changed an option label.  Applied after the appearance is generated.
+    opt_update: Option<(ObjectId, Object)>,
 }
 
 fn widget_opacity_blend(document: &Document, widget: ObjectId) -> (f64, Vec<u8>) {
@@ -1526,7 +1618,7 @@ fn widget_opacity_blend(document: &Document, widget: ObjectId) -> (f64, Vec<u8>)
 fn plan_choice(
     document: &mut Document,
     widget: ObjectId,
-    values: &[String],
+    values: &[ChoiceValue],
     search: &FontSearch,
 ) -> Result<ChoicePlan, WidgetValueSkip> {
     let Some(facts) = widget_facts(document, widget) else {
@@ -1577,11 +1669,30 @@ fn plan_choice(
         .get_dictionary(widget)
         .map_err(|_| widget_value_skip("not_a_widget"))?
         .clone();
+    // A translated option's display text is written back into /Opt as well as
+    // /V, so the list box rows and the stored option labels read as the
+    // translation.  Build the rewritten array first; the regenerated
+    // appearance then reads the same entries the field will keep.
+    let mut opt_updates: Vec<(usize, &str)> = Vec::new();
+    for (selection, choice) in selections.iter().zip(values) {
+        if let Some(display) = choice.display.as_deref() {
+            if selection.index >= 0 {
+                opt_updates.push((selection.index as usize, display));
+            }
+        }
+    }
+    let opt_update: Option<(ObjectId, Object)> = opt_owner(document, widget).and_then(|owner| {
+        let array = inherited_deref(document, widget, b"Opt")?.as_array().ok()?;
+        let (entries, changed) = rewrite_opt_displays(document, array, &opt_updates);
+        changed.then(|| (owner, Object::Array(entries)))
+    });
     // The renderer reads /Opt, /I and /TI from the widget dictionary; copy an
     // inherited /Opt down so a regenerated appearance sees the same options,
     // and pin /I to the selection we validated.
     let mut render_dict = widget_dict.clone();
-    if render_dict.get(b"Opt").is_err() {
+    if let Some((_, opt)) = &opt_update {
+        render_dict.set("Opt", opt.clone());
+    } else if render_dict.get(b"Opt").is_err() {
         if let Some(opt) = inherited_deref(document, widget, b"Opt") {
             render_dict.set("Opt", opt.clone());
         }
@@ -1615,7 +1726,7 @@ fn plan_choice(
         return Err(skip);
     };
     let font = Font::from_dict_with_search(document, &font_dict, search);
-    let display_value = values.first().cloned().unwrap_or_default();
+    let display_value = values.first().map(|value| value.value.clone()).unwrap_or_default();
     let generated = generate_text_field_appearance(
         document,
         &render_dict,
@@ -1645,14 +1756,20 @@ fn plan_choice(
         bbox: generated.bbox,
         opacity,
         blend,
+        opt_update,
     })
 }
 
 fn apply_choice(document: &mut Document, plan: ChoicePlan) -> Result<(), WriteError> {
     let value = if plan.multi {
-        Object::Array(plan.values.iter().map(|value| pdf_text_string(value)).collect())
+        Object::Array(
+            plan.values
+                .iter()
+                .map(|value| pdf_text_string(&value.value))
+                .collect(),
+        )
     } else {
-        pdf_text_string(plan.values.first().map(String::as_str).unwrap_or(""))
+        pdf_text_string(plan.values.first().map(|value| value.value.as_str()).unwrap_or(""))
     };
     document
         .get_dictionary_mut(plan.value_owner)
@@ -1702,6 +1819,14 @@ fn apply_choice(document: &mut Document, plan: ChoicePlan) -> Result<(), WriteEr
     *document
         .get_dictionary_mut(plan.widget)
         .map_err(|error| WriteError::Edit(format!("widget {:?}: {error}", plan.widget)))? = widget;
+    if let Some((owner, opt)) = plan.opt_update {
+        document
+            .get_dictionary_mut(owner)
+            .map_err(|error| {
+                WriteError::Edit(format!("choice /Opt owner {owner:?}: {error}"))
+            })?
+            .set("Opt", opt);
+    }
     Ok(())
 }
 
@@ -2909,6 +3034,13 @@ mod widget_tests {
         assert!(doc.get_dictionary(widget).unwrap().get(b"AP").is_err());
     }
 
+    fn choice_value(value: &str, display: Option<&str>) -> ChoiceValue {
+        ChoiceValue {
+            value: value.to_string(),
+            display: display.map(str::to_string),
+        }
+    }
+
     fn integer_array(values: &[i64]) -> Object {
         Object::Array(values.iter().map(|value| Object::Integer(*value)).collect())
     }
@@ -2998,7 +3130,7 @@ mod widget_tests {
         let edit = WidgetValueEdit {
             page: 1,
             widget,
-            target: WidgetValueTarget::Choice(vec!["gamma".to_string()]),
+            target: WidgetValueTarget::Choice(vec![choice_value("gamma", None)]),
         };
         let applied = update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
         assert_eq!(applied.len(), 1);
@@ -3042,7 +3174,7 @@ mod widget_tests {
         let edit = WidgetValueEdit {
             page: 1,
             widget,
-            target: WidgetValueTarget::Choice(vec!["A".to_string(), "C".to_string()]),
+            target: WidgetValueTarget::Choice(vec![choice_value("A", None), choice_value("C", None)]),
         };
         update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
         assert_eq!(
@@ -3063,7 +3195,7 @@ mod widget_tests {
         let edit = WidgetValueEdit {
             page: 1,
             widget,
-            target: WidgetValueTarget::Choice(vec!["deux".to_string()]),
+            target: WidgetValueTarget::Choice(vec![choice_value("deux", None)]),
         };
         update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
         let content = appearance_content(&doc, widget);
@@ -3138,6 +3270,212 @@ mod widget_tests {
         let problem = preflight_widget_value(&mut doc, &edit, &FontSearch::default()).unwrap_err();
         assert_eq!(problem.reason, "unmatched_state");
         assert_eq!(problem.detail.as_deref(), Some("Nope"));
+    }
+
+    fn opt_array(doc: &Document, id: ObjectId) -> Vec<Object> {
+        doc.get_dictionary(id)
+            .unwrap()
+            .get(b"Opt")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .to_vec()
+    }
+
+    /// Every /Opt entry as (export, display), resolving references.
+    fn opt_pairs(doc: &Document, id: ObjectId) -> Vec<(String, String)> {
+        opt_array(doc, id)
+            .iter()
+            .filter_map(|item| {
+                let (_, item) = doc.dereference(item).ok()?;
+                match item {
+                    Object::String(bytes, _) => {
+                        let text = decode_pdf_string(bytes);
+                        Some((text.clone(), text))
+                    }
+                    Object::Array(values) => {
+                        let get = |index: usize| {
+                            values
+                                .get(index)
+                                .and_then(|value| doc.dereference(value).ok())
+                                .and_then(|(_, value)| value.as_str().ok())
+                                .map(decode_pdf_string)
+                        };
+                        let export = get(0)?;
+                        Some((export.clone(), get(1).unwrap_or(export)))
+                    }
+                    _ => None,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn translated_display_rewrites_a_string_opt_entry() {
+        let (mut doc, _field, widget) = choice_document(
+            Object::Array(vec![literal("alpha"), literal("beta")]),
+            literal("beta"),
+            integer_array(&[1]),
+            131072,
+        );
+        let edit = WidgetValueEdit {
+            page: 1,
+            widget,
+            target: WidgetValueTarget::Choice(vec![choice_value("Gamma", Some("Gamma"))]),
+        };
+        update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
+        assert_eq!(text_of(&doc, widget, b"V").as_deref(), Some("Gamma"));
+        assert_eq!(array_ints(&doc, widget, b"I"), Some(vec![1]));
+        assert_eq!(
+            opt_pairs(&doc, widget),
+            vec![
+                ("alpha".to_string(), "alpha".to_string()),
+                ("beta".to_string(), "Gamma".to_string())
+            ],
+            "the source text stays as export; only the label changes"
+        );
+        let content = appearance_content(&doc, widget);
+        assert!(content.contains("(Gamma) Tj"), "{content}");
+    }
+
+    #[test]
+    fn translated_display_keeps_a_pair_export_and_other_entries() {
+        let pair = |export: &str, display: &str| {
+            Object::Array(vec![literal(export), literal(display)])
+        };
+        let (mut doc, _field, widget) = choice_document(
+            Object::Array(vec![pair("e1", "Alpha"), pair("e2", "Beta")]),
+            literal("e2"),
+            integer_array(&[1]),
+            0,
+        );
+        let before = opt_array(&doc, widget);
+        let edit = WidgetValueEdit {
+            page: 1,
+            widget,
+            target: WidgetValueTarget::Choice(vec![choice_value("Beta2", Some("Beta2"))]),
+        };
+        update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
+        assert_eq!(text_of(&doc, widget, b"V").as_deref(), Some("Beta2"));
+        let after = opt_array(&doc, widget);
+        assert_eq!(after[0], before[0], "an unselected option keeps its pair");
+        let translated = after[1].as_array().unwrap();
+        assert_eq!(translated[0], literal("e2"), "the export value is preserved");
+        assert_eq!(translated[1], literal("Beta2"));
+        let content = appearance_content(&doc, widget);
+        // A list box paints every row from /Opt, so the new label is the row
+        // text while the export stays in the dictionary.
+        assert!(content.contains("(Beta2) Tj"), "{content}");
+        assert!(!content.contains("(Beta) Tj"), "{content}");
+    }
+
+    #[test]
+    fn multi_select_translates_every_matched_display() {
+        let (mut doc, _field, widget) = choice_document(
+            Object::Array(vec![literal("a"), literal("b"), literal("c")]),
+            Object::Array(vec![literal("a"), literal("c")]),
+            integer_array(&[0, 2]),
+            2097152,
+        );
+        let edit = WidgetValueEdit {
+            page: 1,
+            widget,
+            target: WidgetValueTarget::Choice(vec![
+                choice_value("A", Some("A")),
+                choice_value("C", Some("C")),
+            ]),
+        };
+        update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
+        assert_eq!(
+            opt_pairs(&doc, widget),
+            vec![
+                ("a".to_string(), "A".to_string()),
+                ("b".to_string(), "b".to_string()),
+                ("c".to_string(), "C".to_string())
+            ]
+        );
+        assert_eq!(
+            array_texts(&doc, widget, b"V"),
+            Some(vec!["A".to_string(), "C".to_string()])
+        );
+        assert_eq!(array_ints(&doc, widget, b"I"), Some(vec![0, 2]));
+        let content = appearance_content(&doc, widget);
+        // The fixture box is two rows tall, so only the first two labels are
+        // painted; /Opt above proves both translations were applied.
+        assert!(content.contains("(A) Tj"), "{content}");
+        assert!(content.contains("(b) Tj"), "{content}");
+    }
+
+    #[test]
+    fn unmatched_option_in_a_multi_select_keeps_its_label() {
+        let (mut doc, _field, widget) = choice_document(
+            Object::Array(vec![literal("a"), literal("b"), literal("c")]),
+            Object::Array(vec![literal("a"), literal("b")]),
+            integer_array(&[0, 1]),
+            2097152,
+        );
+        let edit = WidgetValueEdit {
+            page: 1,
+            widget,
+            target: WidgetValueTarget::Choice(vec![
+                choice_value("AA", Some("AA")),
+                choice_value("b", None),
+            ]),
+        };
+        update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
+        assert_eq!(
+            opt_pairs(&doc, widget),
+            vec![
+                ("a".to_string(), "AA".to_string()),
+                ("b".to_string(), "b".to_string()),
+                ("c".to_string(), "c".to_string())
+            ]
+        );
+        assert_eq!(
+            array_texts(&doc, widget, b"V"),
+            Some(vec!["AA".to_string(), "b".to_string()])
+        );
+        assert_eq!(array_ints(&doc, widget, b"I"), Some(vec![0, 1]));
+    }
+
+    #[test]
+    fn unmatched_option_leaves_opt_untouched() {
+        let (mut doc, _field, widget) = choice_document(
+            Object::Array(vec![literal("one"), literal("two")]),
+            literal("two"),
+            integer_array(&[1]),
+            0,
+        );
+        let before = opt_array(&doc, widget);
+        let edit = WidgetValueEdit {
+            page: 1,
+            widget,
+            target: WidgetValueTarget::Choice(vec![choice_value("deux", None)]),
+        };
+        update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
+        assert_eq!(opt_array(&doc, widget), before, "/Opt keeps the source label");
+        let content = appearance_content(&doc, widget);
+        assert!(content.contains("(two) Tj"), "{content}");
+    }
+
+    #[test]
+    fn list_box_rows_show_the_translated_display() {
+        let (mut doc, _field, widget) = choice_document(
+            Object::Array(vec![literal("one"), literal("two"), literal("three")]),
+            literal("two"),
+            integer_array(&[1]),
+            0,
+        );
+        let edit = WidgetValueEdit {
+            page: 1,
+            widget,
+            target: WidgetValueTarget::Choice(vec![choice_value("deux", Some("deux"))]),
+        };
+        update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
+        let content = appearance_content(&doc, widget);
+        assert!(content.contains("0.2 0.443"), "{content}");
+        assert!(content.contains("(deux) Tj"), "{content}");
+        assert!(!content.contains("(two) Tj"), "{content}");
     }
 
     #[test]
