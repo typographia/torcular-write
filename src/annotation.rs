@@ -302,6 +302,7 @@ impl<'a> FreeTextFace<'a> {
                 texts.iter().map(String::as_str),
                 &self.font,
                 "CJKAnnot",
+                0,
             )?;
             self.built = Some(built);
         }

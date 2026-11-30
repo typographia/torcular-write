@@ -1,0 +1,750 @@
+//! XFA multi-page writer (XFA-2e slice 3).
+//!
+//! The dynamic-XFA corpus ships a single PDF page whose content stream only
+//! prints "Please wait...".  This module turns the template's N logical pages
+//! into N real PDF pages: it replays the layout IR as vector text (subset
+//! fonts, one per XFA typeface/style) and rectangle/border marks.  Barcodes,
+//! images and the special UI marks the painter draws itself are skipped with
+//! a warning in this slice.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use skrifa::MetadataProvider;
+use torcular_content::xfa_marks::{border_ops, is_special_ui};
+use torcular_content::{xfa_substitute_face, FontSearch, SubstituteFont};
+use torcular_syntax::lopdf::{dictionary, Dictionary, ObjectId, Stream};
+use torcular_syntax::{Document, Object, PdfFile};
+use torcular_xfa::layout::{self, XfaItemKind, XfaTextRun, ASCENT_FACTOR};
+use torcular_xfa::XfaForm;
+
+use crate::translate::insert_page_after;
+use crate::{add_named_font_resource, create_subset_font, save_edited, WriteError, WriteMode};
+
+/// Options for [write_xfa_pages].
+#[derive(Clone, Copy, Debug)]
+pub struct XfaWriteOptions {
+    pub mode: WriteMode,
+    /// Keep the `/AcroForm /XFA` packet (flattening is the default: an XFA
+    /// viewer may otherwise re-layout the page tree this writer built).
+    pub keep_xfa: bool,
+}
+
+impl Default for XfaWriteOptions {
+    fn default() -> Self {
+        Self {
+            mode: WriteMode::Incremental,
+            keep_xfa: false,
+        }
+    }
+}
+
+/// What [write_xfa_pages] did.
+#[derive(Clone, Debug, Default)]
+pub struct XfaWriteReport {
+    pub pages: usize,
+    pub warnings: Vec<String>,
+    /// True when the `/XFA` packet was removed from the output.
+    pub flattened: bool,
+}
+
+/// Replays a dynamic-XFA template as a real N-page PDF.
+pub fn write_xfa_pages(
+    input: &PdfFile,
+    search: &FontSearch,
+    options: XfaWriteOptions,
+) -> Result<(Vec<u8>, XfaWriteReport), WriteError> {
+    if input.version.is_none() {
+        return Err(WriteError::NotPdf);
+    }
+    let mut document = input
+        .document()
+        .map_err(|error| WriteError::Parse(error.to_string()))?;
+    let form = XfaForm::from_document(&document)
+        .map_err(|error| WriteError::Edit(error.to_string()))?
+        .ok_or(WriteError::NotImplemented("XFA template packet"))?;
+    let page_count = layout::page_count(&form)
+        .map_err(|error| WriteError::Edit(error.to_string()))?
+        .max(1);
+
+    let pages = document.get_pages();
+    if pages.len() != 1 {
+        return Err(WriteError::NotImplemented(
+            "XFA multi-page write needs exactly one placeholder PDF page",
+        ));
+    }
+    let first_page_id = *pages.values().next().expect("one page");
+    let (media_w, media_h) = media_box(&document, first_page_id)?;
+    guard_page_tree(&document, first_page_id)?;
+    guard_page_geometry(&document, first_page_id)?;
+
+    // Lay every logical page out before the page tree is edited: the
+    // placeholder test reads the original content stream.
+    let mut layouts = Vec::with_capacity(page_count as usize);
+    for page_number in 1..=page_count {
+        let page = torcular_content::layout_xfa_page_items(
+            &document,
+            first_page_id,
+            page_number,
+            page_count,
+            search,
+            false,
+            true,
+        )
+        .ok_or_else(|| {
+            WriteError::Edit(format!("XFA page {page_number}: layout is not available"))
+        })?;
+        if (page.width - media_w).abs() > 0.01 || (page.height - media_h).abs() > 0.01 {
+            return Err(WriteError::NotImplemented(
+                "XFA page medium differs from the PDF MediaBox",
+            ));
+        }
+        layouts.push(page);
+    }
+
+    let original = (options.mode == WriteMode::Incremental).then(|| document.clone());
+
+    // Page 1 keeps its object (and /Annots); later pages are fresh objects
+    // inserted after the previous page with the same /Parent.
+    let mut page_ids = Vec::with_capacity(layouts.len());
+    page_ids.push(first_page_id);
+    let source = document
+        .get_dictionary(first_page_id)
+        .map_err(|error| WriteError::Edit(error.to_string()))?
+        .clone();
+    let mut previous = first_page_id;
+    for _ in 1..layouts.len() {
+        let mut page_dict = Dictionary::new();
+        page_dict.set("Type", Object::Name(b"Page".to_vec().into()));
+        for key in ["MediaBox", "CropBox", "Rotate", "UserUnit"] {
+            if let Ok(value) = source.get(key.as_bytes()) {
+                page_dict.set(key, value.clone());
+            }
+        }
+        let page_id = document.add_object(Object::Dictionary(page_dict));
+        insert_page_after(&mut document, previous, page_id)?;
+        previous = page_id;
+        page_ids.push(page_id);
+    }
+
+    let mut warnings = Vec::new();
+    for (index, page) in layouts.iter().enumerate() {
+        let page_id = page_ids[index];
+        warnings.extend(page.warnings.iter().cloned());
+        let content = write_page(&mut document, page_id, page, search, &mut warnings)?;
+        let stream_id = document.add_object(Stream::new(dictionary! {}, content));
+        let page_dict = document
+            .get_dictionary_mut(page_id)
+            .map_err(|error| WriteError::Edit(error.to_string()))?;
+        page_dict.set("Contents", Object::Reference(stream_id));
+    }
+
+    let flattened = if options.keep_xfa {
+        warnings.push(
+            "--keep-xfa: the XFA packet is kept; an XFA viewer may re-layout the page tree"
+                .to_string(),
+        );
+        false
+    } else {
+        flatten(&mut document)?
+    };
+
+    let bytes = save_edited(input, original, document)?;
+    Ok((
+        bytes,
+        XfaWriteReport {
+            pages: layouts.len(),
+            warnings,
+            flattened,
+        },
+    ))
+}
+
+/// Notes how one text run becomes a show operator, or why it was skipped.
+struct TextPlan {
+    font_key: (String, bool, bool),
+    face: Arc<SubstituteFont>,
+    old_gids: Vec<u16>,
+    size: f64,
+    x: f64,
+    baseline: f64,
+    color: [u8; 4],
+}
+
+enum ItemPlan {
+    Border,
+    Text(TextPlan),
+    Skip,
+}
+
+struct PageFont {
+    resource: String,
+    remapper: subsetter::GlyphRemapper,
+}
+
+/// Emits one page's content stream (border marks and text in item order).
+fn write_page(
+    document: &mut Document,
+    page_id: ObjectId,
+    page: &torcular_xfa::layout::XfaLayoutPage,
+    search: &FontSearch,
+    warnings: &mut Vec<String>,
+) -> Result<Vec<u8>, WriteError> {
+    let mut plans = Vec::with_capacity(page.items.len());
+    let mut faces: BTreeMap<(String, bool, bool), Arc<SubstituteFont>> = BTreeMap::new();
+    let mut texts: BTreeMap<(String, bool, bool), Vec<String>> = BTreeMap::new();
+    for item in &page.items {
+        match item.kind {
+            XfaItemKind::Border => {
+                if is_special_ui(item.ui.as_deref()) {
+                    warnings.push(format!(
+                        "{}: special UI mark {:?} is not written in slice 1",
+                        item.name, item.ui
+                    ));
+                    plans.push(ItemPlan::Skip);
+                } else {
+                    plans.push(ItemPlan::Border);
+                }
+            }
+            XfaItemKind::Text => {
+                let Some(run) = &item.text else {
+                    plans.push(ItemPlan::Skip);
+                    continue;
+                };
+                match plan_text(search, run) {
+                    Ok(plan) => {
+                        faces
+                            .entry(plan.font_key.clone())
+                            .or_insert_with(|| Arc::clone(&plan.face));
+                        texts
+                            .entry(plan.font_key.clone())
+                            .or_default()
+                            .push(run.text.clone());
+                        plans.push(ItemPlan::Text(plan));
+                    }
+                    Err(message) => {
+                        warnings.push(format!("{}: {message}", item.name));
+                        plans.push(ItemPlan::Skip);
+                    }
+                }
+            }
+            XfaItemKind::Barcode => {
+                warnings.push(format!("{}: barcode is not written in slice 1", item.name));
+                plans.push(ItemPlan::Skip);
+            }
+            XfaItemKind::Image => {
+                warnings.push(format!("{}: image is not written in slice 1", item.name));
+                plans.push(ItemPlan::Skip);
+            }
+        }
+    }
+
+    let mut fonts: BTreeMap<(String, bool, bool), PageFont> = BTreeMap::new();
+    for (index, (key, face)) in faces.iter().enumerate() {
+        let Some(font_ref) = face.font_ref() else {
+            return Err(WriteError::NotImplemented(
+                "XFA substitute face is not an OpenType program",
+            ));
+        };
+        let resource = format!("XF{index}");
+        let (font_id, remapper) = create_subset_font(
+            document,
+            face.raw_data(),
+            texts
+                .get(key)
+                .map(|v| v.iter().map(String::as_str))
+                .into_iter()
+                .flatten(),
+            &font_ref,
+            &resource,
+            face.face_index(),
+        )?;
+        add_named_font_resource(document, page_id, resource.as_bytes(), font_id)?;
+        fonts.insert(key.clone(), PageFont { resource, remapper });
+    }
+
+    let mut ops = String::new();
+    for (item, plan) in page.items.iter().zip(plans.iter()) {
+        match plan {
+            ItemPlan::Border => {
+                if let Some(ops_for_item) = border_ops(item) {
+                    ops.push_str(&ops_for_item);
+                }
+            }
+            ItemPlan::Text(plan) => {
+                let Some(font) = fonts.get(&plan.font_key) else {
+                    continue;
+                };
+                let mut hex = String::with_capacity(plan.old_gids.len() * 4);
+                let mut covered = true;
+                for old_gid in &plan.old_gids {
+                    match font.remapper.get(*old_gid) {
+                        Some(gid) => hex.push_str(&format!("{gid:04X}")),
+                        None => {
+                            covered = false;
+                            break;
+                        }
+                    }
+                }
+                if !covered {
+                    warnings.push(format!(
+                        "{}: a glyph is missing from the subset; run skipped",
+                        item.name
+                    ));
+                    continue;
+                }
+                ops.push_str(&format!(
+                    "q {:.4} {:.4} {:.4} rg BT /{} {:.4} Tf 1 0 0 1 {:.4} {:.4} Tm <{}> Tj ET Q\n",
+                    f64::from(plan.color[0]) / 255.0,
+                    f64::from(plan.color[1]) / 255.0,
+                    f64::from(plan.color[2]) / 255.0,
+                    font.resource,
+                    plan.size,
+                    plan.x,
+                    plan.baseline,
+                    hex
+                ));
+            }
+            ItemPlan::Skip => {}
+        }
+    }
+    Ok(ops.into_bytes())
+}
+
+fn plan_text(search: &FontSearch, run: &XfaTextRun) -> Result<TextPlan, String> {
+    if run.text.is_empty() || run.font.size <= 0.0 {
+        return Err("empty text run".to_string());
+    }
+    let original = xfa_substitute_face(search, &run.font)
+        .ok_or_else(|| format!("no substitute face for {:?}", run.font.family))?;
+    // The bundled generic faces (Chrome Sans/Serif) are Type 1 programs and
+    // the standard-14 Foxit faces are bare CFF; neither is an OpenType sfnt,
+    // so the Type0 subsetter cannot embed them.  Fall back to a bundled sfnt
+    // (Liberation) with the same style for the subset; the baseline still
+    // uses the painter's face metrics so run positions do not move.
+    let face = if original.font_ref().is_some() {
+        Arc::clone(&original)
+    } else {
+        sfnt_fallback(search, run, &original).ok_or_else(|| {
+            format!(
+                "substitute face {:?} is not an OpenType program and no sfnt fallback exists",
+                original.family
+            )
+        })?
+    };
+    let Some(font) = face.font_ref() else {
+        return Err(format!("fallback face {:?} has no charmap", face.family));
+    };
+    let charmap = font.charmap();
+    let mut old_gids = Vec::with_capacity(run.text.chars().count());
+    for ch in run.text.chars() {
+        match charmap.map(ch) {
+            Some(gid) if gid.to_u32() != 0 => old_gids.push(gid.to_u32() as u16),
+            _ => {
+                return Err(format!(
+                    "glyph {ch:?} is missing from {:?}; run skipped",
+                    face.family
+                ))
+            }
+        }
+    }
+    // The painter's baseline formula (paint_text): a static draw run uses the
+    // ascent normalised to the ascent..descent span, a field keeps the raw
+    // ascent; both are relative to the already-centred run box top.
+    let span = original.ascent - original.descent;
+    let ascent = if run.role == "draw" && span > 0.0 {
+        original.ascent / span
+    } else if span > 0.0 {
+        original.ascent
+    } else {
+        ASCENT_FACTOR
+    };
+    Ok(TextPlan {
+        font_key: (run.font.family.clone(), run.font.bold, run.font.italic),
+        face,
+        old_gids,
+        size: run.font.size,
+        x: run.origin_x,
+        baseline: run.rect.top - ascent * run.font.size,
+        color: run.font.color,
+    })
+}
+
+/// An sfnt face with the painter face's broad style, for subsetting when the
+/// resolved substitute is a bare Type 1/CFF program.
+fn sfnt_fallback(
+    search: &FontSearch,
+    run: &XfaTextRun,
+    original: &SubstituteFont,
+) -> Option<Arc<SubstituteFont>> {
+    let family = original.family.to_ascii_lowercase();
+    let (name, serif, monospace) =
+        if family.contains("mono") || family.contains("courier") || family.contains("fixed") {
+            ("Liberation Mono", false, true)
+        } else if family.contains("serif") || family.contains("times") || family.contains("roman") {
+            ("Liberation Serif", true, false)
+        } else {
+            ("Liberation Sans", false, false)
+        };
+    let mut request = torcular_content::FontRequest::from_base_font_with_flags(name, None);
+    request.family = name.to_string();
+    request.bold = run.font.bold;
+    request.italic = run.font.italic;
+    request.serif = serif;
+    request.monospace = monospace;
+    search
+        .resolve(&request)
+        .filter(|face| face.font_ref().is_some())
+}
+
+fn media_box(document: &Document, page_id: ObjectId) -> Result<(f64, f64), WriteError> {
+    let dict = document
+        .get_dictionary(page_id)
+        .map_err(|error| WriteError::Edit(error.to_string()))?;
+    let value = dict
+        .get(b"MediaBox")
+        .map_err(|_| WriteError::Edit("page has no /MediaBox".to_string()))?;
+    let value = document
+        .dereference(value)
+        .map(|(_, object)| object)
+        .map_err(|error| WriteError::Edit(error.to_string()))?;
+    let array = value
+        .as_array()
+        .map_err(|_| WriteError::Edit("page /MediaBox is not an array".to_string()))?;
+    if array.len() < 4 {
+        return Err(WriteError::Edit(
+            "page /MediaBox has fewer than four numbers".to_string(),
+        ));
+    }
+    let mut numbers = [0.0f64; 4];
+    for (slot, object) in numbers.iter_mut().zip(array.iter()) {
+        *slot = document
+            .dereference(object)
+            .ok()
+            .map(|(_, object)| object)
+            .and_then(|object| object.as_float().ok())
+            .map(f64::from)
+            .ok_or_else(|| WriteError::Edit("page /MediaBox has a non-number".to_string()))?;
+    }
+    Ok((numbers[2] - numbers[0], numbers[3] - numbers[1]))
+}
+
+fn guard_page_tree(document: &Document, page_id: ObjectId) -> Result<(), WriteError> {
+    let dict = document
+        .get_dictionary(page_id)
+        .map_err(|error| WriteError::Edit(error.to_string()))?;
+    let parent_id = dict
+        .get(b"Parent")
+        .and_then(Object::as_reference)
+        .map_err(|_| WriteError::NotImplemented("XFA page has no /Parent"))?;
+    let parent = document
+        .get_dictionary(parent_id)
+        .map_err(|_| WriteError::NotImplemented("XFA page /Parent is not a dictionary"))?;
+    let kids = parent
+        .get(b"Kids")
+        .and_then(Object::as_array)
+        .map_err(|_| WriteError::NotImplemented("XFA page parent has no /Kids array"))?;
+    if !kids.contains(&Object::Reference(page_id)) {
+        return Err(WriteError::Edit(
+            "XFA page is not listed in its parent /Kids".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn guard_page_geometry(document: &Document, page_id: ObjectId) -> Result<(), WriteError> {
+    let dict = document
+        .get_dictionary(page_id)
+        .map_err(|error| WriteError::Edit(error.to_string()))?;
+    let rotate = dict
+        .get(b"Rotate")
+        .ok()
+        .and_then(|object| document.dereference(object).ok())
+        .and_then(|(_, object)| object.as_i64().ok())
+        .unwrap_or(0);
+    if rotate % 360 != 0 {
+        return Err(WriteError::NotImplemented("rotated XFA placeholder page"));
+    }
+    let user_unit = dict
+        .get(b"UserUnit")
+        .ok()
+        .and_then(|object| document.dereference(object).ok())
+        .and_then(|(_, object)| object.as_float().ok())
+        .map(f64::from)
+        .unwrap_or(1.0);
+    if (user_unit - 1.0).abs() > 1e-6 {
+        return Err(WriteError::NotImplemented(
+            "XFA placeholder /UserUnit is not 1",
+        ));
+    }
+    Ok(())
+}
+
+/// Removes `/NeedsRendering` and `/AcroForm /XFA`; keeps /Fields, /DR, /DA
+/// and the page annotations.  Returns true when the XFA packet was removed.
+fn flatten(document: &mut Document) -> Result<bool, WriteError> {
+    let root = document
+        .trailer
+        .get(b"Root")
+        .and_then(Object::as_reference)
+        .map_err(|_| WriteError::Edit("document has no /Root".to_string()))?;
+    if let Ok(catalog) = document.get_dictionary_mut(root) {
+        catalog.remove(b"NeedsRendering");
+    }
+    let acroform_id = document
+        .get_dictionary(root)
+        .ok()
+        .and_then(|catalog| catalog.get(b"AcroForm").ok())
+        .and_then(|object| object.as_reference().ok());
+    let mut flattened = false;
+    if let Some(acroform_id) = acroform_id {
+        if let Ok(acroform) = document.get_dictionary_mut(acroform_id) {
+            flattened = acroform.has(b"XFA");
+            acroform.remove(b"XFA");
+        }
+    } else if let Ok(catalog) = document.get_dictionary_mut(root) {
+        if let Ok(Object::Dictionary(acroform)) = catalog.get_mut(b"AcroForm") {
+            flattened = acroform.has(b"XFA");
+            acroform.remove(b"XFA");
+        }
+    }
+    Ok(flattened)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use torcular_syntax::lopdf::dictionary;
+
+    const TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="form1" layout="tb">
+        <pageSet>
+          <pageArea name="Page1">
+            <contentArea x="0.25in" y="0.25in" w="576pt" h="756pt"/>
+            <medium short="612pt" long="792pt"/>
+            <draw name="Banner" x="20pt" y="20pt" w="300pt" h="24pt">
+              <border><edge stroke="solid"/></border>
+              <font typeface="Helvetica" size="12pt"/>
+              <value><text>Furniture</text></value>
+            </draw>
+          </pageArea>
+        </pageSet>
+        <subform w="576pt" h="756pt">
+          <draw name="Body" x="0pt" y="0pt" w="300pt" h="24pt">
+            <font typeface="Helvetica" size="12pt"/>
+            <value><text>Body</text></value>
+          </draw>
+        </subform>
+        <subform name="Next" w="576pt" h="756pt">
+          <breakBefore targetType="pageArea"/>
+        </subform>
+      </subform>
+    </template>"#;
+
+    fn build(template: &str, placeholder_pages: usize, rotate: i64) -> PdfFile {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET".to_vec(),
+        ));
+        let mut kids = Vec::new();
+        for _ in 0..placeholder_pages {
+            let page_id = document.add_object(dictionary! {
+                "Type" => "Page",
+                "Parent" => pages_id,
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Contents" => Object::Reference(content_id),
+                "Resources" => dictionary! {},
+                "Rotate" => rotate,
+            });
+            kids.push(Object::Reference(page_id));
+        }
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => kids,
+                "Count" => placeholder_pages as i64,
+            }),
+        );
+        let template_id =
+            document.add_object(Stream::new(dictionary! {}, template.as_bytes().to_vec()));
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => Vec::<Object>::new(),
+            "XFA" => Object::Array(vec![
+                Object::string_literal(b"template".to_vec()),
+                Object::Reference(template_id),
+            ]),
+        });
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "NeedsRendering" => true,
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("save fixture");
+        PdfFile::from_bytes(bytes)
+    }
+
+    fn page_text(document: &Document, page_number: usize, search: &FontSearch) -> String {
+        let info = torcular_content::document_info(document).expect("info");
+        let page = &info.pages[page_number - 1];
+        let mut interpreter = torcular_content::Interpreter::for_page_with_search(
+            document,
+            page.object_id,
+            page.index,
+            page.page_box.clone(),
+            search,
+        );
+        interpreter.set_paint_glyphs(false);
+        interpreter
+            .run_page(document, page.object_id)
+            .expect("run page");
+        let (layout, _) = interpreter.finish_page();
+        layout
+            .text_items()
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    fn write(input: &PdfFile, options: XfaWriteOptions) -> (PdfFile, XfaWriteReport) {
+        let (bytes, report) =
+            write_xfa_pages(input, &FontSearch::bundled(), options).expect("write xfa pages");
+        (PdfFile::from_bytes(bytes), report)
+    }
+
+    #[test]
+    fn writes_two_pages_with_text_and_a_subset_font() {
+        let input = build(TEMPLATE, 1, 0);
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert_eq!(report.pages, 2);
+        assert!(report.flattened);
+        let document = output.document().expect("parse output");
+        let pages = document.get_pages();
+        assert_eq!(pages.len(), 2);
+        let search = FontSearch::bundled();
+        assert_eq!(page_text(&document, 1, &search), "Furniture Body");
+        assert_eq!(page_text(&document, 2, &search), "Furniture");
+
+        let page = document.get_dictionary(*pages.get(&1).unwrap()).unwrap();
+        let resources = page
+            .get(b"Resources")
+            .and_then(Object::as_dict)
+            .expect("resources");
+        let fonts = resources
+            .get(b"Font")
+            .and_then(Object::as_dict)
+            .expect("font resources");
+        let font_id = fonts
+            .get(b"XF0")
+            .and_then(Object::as_reference)
+            .expect("XF0");
+        let font = document.get_dictionary(font_id).unwrap();
+        assert_eq!(font.get(b"Subtype").unwrap().as_name().unwrap(), b"Type0");
+        assert!(font.has(b"ToUnicode"));
+        assert!(font.get(b"DescendantFonts").is_ok());
+    }
+
+    #[test]
+    fn border_mark_is_written() {
+        let input = build(TEMPLATE, 1, 0);
+        let (output, _) = write(&input, XfaWriteOptions::default());
+        let document = output.document().expect("parse output");
+        let pages = document.get_pages();
+        let page = document.get_dictionary(*pages.get(&1).unwrap()).unwrap();
+        let content = document.get_page_content(*pages.get(&1).unwrap());
+        assert!(
+            content.windows(2).any(|w| w == b"re"),
+            "border rectangle missing: {}",
+            String::from_utf8_lossy(&content)
+        );
+        assert!(
+            content.windows(2).any(|w| w == b"Tj"),
+            "text show operator missing"
+        );
+        // Page 1 keeps its object, so /Annots (when present) survives.
+        assert!(page.get(b"Type").is_ok());
+    }
+
+    #[test]
+    fn flatten_removes_needs_rendering_and_xfa() {
+        let input = build(TEMPLATE, 1, 0);
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(report.flattened);
+        let document = output.document().expect("parse output");
+        let catalog = document.catalog().expect("catalog");
+        assert!(!catalog.has(b"NeedsRendering"));
+        let acroform_id = catalog
+            .get(b"AcroForm")
+            .and_then(Object::as_reference)
+            .expect("AcroForm");
+        let acroform = document.get_dictionary(acroform_id).unwrap();
+        assert!(!acroform.has(b"XFA"));
+        assert!(acroform.has(b"Fields"));
+    }
+
+    #[test]
+    fn keep_xfa_keeps_the_packet() {
+        let input = build(TEMPLATE, 1, 0);
+        let options = XfaWriteOptions {
+            keep_xfa: true,
+            ..XfaWriteOptions::default()
+        };
+        let (output, report) = write(&input, options);
+        assert!(!report.flattened);
+        assert!(report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("keep-xfa")));
+        let document = output.document().expect("parse output");
+        let catalog = document.catalog().expect("catalog");
+        assert!(catalog.has(b"NeedsRendering"));
+        let acroform_id = catalog
+            .get(b"AcroForm")
+            .and_then(Object::as_reference)
+            .expect("AcroForm");
+        let acroform = document.get_dictionary(acroform_id).unwrap();
+        assert!(acroform.has(b"XFA"));
+    }
+
+    #[test]
+    fn two_placeholder_pages_are_not_implemented() {
+        let input = build(TEMPLATE, 2, 0);
+        let error = write_xfa_pages(&input, &FontSearch::bundled(), XfaWriteOptions::default())
+            .expect_err("two placeholder pages must be refused");
+        assert!(matches!(error, WriteError::NotImplemented(_)), "{error:?}");
+    }
+
+    #[test]
+    fn rotated_placeholder_is_not_implemented() {
+        let input = build(TEMPLATE, 1, 90);
+        let error = write_xfa_pages(&input, &FontSearch::bundled(), XfaWriteOptions::default())
+            .expect_err("rotated page must be refused");
+        assert!(matches!(error, WriteError::NotImplemented(_)), "{error:?}");
+    }
+
+    #[test]
+    fn missing_glyph_skips_the_run_with_a_warning() {
+        let template = TEMPLATE.replace("Furniture", "A中B");
+        let input = build(&template, 1, 0);
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("missing")),
+            "warnings: {:?}",
+            report.warnings
+        );
+        let document = output.document().expect("parse output");
+        let search = FontSearch::bundled();
+        // The unencodable furniture run is skipped; the body run still paints.
+        assert_eq!(page_text(&document, 1, &search), "Body");
+        assert_eq!(page_text(&document, 2, &search), "");
+    }
+}

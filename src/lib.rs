@@ -10,6 +10,7 @@ mod select;
 pub mod translate;
 pub mod formfill;
 pub mod xfa_datasets;
+pub mod xfa_pages;
 pub mod xfdf;
 
 use skrifa::instance::{LocationRef, Size};
@@ -1662,6 +1663,7 @@ fn prepare_replacement(
                     fallback.texts.iter().map(String::as_str),
                     &fallback.font,
                     "TorcularFallback",
+                    0,
                 )?;
                 fallback.built = Some((font_id, remapper));
             }
@@ -1761,6 +1763,7 @@ pub(crate) fn create_subset_font<'a>(
     texts: impl IntoIterator<Item = &'a str>,
     font: &FontRef<'_>,
     base_name: &str,
+    face_index: u32,
 ) -> Result<(ObjectId, subsetter::GlyphRemapper), WriteError> {
     let mut glyphs = std::collections::BTreeMap::<u16, char>::new();
     for text in texts {
@@ -1776,7 +1779,7 @@ pub(crate) fn create_subset_font<'a>(
     for gid in glyphs.keys() {
         remapper.remap(*gid);
     }
-    let subset_data = subsetter::subset(font_data, 0, &remapper)
+    let subset_data = subsetter::subset(font_data, face_index, &remapper)
         .map_err(|error| WriteError::Edit(format!("font subset failed: {error}")))?;
 
     let mut widths = Vec::new();
@@ -2107,7 +2110,7 @@ fn object_dict_mut(document: &mut Document, id: ObjectId) -> Option<&mut Diction
     }
 }
 
-fn add_named_font_resource(
+pub(crate) fn add_named_font_resource(
     document: &mut Document,
     page_id: ObjectId,
     name: &[u8],
@@ -2197,6 +2200,7 @@ fn write_overlay_body(
             items.iter().map(|item| item.text.as_str()),
             &font,
             "CJKOverlay",
+            0,
         )?;
         let pages = document.get_pages();
         for item in items {

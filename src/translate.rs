@@ -869,7 +869,7 @@ fn form_set_resources(dict: &mut Dictionary, resources: Object) {
 
 /// Inserts `new_page` into the page tree right after `after_page` and bumps
 /// the `/Count` of every `/Pages` node on the ancestor chain.
-fn insert_page_after(
+pub(crate) fn insert_page_after(
     document: &mut Document,
     after_page: ObjectId,
     new_page: ObjectId,
@@ -4676,6 +4676,7 @@ fn translate_dual_core(
         all_texts.iter().map(String::as_str),
         &font,
         "TranslateOut",
+        0,
     )?;
     let (bold_font_id, remapper_bold) = match (&bold_font_ref, &bold_font_data_vec) {
         (Some(bold_font), Some(data)) => {
@@ -4685,6 +4686,7 @@ fn translate_dual_core(
                 all_texts.iter().map(String::as_str),
                 bold_font,
                 "TranslateOut-Bold",
+                0,
             )?;
             (Some(id), Some(remapper))
         }
@@ -4727,6 +4729,7 @@ fn translate_dual_core(
             texts.iter().map(String::as_str),
             &face,
             base_name,
+            0,
         )?;
         companions[family as usize] = Some(CompanionFace {
             font_id,
