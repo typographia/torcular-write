@@ -1621,6 +1621,43 @@ pub(crate) fn da_font_resource(
     widget_id: ObjectId,
     font_name: &str,
 ) -> Option<ObjectId> {
+    let widget = document.get_dictionary(widget_id).ok().cloned();
+    let mut field_chain = Vec::new();
+    let mut current = document.get_dictionary(field_id).ok().cloned();
+    for _ in 0..32 {
+        let Some(dict) = current else {
+            break;
+        };
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|parent| parent.as_reference().ok())
+            .and_then(|id| document.get_dictionary(id).ok().cloned());
+        field_chain.push(dict);
+    }
+    // Page /Resources /Font, following inherited /Resources.
+    let page_id = widget
+        .as_ref()
+        .and_then(|dict| dict.get(b"P").ok().and_then(|p| p.as_reference().ok()))
+        .or_else(|| {
+            field_chain
+                .first()
+                .and_then(|dict| dict.get(b"P").ok().and_then(|p| p.as_reference().ok()))
+        });
+    da_font_resource_from_parts(document, widget.as_ref(), &field_chain, page_id, font_name)
+}
+
+/// `da_font_resource` for callers that already hold the widget dictionary and
+/// the field /Parent chain (an inline annotation has no object id).  The
+/// lookup order is widget /DR, each field /DR, AcroForm /DR, then the page
+/// /Resources /Font at `page_hint`.
+pub(crate) fn da_font_resource_from_parts(
+    document: &mut Document,
+    widget: Option<&Dictionary>,
+    field_chain: &[Dictionary],
+    page_hint: Option<ObjectId>,
+    font_name: &str,
+) -> Option<ObjectId> {
     let lookup_dr = |document: &mut Document, dict: &Dictionary| -> Option<ObjectId> {
         let dr = dict.get_deref(b"DR", document).ok()?.as_dict().ok()?;
         let fonts = dr.get_deref(b"Font", document).ok()?.as_dict().ok()?;
@@ -1638,24 +1675,15 @@ pub(crate) fn da_font_resource(
         None
     };
 
-    if let Ok(widget) = document.get_dictionary(widget_id).cloned() {
-        if let Some(id) = lookup_dr(document, &widget) {
+    if let Some(widget) = widget {
+        if let Some(id) = lookup_dr(document, widget) {
             return Some(id);
         }
     }
-    let mut current = document.get_dictionary(field_id).ok().cloned();
-    for _ in 0..32 {
-        let Some(dict) = current else {
-            break;
-        };
-        if let Some(id) = lookup_dr(document, &dict) {
+    for dict in field_chain {
+        if let Some(id) = lookup_dr(document, dict) {
             return Some(id);
         }
-        current = dict
-            .get(b"Parent")
-            .ok()
-            .and_then(|parent| parent.as_reference().ok())
-            .and_then(|id| document.get_dictionary(id).ok().cloned());
     }
     if let Ok(catalog) = document.catalog() {
         let acroform = match catalog.get(b"AcroForm").ok() {
@@ -1669,18 +1697,7 @@ pub(crate) fn da_font_resource(
             }
         }
     }
-    // Page /Resources /Font, following inherited /Resources.
-    let page_id = document
-        .get_dictionary(widget_id)
-        .ok()
-        .and_then(|dict| dict.get(b"P").ok().and_then(|p| p.as_reference().ok()))
-        .or_else(|| {
-            document
-                .get_dictionary(field_id)
-                .ok()
-                .and_then(|dict| dict.get(b"P").ok().and_then(|p| p.as_reference().ok()))
-        });
-    let mut page = page_id.and_then(|id| document.get_dictionary(id).ok().cloned());
+    let mut page = page_hint.and_then(|id| document.get_dictionary(id).ok().cloned());
     for _ in 0..32 {
         let Some(dict) = page else {
             break;

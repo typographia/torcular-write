@@ -537,14 +537,61 @@ pub fn write_with_annotations(
     crate::save_edited(input, original, document)
 }
 
+/// Where an annotation dictionary lives.
+///
+/// Most annotations are indirect objects (/Annots holds a reference); ISO
+/// 32000-1 §12.5.2 also allows the dictionary itself to sit directly in the
+/// /Annots array.  The inline variant addresses that entry by page object id
+/// and zero-based array index so the writer can replace it in place without
+/// touching the rest of the array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AnnotationTarget {
+    /// An indirect object.
+    Indirect(ObjectId),
+    /// A direct dictionary at `page`'s /Annots[`index`].
+    Inline { page: ObjectId, index: usize },
+}
+
+impl AnnotationTarget {
+    /// The object id of an indirect annotation; inline targets have none.
+    pub fn object_id(self) -> Option<ObjectId> {
+        match self {
+            Self::Indirect(id) => Some(id),
+            Self::Inline { .. } => None,
+        }
+    }
+
+    /// The zero-based /Annots index of an inline annotation.
+    pub fn inline_index(self) -> Option<usize> {
+        match self {
+            Self::Indirect(_) => None,
+            Self::Inline { index, .. } => Some(index),
+        }
+    }
+
+    /// A stable report label: `obj 12 0 R` or `annots[3]`.
+    pub fn label(self) -> String {
+        match self {
+            Self::Indirect(id) => format!("obj {} {} R", id.0, id.1),
+            Self::Inline { index, .. } => format!("annots[{index}]"),
+        }
+    }
+}
+
+impl From<ObjectId> for AnnotationTarget {
+    fn from(id: ObjectId) -> Self {
+        Self::Indirect(id)
+    }
+}
+
 /// One annotation found on a page, for text matching and reporting.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PageAnnotation {
     /// 1-based page number.
     pub page: u32,
-    /// Annotation object id (inline dictionaries cannot be edited in place and
-    /// are not returned).
-    pub object: ObjectId,
+    /// Where the annotation dictionary lives (indirect object or inline
+    /// /Annots entry).
+    pub object: AnnotationTarget,
     /// /Subtype without the leading slash.
     pub subtype: String,
     /// Normalised /Rect in points: [left, bottom, right, top].
@@ -553,6 +600,105 @@ pub struct PageAnnotation {
     pub contents: Option<String>,
     /// /NM unique name, when present.
     pub name: Option<String>,
+}
+
+/// Reads an annotation dictionary by target.
+fn annotation_dictionary(document: &Document, target: AnnotationTarget) -> Option<Dictionary> {
+    match target {
+        AnnotationTarget::Indirect(id) => document.get_dictionary(id).ok().cloned(),
+        AnnotationTarget::Inline { page, index } => {
+            let page_dict = document.get_dictionary(page).ok()?;
+            let annots = page_dict
+                .get_deref(b"Annots", document)
+                .ok()?
+                .as_array()
+                .ok()?;
+            annots.get(index)?.as_dict().ok().cloned()
+        }
+    }
+}
+
+/// The /Annots array object id when a page keeps it in an indirect object.
+fn page_annots_object(document: &Document, page: ObjectId) -> Result<Option<ObjectId>, WriteError> {
+    let page_dict = document
+        .get_dictionary(page)
+        .map_err(|error| WriteError::Edit(format!("page {page:?}: {error}")))?;
+    match page_dict.get(b"Annots") {
+        Ok(Object::Reference(id)) => Ok(Some(*id)),
+        Ok(Object::Array(_)) => Ok(None),
+        Ok(_) => Err(WriteError::Edit(format!(
+            "page {page:?} /Annots is not an array"
+        ))),
+        Err(_) => Err(WriteError::Edit(format!("page {page:?} has no /Annots"))),
+    }
+}
+
+/// Replaces an annotation dictionary.  For an inline target only the
+/// addressed /Annots entry changes; every other array item and the page
+/// dictionary stay as they were.
+fn replace_annotation_dictionary(
+    document: &mut Document,
+    target: AnnotationTarget,
+    dict: Dictionary,
+) -> Result<(), WriteError> {
+    match target {
+        AnnotationTarget::Indirect(id) => {
+            *document
+                .get_dictionary_mut(id)
+                .map_err(|error| WriteError::Edit(format!("annotation {id:?}: {error}")))? = dict;
+        }
+        AnnotationTarget::Inline { page, index } => {
+            let annots_id = page_annots_object(document, page)?;
+            let array = match annots_id {
+                Some(id) => match document
+                    .get_object_mut(id)
+                    .map_err(|error| WriteError::Edit(format!("page {page:?} /Annots: {error}")))?
+                {
+                    Object::Array(items) => items,
+                    _ => {
+                        return Err(WriteError::Edit(format!(
+                            "page {page:?} /Annots is not an array"
+                        )))
+                    }
+                },
+                None => match document
+                    .get_dictionary_mut(page)
+                    .map_err(|error| WriteError::Edit(format!("page {page:?}: {error}")))?
+                    .get_mut(b"Annots")
+                    .map_err(|error| WriteError::Edit(format!("page {page:?}: {error}")))?
+                {
+                    Object::Array(items) => items,
+                    _ => {
+                        return Err(WriteError::Edit(format!(
+                            "page {page:?} /Annots is not an array"
+                        )))
+                    }
+                },
+            };
+            let slot = array.get_mut(index).ok_or_else(|| {
+                WriteError::Edit(format!("page {page:?} /Annots[{index}] is missing"))
+            })?;
+            *slot = Object::Dictionary(dict);
+        }
+    }
+    Ok(())
+}
+
+/// Sets one key on an annotation dictionary and writes it back.
+fn set_annotation_key(
+    document: &mut Document,
+    target: AnnotationTarget,
+    key: &str,
+    value: Object,
+) -> Result<(), WriteError> {
+    let Some(mut dict) = annotation_dictionary(document, target) else {
+        return Err(WriteError::Edit(format!(
+            "annotation {} not found",
+            target.label()
+        )));
+    };
+    dict.set(key, value);
+    replace_annotation_dictionary(document, target, dict)
 }
 
 /// Returns the annotations attached to a page, in /Annots order.
@@ -567,12 +713,24 @@ pub fn page_annotations(document: &Document, page: u32, page_id: ObjectId) -> Ve
         return Vec::new();
     };
     let mut found = Vec::new();
-    for annot in annots {
-        let Object::Reference(object) = annot else {
-            continue;
-        };
-        let Ok(Object::Dictionary(dict)) = document.get_object(*object) else {
-            continue;
+    for (index, annot) in annots.iter().enumerate() {
+        // /Annots may hold a reference or, per ISO 32000-1 §12.5.2, the
+        // annotation dictionary itself.
+        let (object, dict) = match annot {
+            Object::Reference(id) => {
+                let Ok(Object::Dictionary(dict)) = document.get_object(*id) else {
+                    continue;
+                };
+                (AnnotationTarget::Indirect(*id), dict)
+            }
+            Object::Dictionary(dict) => (
+                AnnotationTarget::Inline {
+                    page: page_id,
+                    index,
+                },
+                dict,
+            ),
+            _ => continue,
         };
         let subtype = dict
             .get_deref(b"Subtype", document)
@@ -616,7 +774,7 @@ pub fn page_annotations(document: &Document, page: u32, page_id: ObjectId) -> Ve
             .filter(|text| !text.is_empty());
         found.push(PageAnnotation {
             page,
-            object: *object,
+            object,
             subtype,
             rect,
             contents,
@@ -631,8 +789,8 @@ pub fn page_annotations(document: &Document, page: u32, page_id: ObjectId) -> Ve
 pub struct AnnotationTextEdit {
     /// 1-based page number (used for validation and reporting).
     pub page: u32,
-    /// Annotation dictionary object id from PageAnnotation::object.
-    pub annotation: ObjectId,
+    /// Annotation target from PageAnnotation::object.
+    pub annotation: AnnotationTarget,
     /// New text.
     pub text: String,
 }
@@ -641,7 +799,7 @@ pub struct AnnotationTextEdit {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppliedAnnotation {
     pub page: u32,
-    pub annotation: ObjectId,
+    pub annotation: AnnotationTarget,
     /// /Subtype of the edited annotation.
     pub subtype: String,
     /// True when /AP /N was regenerated (FreeText only).
@@ -656,6 +814,9 @@ pub struct AppliedAnnotation {
 /// regenerated /AP /N from the renderer's widget layout; every other widget
 /// and annotation subtype is ignored.  A widget whose /DA face cannot paint
 /// the target, or that is read-only/hidden, is left untouched.
+///
+/// An inline (direct-dictionary) target is replaced at its /Annots index; the
+/// other array entries and the page object itself are left alone.
 pub fn update_annotation_texts(
     document: &mut Document,
     edits: &[AnnotationTextEdit],
@@ -705,19 +866,13 @@ fn update_annotation_texts_impl(
         Vec::new()
     };
     for edit in edits {
-        let Ok(object) = document.get_object(edit.annotation) else {
+        let Some(mut dict) = annotation_dictionary(document, edit.annotation) else {
             return Err(WriteError::Edit(format!(
-                "annotation {:?} not found on page {}",
-                edit.annotation, edit.page
+                "annotation {} not found on page {}",
+                edit.annotation.label(),
+                edit.page
             )));
         };
-        let Object::Dictionary(source) = object else {
-            return Err(WriteError::Edit(format!(
-                "annotation {:?} is not a dictionary",
-                edit.annotation
-            )));
-        };
-        let mut dict = source.clone();
         let subtype = dict
             .get_deref(b"Subtype", document)
             .ok()
@@ -849,11 +1004,7 @@ fn update_annotation_texts_impl(
             appearance_regenerated = true;
         }
 
-        *document
-            .get_dictionary_mut(edit.annotation)
-            .map_err(|error| {
-                WriteError::Edit(format!("annotation {:?}: {error}", edit.annotation))
-            })? = dict;
+        replace_annotation_dictionary(document, edit.annotation, dict)?;
         applied.push(AppliedAnnotation {
             page: edit.page,
             annotation: edit.annotation,
@@ -1103,9 +1254,9 @@ fn pdf_text_string(text: &str) -> Object {
 #[derive(Clone, Debug, PartialEq)]
 pub struct PageWidget {
     pub page: u32,
-    pub widget: ObjectId,
+    pub widget: AnnotationTarget,
     /// The dictionary that owns /FT, where /V is written.
-    pub field: Option<ObjectId>,
+    pub field: Option<AnnotationTarget>,
     /// Inherited /FT name without the slash.
     pub field_type: Option<String>,
     /// Inherited /V and how it decoded.
@@ -1135,12 +1286,12 @@ pub enum FieldValueKind {
 
 #[derive(Clone, Debug)]
 struct WidgetFacts {
-    field: Option<ObjectId>,
+    field: Option<AnnotationTarget>,
     field_type: Option<String>,
     value: FieldValueKind,
     /// The dictionary that supplied the inherited /V, so the write shadows
     /// nothing: a widget-level /V must be rewritten on the widget.
-    value_owner: Option<ObjectId>,
+    value_owner: Option<AnnotationTarget>,
     rect: Option<[f64; 4]>,
     name: Option<String>,
     flags: Option<i64>,
@@ -1150,8 +1301,7 @@ struct WidgetFacts {
 }
 
 /// Returns the widgets attached to a page, in /Annots order.  Inline
-/// (direct-dictionary) annotations are skipped: they cannot be edited in
-/// place and have no stable object id.
+/// (direct-dictionary) widgets are addressed by their /Annots index.
 pub fn page_widgets(document: &Document, page: u32, page_id: ObjectId) -> Vec<PageWidget> {
     let Ok(page_dict) = document.get_dictionary(page_id) else {
         return Vec::new();
@@ -1163,16 +1313,21 @@ pub fn page_widgets(document: &Document, page: u32, page_id: ObjectId) -> Vec<Pa
         return Vec::new();
     };
     let mut found = Vec::new();
-    for annot in annots {
-        let Object::Reference(object) = annot else {
-            continue;
+    for (index, annot) in annots.iter().enumerate() {
+        let target = match annot {
+            Object::Reference(id) => AnnotationTarget::Indirect(*id),
+            Object::Dictionary(_) => AnnotationTarget::Inline {
+                page: page_id,
+                index,
+            },
+            _ => continue,
         };
-        let Some(facts) = widget_facts(document, *object) else {
+        let Some(facts) = widget_facts(document, target) else {
             continue;
         };
         found.push(PageWidget {
             page,
-            widget: *object,
+            widget: target,
             field: facts.field,
             field_type: facts.field_type,
             value: facts.value,
@@ -1187,8 +1342,8 @@ pub fn page_widgets(document: &Document, page: u32, page_id: ObjectId) -> Vec<Pa
     found
 }
 
-fn widget_facts(document: &Document, widget: ObjectId) -> Option<WidgetFacts> {
-    let dict = document.get_dictionary(widget).ok()?;
+fn widget_facts(document: &Document, widget: AnnotationTarget) -> Option<WidgetFacts> {
+    let dict = annotation_dictionary(document, widget)?;
     if dict
         .get(b"Subtype")
         .ok()
@@ -1213,7 +1368,7 @@ fn widget_facts(document: &Document, widget: ObjectId) -> Option<WidgetFacts> {
         field_type: None,
         value: FieldValueKind::Missing,
         value_owner: None,
-        rect: widget_rect(document, dict),
+        rect: widget_rect(document, &dict),
         name,
         flags: None,
         da: None,
@@ -1222,19 +1377,18 @@ fn widget_facts(document: &Document, widget: ObjectId) -> Option<WidgetFacts> {
     };
     let mut current = Some(widget);
     let mut depth = 0;
-    while let Some(id) = current {
+    while let Some(target) = current {
         if depth > 32 {
             break;
         }
         depth += 1;
-        let Ok(source) = document.get_dictionary(id) else {
+        let Some(dict) = annotation_dictionary(document, target) else {
             break;
         };
-        let dict = source.clone();
         if facts.field_type.is_none() {
             if let Ok(field_type) = dict.get(b"FT").and_then(Object::as_name) {
                 facts.field_type = Some(String::from_utf8_lossy(field_type).into_owned());
-                facts.field = Some(id);
+                facts.field = Some(target);
             }
         }
         if facts.flags.is_none() {
@@ -1254,7 +1408,7 @@ fn widget_facts(document: &Document, widget: ObjectId) -> Option<WidgetFacts> {
                 Err(_) => FieldValueKind::Missing,
             };
             if facts.value != FieldValueKind::Missing {
-                facts.value_owner = Some(id);
+                facts.value_owner = Some(target);
             }
         }
         if facts.da.is_none() {
@@ -1282,7 +1436,8 @@ fn widget_facts(document: &Document, widget: ObjectId) -> Option<WidgetFacts> {
         current = dict
             .get(b"Parent")
             .ok()
-            .and_then(|object| object.as_reference().ok());
+            .and_then(|object| object.as_reference().ok())
+            .map(AnnotationTarget::Indirect);
     }
     Some(facts)
 }
@@ -1357,22 +1512,23 @@ fn opt_entry(document: &Document, item: &Object) -> Option<(String, String)> {
 /// Finds the dictionary that actually holds /Opt, walking the /Parent chain.
 /// Writing the rebuilt array back here shadows a shared indirect /Opt for one
 /// field instead of mutating an object another field also references.
-fn opt_owner(document: &Document, widget: ObjectId) -> Option<ObjectId> {
+fn opt_owner(document: &Document, widget: AnnotationTarget) -> Option<AnnotationTarget> {
     let mut current = Some(widget);
     let mut depth = 0;
-    while let Some(id) = current {
+    while let Some(target) = current {
         if depth > 32 {
             break;
         }
         depth += 1;
-        let dict = document.get_dictionary(id).ok()?;
+        let dict = annotation_dictionary(document, target)?;
         if dict.get(b"Opt").is_ok() {
-            return Some(id);
+            return Some(target);
         }
         current = dict
             .get(b"Parent")
             .ok()
-            .and_then(|parent| parent.as_reference().ok());
+            .and_then(|parent| parent.as_reference().ok())
+            .map(AnnotationTarget::Indirect);
     }
     None
 }
@@ -1434,26 +1590,27 @@ fn rewrite_opt_displays(
 
 /// Reads key from widget or the nearest /Parent that defines it,
 /// dereferencing a reference so the caller sees the array/dictionary itself.
-fn inherited_deref<'a>(
-    document: &'a Document,
-    widget: ObjectId,
+fn inherited_deref(
+    document: &Document,
+    widget: AnnotationTarget,
     key: &[u8],
-) -> Option<&'a Object> {
+) -> Option<Object> {
     let mut current = Some(widget);
     let mut depth = 0;
-    while let Some(id) = current {
+    while let Some(target) = current {
         if depth > 32 {
             break;
         }
         depth += 1;
-        let dict = document.get_dictionary(id).ok()?;
+        let dict = annotation_dictionary(document, target)?;
         if let Ok(value) = dict.get_deref(key, document) {
-            return Some(value);
+            return Some(value.clone());
         }
         current = dict
             .get(b"Parent")
             .ok()
-            .and_then(|parent| parent.as_reference().ok());
+            .and_then(|parent| parent.as_reference().ok())
+            .map(AnnotationTarget::Indirect);
     }
     None
 }
@@ -1473,53 +1630,58 @@ pub struct ChoiceOptionEntry {
 /// layer can rewrite unselected rows as well as the selected ones.  Invalid
 /// entries are skipped but keep their original indexes, matching
 /// `choice_selections`; an absent /Opt yields no entries.
-pub fn choice_options(document: &Document, widget: ObjectId) -> Vec<ChoiceOptionEntry> {
-    inherited_deref(document, widget, b"Opt")
-        .and_then(|object| object.as_array().ok())
-        .map(|array| {
-            array
-                .iter()
-                .enumerate()
-                .filter_map(|(index, item)| {
-                    let (export, display) = opt_entry(document, item)?;
-                    Some(ChoiceOptionEntry {
-                        index: index as i64,
-                        export,
-                        display,
-                    })
-                })
-                .collect::<Vec<_>>()
+pub fn choice_options(document: &Document, widget: impl Into<AnnotationTarget>) -> Vec<ChoiceOptionEntry> {
+    let widget = widget.into();
+    let Some(opt) = inherited_deref(document, widget, b"Opt") else {
+        return Vec::new();
+    };
+    let Ok(array) = opt.as_array() else {
+        return Vec::new();
+    };
+    array
+        .iter()
+        .enumerate()
+        .filter_map(|(index, item)| {
+            let (export, display) = opt_entry(document, item)?;
+            Some(ChoiceOptionEntry {
+                index: index as i64,
+                export,
+                display,
+            })
         })
-        .unwrap_or_default()
+        .collect()
 }
 
 /// Returns the selected options of a /FT /Ch field, in /I order.  When /I is
 /// absent the selection is resolved from /V (the export value or display text
 /// of each option), matching pdfium's CPDF_FormField::GetSelectedItems.
-pub fn choice_selections(document: &Document, widget: ObjectId) -> Vec<ChoiceSelection> {
-    let options = inherited_deref(document, widget, b"Opt")
+pub fn choice_selections(document: &Document, widget: impl Into<AnnotationTarget>) -> Vec<ChoiceSelection> {
+    let widget = widget.into();
+    let options = match inherited_deref(document, widget, b"Opt")
+        .as_ref()
         .and_then(|object| object.as_array().ok())
-        .map(|array| {
-            array
-                .iter()
-                .filter_map(|item| opt_entry(document, item))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    {
+        Some(array) => array
+            .iter()
+            .filter_map(|item| opt_entry(document, item))
+            .collect::<Vec<_>>(),
+        None => Vec::new(),
+    };
     if options.is_empty() {
         return Vec::new();
     }
-    let mut indices: Vec<i64> = inherited_deref(document, widget, b"I")
+    let mut indices: Vec<i64> = match inherited_deref(document, widget, b"I")
+        .as_ref()
         .and_then(|object| object.as_array().ok())
-        .map(|array| {
-            array
-                .iter()
-                .filter_map(|item| item.as_i64().ok())
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    {
+        Some(array) => array
+            .iter()
+            .filter_map(|item| item.as_i64().ok())
+            .collect(),
+        None => Vec::new(),
+    };
     let values: Vec<String> = match inherited_deref(document, widget, b"V") {
-        Some(Object::String(bytes, _)) => vec![decode_pdf_string(bytes)],
+        Some(Object::String(bytes, _)) => vec![decode_pdf_string(&bytes)],
         Some(Object::Array(array)) => array
             .iter()
             .filter_map(|item| document.dereference(item).ok())
@@ -1599,8 +1761,8 @@ pub enum WidgetValueTarget {
 pub struct WidgetValueEdit {
     /// 1-based page number (validation and reporting only).
     pub page: u32,
-    /// Widget annotation object id.
-    pub widget: ObjectId,
+    /// Widget annotation target.
+    pub widget: AnnotationTarget,
     pub target: WidgetValueTarget,
 }
 
@@ -1629,7 +1791,7 @@ fn widget_value_skip(reason: &'static str) -> WidgetValueSkip {
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppliedWidgetValue {
     pub page: u32,
-    pub widget: ObjectId,
+    pub widget: AnnotationTarget,
     /// The widget's /FT (Ch or Btn).
     pub field_type: String,
     /// True when /AP /N was regenerated (choice only).
@@ -1637,8 +1799,8 @@ pub struct AppliedWidgetValue {
 }
 
 struct ChoicePlan {
-    widget: ObjectId,
-    value_owner: ObjectId,
+    widget: AnnotationTarget,
+    value_owner: AnnotationTarget,
     values: Vec<ChoiceValue>,
     selected: Vec<i64>,
     multi: bool,
@@ -1650,11 +1812,11 @@ struct ChoicePlan {
     blend: Vec<u8>,
     /// The /Opt owner and its rewritten array, when a translated display
     /// changed an option label.  Applied after the appearance is generated.
-    opt_update: Option<(ObjectId, Object)>,
+    opt_update: Option<(AnnotationTarget, Object)>,
 }
 
-fn widget_opacity_blend(document: &Document, widget: ObjectId) -> (f64, Vec<u8>) {
-    let dict = document.get_dictionary(widget).ok();
+fn widget_opacity_blend(document: &Document, widget: AnnotationTarget) -> (f64, Vec<u8>) {
+    let dict = annotation_dictionary(document, widget);
     let opacity = dict
         .as_ref()
         .and_then(|dict| dict.get(b"CA").ok())
@@ -1671,9 +1833,54 @@ fn widget_opacity_blend(document: &Document, widget: ObjectId) -> (f64, Vec<u8>)
     (opacity, blend)
 }
 
+/// Resolves the /DA font for an annotation target.  Inline widgets have no
+/// /P object, so the page they were found on is the resource fallback.
+fn da_font_resource_annot(
+    document: &mut Document,
+    field: AnnotationTarget,
+    widget: AnnotationTarget,
+    font_name: &str,
+) -> Option<ObjectId> {
+    let widget_dict = annotation_dictionary(document, widget);
+    let mut field_chain = Vec::new();
+    let mut current = Some(field);
+    for _ in 0..32 {
+        let Some(target) = current else {
+            break;
+        };
+        let Some(dict) = annotation_dictionary(document, target) else {
+            break;
+        };
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|parent| parent.as_reference().ok())
+            .map(AnnotationTarget::Indirect);
+        field_chain.push(dict);
+    }
+    let page_hint = match widget {
+        AnnotationTarget::Inline { page, .. } => Some(page),
+        AnnotationTarget::Indirect(_) => widget_dict
+            .as_ref()
+            .and_then(|dict| dict.get(b"P").ok().and_then(|p| p.as_reference().ok()))
+            .or_else(|| {
+                field_chain
+                    .first()
+                    .and_then(|dict| dict.get(b"P").ok().and_then(|p| p.as_reference().ok()))
+            }),
+    };
+    crate::formfill::da_font_resource_from_parts(
+        document,
+        widget_dict.as_ref(),
+        &field_chain,
+        page_hint,
+        font_name,
+    )
+}
+
 fn plan_choice(
     document: &mut Document,
-    widget: ObjectId,
+    widget: AnnotationTarget,
     values: &[ChoiceValue],
     options: &[ChoiceOption],
     search: &FontSearch,
@@ -1722,10 +1929,8 @@ fn plan_choice(
     let multi = matches!(inherited_deref(document, widget, b"V"), Some(Object::Array(_)))
         || selections.len() > 1;
     let selected: Vec<i64> = selections.iter().map(|selection| selection.index).collect();
-    let widget_dict = document
-        .get_dictionary(widget)
-        .map_err(|_| widget_value_skip("not_a_widget"))?
-        .clone();
+    let widget_dict =
+        annotation_dictionary(document, widget).ok_or_else(|| widget_value_skip("not_a_widget"))?;
     // A translated option's display text is written back into /Opt as well as
     // /V, so the list box rows and the stored option labels read as the
     // translation.  Build the rewritten array first; the regenerated
@@ -1742,11 +1947,13 @@ fn plan_choice(
     // are not selected.  They follow the selected entries so an explicit row
     // update wins if both address the same index.
     opt_updates.extend(options.iter().map(|option| (option.index, option.display.as_str())));
-    let opt_update: Option<(ObjectId, Object)> = opt_owner(document, widget).and_then(|owner| {
-        let array = inherited_deref(document, widget, b"Opt")?.as_array().ok()?;
-        let (entries, changed) = rewrite_opt_displays(document, array, &opt_updates);
-        changed.then(|| (owner, Object::Array(entries)))
-    });
+    let opt_update: Option<(AnnotationTarget, Object)> =
+        opt_owner(document, widget).and_then(|owner| {
+            let opt = inherited_deref(document, widget, b"Opt")?;
+            let array = opt.as_array().ok()?;
+            let (entries, changed) = rewrite_opt_displays(document, array, &opt_updates);
+            changed.then(|| (owner, Object::Array(entries)))
+        });
     // The renderer reads /Opt, /I and /TI from the widget dictionary; copy an
     // inherited /Opt down so a regenerated appearance sees the same options,
     // and pin /I to the selection we validated.
@@ -1775,8 +1982,7 @@ fn plan_choice(
         .unwrap_or_else(|| "/Helv 0 Tf 0 0 0 rg".to_string());
     let style = parse_default_appearance(&da_text);
     let font_name = style.font.unwrap_or_else(|| "Helv".to_string());
-    let Some(font_id) = crate::formfill::da_font_resource(document, field, widget, &font_name)
-    else {
+    let Some(font_id) = da_font_resource_annot(document, field, widget, &font_name) else {
         let mut skip = widget_value_skip("missing_font");
         skip.detail = Some(font_name);
         return Err(skip);
@@ -1832,10 +2038,7 @@ fn apply_choice(document: &mut Document, plan: ChoicePlan) -> Result<(), WriteEr
     } else {
         pdf_text_string(plan.values.first().map(|value| value.value.as_str()).unwrap_or(""))
     };
-    document
-        .get_dictionary_mut(plan.value_owner)
-        .map_err(|error| WriteError::Edit(format!("choice field {:?}: {error}", plan.value_owner)))?
-        .set("V", value);
+    set_annotation_key(document, plan.value_owner, "V", value)?;
     let mut font_map = Dictionary::default();
     font_map.set(plan.font_name.clone(), Object::Reference(plan.font_id));
     let mut extgstates = Dictionary::default();
@@ -1861,10 +2064,8 @@ fn apply_choice(document: &mut Document, plan: ChoicePlan) -> Result<(), WriteEr
         },
         plan.content,
     ));
-    let mut widget = document
-        .get_dictionary(plan.widget)
-        .map_err(|error| WriteError::Edit(format!("widget {:?}: {error}", plan.widget)))?
-        .clone();
+    let mut widget = annotation_dictionary(document, plan.widget)
+        .ok_or_else(|| WriteError::Edit(format!("widget {} not found", plan.widget.label())))?;
     let mut appearance = widget
         .get_deref(b"AP", document)
         .ok()
@@ -1877,29 +2078,22 @@ fn apply_choice(document: &mut Document, plan: ChoicePlan) -> Result<(), WriteEr
         "I",
         Object::Array(plan.selected.iter().map(|index| Object::Integer(*index)).collect()),
     );
-    *document
-        .get_dictionary_mut(plan.widget)
-        .map_err(|error| WriteError::Edit(format!("widget {:?}: {error}", plan.widget)))? = widget;
+    replace_annotation_dictionary(document, plan.widget, widget)?;
     if let Some((owner, opt)) = plan.opt_update {
-        document
-            .get_dictionary_mut(owner)
-            .map_err(|error| {
-                WriteError::Edit(format!("choice /Opt owner {owner:?}: {error}"))
-            })?
-            .set("Opt", opt);
+        set_annotation_key(document, owner, "Opt", opt)?;
     }
     Ok(())
 }
 
 struct ButtonPlan {
-    widget: ObjectId,
-    value_owner: ObjectId,
+    widget: AnnotationTarget,
+    value_owner: AnnotationTarget,
     state: String,
 }
 
 /// On-state names a widget's /AP /N dictionary defines (Off excluded).
-fn button_on_states(document: &Document, widget: ObjectId) -> Vec<String> {
-    let Some(dict) = document.get_dictionary(widget).ok() else {
+fn button_on_states(document: &Document, widget: AnnotationTarget) -> Vec<String> {
+    let Some(dict) = annotation_dictionary(document, widget) else {
         return Vec::new();
     };
     let Ok(ap) = dict.get_deref(b"AP", document).and_then(Object::as_dict) else {
@@ -1919,7 +2113,7 @@ fn button_on_states(document: &Document, widget: ObjectId) -> Vec<String> {
 
 fn plan_button(
     document: &Document,
-    widget: ObjectId,
+    widget: AnnotationTarget,
     state: &str,
 ) -> Result<ButtonPlan, WidgetValueSkip> {
     let Some(facts) = widget_facts(document, widget) else {
@@ -1960,14 +2154,8 @@ fn plan_button(
 
 fn apply_button(document: &mut Document, plan: ButtonPlan) -> Result<(), WriteError> {
     let name = Object::Name(plan.state.clone().into_bytes().into());
-    document
-        .get_dictionary_mut(plan.value_owner)
-        .map_err(|error| WriteError::Edit(format!("button field {:?}: {error}", plan.value_owner)))?
-        .set("V", name.clone());
-    document
-        .get_dictionary_mut(plan.widget)
-        .map_err(|error| WriteError::Edit(format!("widget {:?}: {error}", plan.widget)))?
-        .set("AS", name);
+    set_annotation_key(document, plan.value_owner, "V", name.clone())?;
+    set_annotation_key(document, plan.widget, "AS", name)?;
     Ok(())
 }
 
@@ -2075,17 +2263,17 @@ fn widget_skip(reason: &'static str) -> WidgetTextSkip {
 /// document, so the CLI can report the same outcome the write will produce.
 pub fn preflight_text_widget(
     document: &mut Document,
-    widget: ObjectId,
+    widget: impl Into<AnnotationTarget>,
     value: &str,
     search: &FontSearch,
     font_data: Option<&[u8]>,
 ) -> Result<(), WidgetTextSkip> {
-    plan_text_widget(document, widget, value, search, font_data).map(|_| ())
+    plan_text_widget(document, widget.into(), value, search, font_data).map(|_| ())
 }
 
 struct TextWidgetPlan {
-    field: ObjectId,
-    widget: ObjectId,
+    field: AnnotationTarget,
+    widget: AnnotationTarget,
     value: String,
     font_name: String,
     font_id: ObjectId,
@@ -2100,7 +2288,7 @@ struct TextWidgetPlan {
 /// renderer's own widget layout.
 fn plan_text_widget(
     document: &mut Document,
-    widget: ObjectId,
+    widget: AnnotationTarget,
     value: &str,
     search: &FontSearch,
     font_data: Option<&[u8]>,
@@ -2144,12 +2332,9 @@ fn plan_text_widget(
         .unwrap_or_else(|| "/Helv 0 Tf 0 0 0 rg".to_string());
     let style = parse_default_appearance(&da_text);
     let font_name = style.font.unwrap_or_else(|| "Helv".to_string());
-    let widget_dict = document
-        .get_dictionary(widget)
-        .map_err(|_| widget_skip("not_a_widget"))?
-        .clone();
-    let Some(font_id) = crate::formfill::da_font_resource(document, field, widget, &font_name)
-    else {
+    let widget_dict =
+        annotation_dictionary(document, widget).ok_or_else(|| widget_skip("not_a_widget"))?;
+    let Some(font_id) = da_font_resource_annot(document, field, widget, &font_name) else {
         let mut skip = widget_skip("missing_font");
         skip.detail = Some(font_name);
         return Err(skip);
@@ -2248,10 +2433,7 @@ fn plan_text_widget(
 }
 
 fn apply_text_widget(document: &mut Document, plan: TextWidgetPlan) -> Result<(), WriteError> {
-    document
-        .get_dictionary_mut(plan.field)
-        .map_err(|error| WriteError::Edit(format!("widget field {:?}: {error}", plan.field)))?
-        .set("V", pdf_text_string(&plan.value));
+    set_annotation_key(document, plan.field, "V", pdf_text_string(&plan.value))?;
     let mut font_map = Dictionary::default();
     font_map.set(plan.font_name.clone(), Object::Reference(plan.font_id));
     let mut extgstates = Dictionary::default();
@@ -2277,10 +2459,8 @@ fn apply_text_widget(document: &mut Document, plan: TextWidgetPlan) -> Result<()
         },
         plan.content,
     ));
-    let mut widget = document
-        .get_dictionary(plan.widget)
-        .map_err(|error| WriteError::Edit(format!("widget {:?}: {error}", plan.widget)))?
-        .clone();
+    let mut widget = annotation_dictionary(document, plan.widget)
+        .ok_or_else(|| WriteError::Edit(format!("widget {} not found", plan.widget.label())))?;
     let mut appearance = widget
         .get_deref(b"AP", document)
         .ok()
@@ -2289,9 +2469,7 @@ fn apply_text_widget(document: &mut Document, plan: TextWidgetPlan) -> Result<()
         .unwrap_or_default();
     appearance.set("N", Object::Reference(appearance_id));
     widget.set("AP", Object::Dictionary(appearance));
-    *document
-        .get_dictionary_mut(plan.widget)
-        .map_err(|error| WriteError::Edit(format!("widget {:?}: {error}", plan.widget)))? = widget;
+    replace_annotation_dictionary(document, plan.widget, widget)?;
     Ok(())
 }
 
@@ -2472,7 +2650,7 @@ mod tests {
             &mut doc,
             &[AnnotationTextEdit {
                 page: 1,
-                annotation: ids[0],
+                annotation: ids[0].into(),
                 text: "Bonjour".to_string(),
             }],
         )
@@ -2518,12 +2696,12 @@ mod tests {
             &[
                 AnnotationTextEdit {
                     page: 1,
-                    annotation: ids[0],
+                    annotation: ids[0].into(),
                     text: "note fr".to_string(),
                 },
                 AnnotationTextEdit {
                     page: 1,
-                    annotation: ids[1],
+                    annotation: ids[1].into(),
                     text: "mark fr".to_string(),
                 },
             ],
@@ -2582,7 +2760,7 @@ mod tests {
             &mut doc,
             &[AnnotationTextEdit {
                 page: 1,
-                annotation: ids[0],
+                annotation: ids[0].into(),
                 text: "field fr".to_string(),
             }],
         )
@@ -2663,7 +2841,7 @@ mod tests {
             &mut doc,
             &[AnnotationTextEdit {
                 page: 1,
-                annotation: ids[0],
+                annotation: ids[0].into(),
                 text: "\u{65E5}\u{672C}".to_string(),
             }],
             &FontSearch::default(),
@@ -2744,7 +2922,7 @@ mod tests {
             &mut doc,
             &[AnnotationTextEdit {
                 page: 1,
-                annotation: ids[0],
+                annotation: ids[0].into(),
                 text: "\u{65E5}\u{672C}".to_string(),
             }],
         )
@@ -2762,7 +2940,7 @@ mod tests {
             &mut doc,
             &[AnnotationTextEdit {
                 page: 1,
-                annotation: ids[0],
+                annotation: ids[0].into(),
                 text: "\u{65E5}\u{672C}".to_string(),
             }],
             &FontSearch::default(),
@@ -2782,7 +2960,7 @@ mod tests {
             &mut doc,
             &[AnnotationTextEdit {
                 page: 1,
-                annotation: ids[0],
+                annotation: ids[0].into(),
                 text: "Bonjour".to_string(),
             }],
             &FontSearch::default(),
@@ -2820,12 +2998,12 @@ mod tests {
             &[
                 AnnotationTextEdit {
                     page: 1,
-                    annotation: ids[0],
+                    annotation: ids[0].into(),
                     text: "\u{65E5}".to_string(),
                 },
                 AnnotationTextEdit {
                     page: 1,
-                    annotation: ids[1],
+                    annotation: ids[1].into(),
                     text: "\u{672C}".to_string(),
                 },
             ],
@@ -2954,8 +3132,8 @@ mod widget_tests {
 
         let widgets = page_widgets(&doc, 1, page);
         assert_eq!(widgets.len(), 1);
-        assert_eq!(widgets[0].widget, widget);
-        assert_eq!(widgets[0].field, Some(field));
+        assert_eq!(widgets[0].widget, widget.into());
+        assert_eq!(widgets[0].field, Some(field.into()));
         assert_eq!(widgets[0].field_type.as_deref(), Some("Tx"));
         assert_eq!(widgets[0].value, FieldValueKind::Text("test".to_string()));
 
@@ -2963,7 +3141,7 @@ mod widget_tests {
             &mut doc,
             &[AnnotationTextEdit {
                 page: 1,
-                annotation: widget,
+                annotation: widget.into(),
                 text: "essai".to_string(),
             }],
         )
@@ -2988,7 +3166,7 @@ mod widget_tests {
             &mut doc,
             &[AnnotationTextEdit {
                 page: 1,
-                annotation: widget,
+                annotation: widget.into(),
                 text: "essai".to_string(),
             }],
         )
@@ -3016,7 +3194,7 @@ mod widget_tests {
             &mut doc,
             &[AnnotationTextEdit {
                 page: 1,
-                annotation: widget,
+                annotation: widget.into(),
                 text: "测试".to_string(),
             }],
         )
@@ -3046,7 +3224,7 @@ mod widget_tests {
             &mut doc,
             &[AnnotationTextEdit {
                 page: 1,
-                annotation: widget,
+                annotation: widget.into(),
                 text: "日本".to_string(),
             }],
             &FontSearch::default(),
@@ -3190,7 +3368,7 @@ mod widget_tests {
 
         let edit = WidgetValueEdit {
             page: 1,
-            widget,
+            widget: widget.into(),
             target: WidgetValueTarget::Choice { values: vec![choice_value("gamma", None)], options: Vec::new() },
         };
         let applied = update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
@@ -3234,7 +3412,7 @@ mod widget_tests {
         );
         let edit = WidgetValueEdit {
             page: 1,
-            widget,
+            widget: widget.into(),
             target: WidgetValueTarget::Choice { values: vec![choice_value("A", None), choice_value("C", None)], options: Vec::new() },
         };
         update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
@@ -3255,7 +3433,7 @@ mod widget_tests {
         );
         let edit = WidgetValueEdit {
             page: 1,
-            widget,
+            widget: widget.into(),
             target: WidgetValueTarget::Choice { values: vec![choice_value("deux", None)], options: Vec::new() },
         };
         update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
@@ -3286,7 +3464,7 @@ mod widget_tests {
         let before = doc.get_dictionary(widget).unwrap().get(b"AP").unwrap().clone();
         let edit = WidgetValueEdit {
             page: 1,
-            widget,
+            widget: widget.into(),
             target: WidgetValueTarget::ButtonState("Yes".to_string()),
         };
         let applied = update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
@@ -3303,7 +3481,7 @@ mod widget_tests {
         set(&mut doc, widget, "AS", Object::Name(b"Yes".to_vec().into()));
         let edit = WidgetValueEdit {
             page: 1,
-            widget,
+            widget: widget.into(),
             target: WidgetValueTarget::ButtonState("Off".to_string()),
         };
         update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
@@ -3316,7 +3494,7 @@ mod widget_tests {
         let (mut doc, _, widget) = button_document(65536, &["Yes"]);
         let edit = WidgetValueEdit {
             page: 1,
-            widget,
+            widget: widget.into(),
             target: WidgetValueTarget::ButtonState("Yes".to_string()),
         };
         let problem = preflight_widget_value(&mut doc, &edit, &FontSearch::default()).unwrap_err();
@@ -3325,7 +3503,7 @@ mod widget_tests {
         let (mut doc, _, widget) = button_document(0, &["Yes"]);
         let edit = WidgetValueEdit {
             page: 1,
-            widget,
+            widget: widget.into(),
             target: WidgetValueTarget::ButtonState("Nope".to_string()),
         };
         let problem = preflight_widget_value(&mut doc, &edit, &FontSearch::default()).unwrap_err();
@@ -3381,7 +3559,7 @@ mod widget_tests {
         );
         let edit = WidgetValueEdit {
             page: 1,
-            widget,
+            widget: widget.into(),
             target: WidgetValueTarget::Choice { values: vec![choice_value("Gamma", Some("Gamma"))], options: Vec::new() },
         };
         update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
@@ -3413,7 +3591,7 @@ mod widget_tests {
         let before = opt_array(&doc, widget);
         let edit = WidgetValueEdit {
             page: 1,
-            widget,
+            widget: widget.into(),
             target: WidgetValueTarget::Choice { values: vec![choice_value("Beta2", Some("Beta2"))], options: Vec::new() },
         };
         update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
@@ -3440,7 +3618,7 @@ mod widget_tests {
         );
         let edit = WidgetValueEdit {
             page: 1,
-            widget,
+            widget: widget.into(),
             target: WidgetValueTarget::Choice {
                 values: vec![choice_value("A", Some("A")), choice_value("C", Some("C"))],
                 options: Vec::new(),
@@ -3477,7 +3655,7 @@ mod widget_tests {
         );
         let edit = WidgetValueEdit {
             page: 1,
-            widget,
+            widget: widget.into(),
             target: WidgetValueTarget::Choice {
                 values: vec![choice_value("AA", Some("AA")), choice_value("b", None)],
                 options: Vec::new(),
@@ -3510,7 +3688,7 @@ mod widget_tests {
         let before = opt_array(&doc, widget);
         let edit = WidgetValueEdit {
             page: 1,
-            widget,
+            widget: widget.into(),
             target: WidgetValueTarget::Choice { values: vec![choice_value("deux", None)], options: Vec::new() },
         };
         update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
@@ -3529,7 +3707,7 @@ mod widget_tests {
         );
         let edit = WidgetValueEdit {
             page: 1,
-            widget,
+            widget: widget.into(),
             target: WidgetValueTarget::Choice { values: vec![choice_value("deux", Some("deux"))], options: Vec::new() },
         };
         update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
@@ -3584,7 +3762,7 @@ mod widget_tests {
         );
         let edit = WidgetValueEdit {
             page: 1,
-            widget,
+            widget: widget.into(),
             target: WidgetValueTarget::Choice {
                 values: vec![choice_value("two", None)],
                 options: vec![
@@ -3629,7 +3807,7 @@ mod widget_tests {
         );
         let edit = WidgetValueEdit {
             page: 1,
-            widget,
+            widget: widget.into(),
             target: WidgetValueTarget::Choice {
                 values: vec![choice_value("e2", None)],
                 options: vec![ChoiceOption {
@@ -3659,7 +3837,7 @@ mod widget_tests {
         );
         let edit = WidgetValueEdit {
             page: 1,
-            widget,
+            widget: widget.into(),
             target: WidgetValueTarget::Choice {
                 values: vec![choice_value("A", Some("A")), choice_value("C", Some("C"))],
                 options: vec![
@@ -3704,7 +3882,7 @@ mod widget_tests {
         );
         let edit = WidgetValueEdit {
             page: 1,
-            widget,
+            widget: widget.into(),
             target: WidgetValueTarget::Choice {
                 values: vec![choice_value("one", None)],
                 options: vec![ChoiceOption {
@@ -3733,7 +3911,7 @@ mod widget_tests {
         let before = doc.get_object(shared).unwrap().clone();
         let edit = WidgetValueEdit {
             page: 1,
-            widget,
+            widget: widget.into(),
             target: WidgetValueTarget::Choice {
                 values: vec![choice_value("alpha", None)],
                 options: vec![ChoiceOption {
@@ -3757,5 +3935,470 @@ mod widget_tests {
                 ("beta".to_string(), "BETA".to_string())
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod inline_tests {
+    use super::*;
+
+    fn literal(text: &str) -> Object {
+        Object::String(text.as_bytes().to_vec().into(), StringFormat::Literal)
+    }
+
+    fn page_document(annots: Vec<Object>, resources: Option<Dictionary>) -> (Document, ObjectId) {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let page_id = doc.new_object_id();
+        let mut page = dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Annots" => Object::Array(annots),
+        };
+        if let Some(resources) = resources {
+            page.set("Resources", Object::Dictionary(resources));
+        }
+        doc.objects.insert(page_id, Object::Dictionary(page));
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", catalog_id);
+        (doc, page_id)
+    }
+
+    fn helvetica_resources(doc: &mut Document) -> Dictionary {
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+        });
+        let mut fonts = Dictionary::default();
+        fonts.set("Helv", Object::Reference(font_id));
+        dictionary! { "Font" => Object::Dictionary(fonts) }
+    }
+
+    fn page_annots(doc: &Document, page: ObjectId) -> Vec<Object> {
+        doc.get_dictionary(page)
+            .unwrap()
+            .get(b"Annots")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .to_vec()
+    }
+
+    fn inline_dict(doc: &Document, page: ObjectId, index: usize) -> Dictionary {
+        page_annots(doc, page)[index]
+            .as_dict()
+            .unwrap()
+            .clone()
+    }
+
+    fn ap_content(doc: &Document, dict: &Dictionary) -> String {
+        let ap = dict.get_deref(b"AP", doc).unwrap().as_dict().unwrap();
+        let Object::Reference(stream_id) = ap.get(b"N").unwrap() else {
+            panic!("AP /N is a reference");
+        };
+        let Object::Stream(stream) = doc.get_object(*stream_id).unwrap() else {
+            panic!("AP /N is a stream");
+        };
+        String::from_utf8_lossy(&stream.get_plain_content().unwrap()).into_owned()
+    }
+
+    fn contents_of(dict: &Dictionary, doc: &Document) -> Option<String> {
+        dict.get_deref(b"Contents", doc)
+            .ok()
+            .and_then(|value| value.as_str().ok())
+            .map(decode_pdf_string)
+    }
+
+    #[test]
+    fn inline_freetext_regenerates_the_appearance_in_place() {
+        let indirect_id: ObjectId = (99, 0);
+        let free_text = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![72.into(), 600.into(), 300.into(), 660.into()],
+            "Contents" => literal("Hello"),
+            "DA" => literal("/Helv 9 Tf"),
+            "C" => vec![1.into(), 1.into(), 0.into()],
+            "Q" => Object::Integer(1),
+        };
+        let indirect = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Text",
+            "Rect" => vec![10.into(), 10.into(), 20.into(), 20.into()],
+            "Contents" => literal("keep me"),
+        };
+        let (mut doc, page) = page_document(
+            vec![
+                Object::Dictionary(free_text),
+                Object::Reference(indirect_id),
+            ],
+            None,
+        );
+        // The second entry is an indirect annotation; register it so the
+        // reference resolves and stays untouched.
+        doc.objects
+            .insert(indirect_id, Object::Dictionary(indirect.clone()));
+
+        let page_before = doc.get_dictionary(page).unwrap().clone();
+        let found = page_annotations(&doc, 1, page);
+        assert_eq!(found.len(), 2);
+        assert_eq!(
+            found[0].object,
+            AnnotationTarget::Inline { page, index: 0 }
+        );
+        assert_eq!(found[0].object.label(), "annots[0]");
+        assert!(matches!(found[1].object, AnnotationTarget::Indirect(_)));
+
+        let applied = update_annotation_texts(
+            &mut doc,
+            &[AnnotationTextEdit {
+                page: 1,
+                annotation: found[0].object,
+                text: "Bonjour".to_string(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(applied.len(), 1);
+        assert!(applied[0].appearance_regenerated);
+
+        let annots = page_annots(&doc, page);
+        assert_eq!(annots.len(), 2, "the /Annots array keeps its length");
+        assert!(matches!(annots[0], Object::Dictionary(_)), "still inline");
+        assert_eq!(annots[1], Object::Reference(indirect_id));
+        assert_eq!(
+            doc.get_object(indirect_id).unwrap(),
+            &Object::Dictionary(indirect),
+            "the indirect entry is untouched"
+        );
+
+        let dict = inline_dict(&doc, page, 0);
+        assert_eq!(contents_of(&dict, &doc).as_deref(), Some("Bonjour"));
+        let content = ap_content(&doc, &dict);
+        assert!(content.contains("(Bonjour)"), "{content}");
+        assert!(content.contains("/Helv 9.00 Tf"), "{content}");
+
+        let page_after = doc.get_dictionary(page).unwrap();
+        assert_eq!(
+            page_after.get(b"MediaBox").unwrap(),
+            page_before.get(b"MediaBox").unwrap()
+        );
+        assert_eq!(
+            page_after.get(b"Type").unwrap(),
+            page_before.get(b"Type").unwrap()
+        );
+    }
+
+    #[test]
+    fn inline_text_only_rewrites_contents_and_mirrors_rc() {
+        let text = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Text",
+            "Rect" => vec![10.into(), 20.into(), 30.into(), 40.into()],
+            "Contents" => literal("note"),
+            "RC" => literal("note"),
+        };
+        let (mut doc, page) = page_document(vec![Object::Dictionary(text)], None);
+        let found = page_annotations(&doc, 1, page);
+        let applied = update_annotation_texts(
+            &mut doc,
+            &[AnnotationTextEdit {
+                page: 1,
+                annotation: found[0].object,
+                text: "remarque".to_string(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(applied.len(), 1);
+        assert!(!applied[0].appearance_regenerated);
+        let dict = inline_dict(&doc, page, 0);
+        assert_eq!(contents_of(&dict, &doc).as_deref(), Some("remarque"));
+        assert_eq!(
+            dict.get_deref(b"RC", &doc)
+                .ok()
+                .and_then(|value| value.as_str().ok())
+                .map(decode_pdf_string)
+                .as_deref(),
+            Some("remarque")
+        );
+        assert!(dict.get(b"AP").is_err(), "a Text annot gets no appearance");
+        assert_eq!(page_annots(&doc, page).len(), 1);
+    }
+
+    #[test]
+    fn inline_text_widget_writes_v_and_rebuilds_the_appearance() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let page_id = doc.new_object_id();
+        let resources = helvetica_resources(&mut doc);
+        let widget = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Tx",
+            "T" => literal("Name"),
+            "Rect" => vec![72.into(), 400.into(), 300.into(), 440.into()],
+            "DA" => literal("/Helv 12 Tf 0 g"),
+            "V" => literal("old"),
+        };
+        doc.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => Object::Reference(pages_id),
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => Object::Dictionary(resources),
+                "Annots" => vec![Object::Dictionary(widget)],
+            }),
+        );
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let widgets = page_widgets(&doc, 1, page_id);
+        assert_eq!(widgets.len(), 1);
+        assert_eq!(
+            widgets[0].widget,
+            AnnotationTarget::Inline {
+                page: page_id,
+                index: 0
+            }
+        );
+        assert_eq!(widgets[0].field_type.as_deref(), Some("Tx"));
+
+        let applied = update_annotation_texts(
+            &mut doc,
+            &[AnnotationTextEdit {
+                page: 1,
+                annotation: widgets[0].widget,
+                text: "Alice".to_string(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(applied.len(), 1);
+        assert!(applied[0].appearance_regenerated);
+        let dict = inline_dict(&doc, page_id, 0);
+        assert_eq!(contents_of_field(&dict, &doc, b"V").as_deref(), Some("Alice"));
+        let content = ap_content(&doc, &dict);
+        assert!(content.contains("(Alice) Tj"), "{content}");
+        assert!(matches!(page_annots(&doc, page_id)[0], Object::Dictionary(_)));
+    }
+
+    fn contents_of_field(dict: &Dictionary, doc: &Document, key: &[u8]) -> Option<String> {
+        dict.get_deref(key, doc)
+            .ok()
+            .and_then(|value| value.as_str().ok())
+            .map(decode_pdf_string)
+    }
+
+    #[test]
+    fn inline_choice_writes_value_index_and_appearance() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let page_id = doc.new_object_id();
+        let resources = helvetica_resources(&mut doc);
+        let widget = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Ch",
+            "T" => literal("Choice"),
+            "Ff" => Object::Integer(131072),
+            "Rect" => vec![72.into(), 300.into(), 300.into(), 340.into()],
+            "DA" => literal("/Helv 12 Tf 0 g"),
+            "Opt" => vec![literal("alpha"), literal("beta")],
+            "I" => vec![Object::Integer(1)],
+            "V" => literal("beta"),
+        };
+        doc.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => Object::Reference(pages_id),
+                "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+                "Resources" => Object::Dictionary(resources),
+                "Annots" => vec![Object::Dictionary(widget)],
+            }),
+        );
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let widgets = page_widgets(&doc, 1, page_id);
+        let edit = WidgetValueEdit {
+            page: 1,
+            widget: widgets[0].widget,
+            target: WidgetValueTarget::Choice {
+                values: vec![ChoiceValue {
+                    value: "gamma".to_string(),
+                    display: None,
+                }],
+                options: Vec::new(),
+            },
+        };
+        let applied = update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
+        assert_eq!(applied.len(), 1);
+        assert!(applied[0].appearance_regenerated);
+        let dict = inline_dict(&doc, page_id, 0);
+        assert_eq!(contents_of_field(&dict, &doc, b"V").as_deref(), Some("gamma"));
+        let indices = dict
+            .get(b"I")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|value| value.as_i64().ok())
+            .collect::<Vec<_>>();
+        assert_eq!(indices, vec![1]);
+        let content = ap_content(&doc, &dict);
+        assert!(content.contains("(gamma) Tj"), "{content}");
+        assert_eq!(page_annots(&doc, page_id).len(), 1);
+    }
+
+    #[test]
+    fn inline_button_writes_value_and_as_without_touching_ap() {
+        let ap = dictionary! {
+            "N" => Object::Dictionary(dictionary! {
+                "Yes" => Object::Null,
+                "Off" => Object::Null,
+            }),
+        };
+        let widget = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "FT" => "Btn",
+            "T" => literal("Check"),
+            "Rect" => vec![72.into(), 200.into(), 90.into(), 218.into()],
+            "V" => Object::Name(b"Off".to_vec().into()),
+            "AS" => Object::Name(b"Off".to_vec().into()),
+            "AP" => Object::Dictionary(ap.clone()),
+        };
+        let (mut doc, page) = page_document(vec![Object::Dictionary(widget)], None);
+        let widgets = page_widgets(&doc, 1, page);
+        let edit = WidgetValueEdit {
+            page: 1,
+            widget: widgets[0].widget,
+            target: WidgetValueTarget::ButtonState("Yes".to_string()),
+        };
+        let applied = update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
+        assert_eq!(applied.len(), 1);
+        assert!(!applied[0].appearance_regenerated);
+        let dict = inline_dict(&doc, page, 0);
+        assert_eq!(
+            dict.get(b"V").unwrap().as_name().unwrap(),
+            b"Yes".as_slice()
+        );
+        assert_eq!(
+            dict.get(b"AS").unwrap().as_name().unwrap(),
+            b"Yes".as_slice()
+        );
+        assert_eq!(
+            dict.get(b"AP").unwrap().as_dict().unwrap(),
+            &ap,
+            "/AP is not rebuilt for a button"
+        );
+    }
+
+    #[test]
+    fn mixed_array_edits_both_kinds_in_place() {
+        let indirect_id: ObjectId = (120, 0);
+        let free_text = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "FreeText",
+            "Rect" => vec![72.into(), 600.into(), 300.into(), 660.into()],
+            "Contents" => literal("first"),
+            "DA" => literal("/Helv 9 Tf"),
+        };
+        let indirect = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Text",
+            "Rect" => vec![10.into(), 10.into(), 20.into(), 20.into()],
+            "Contents" => literal("second"),
+        };
+        let (mut doc, page) = page_document(
+            vec![
+                Object::Reference(indirect_id),
+                Object::Dictionary(free_text),
+            ],
+            None,
+        );
+        doc.objects
+            .insert(indirect_id, Object::Dictionary(indirect));
+        let found = page_annotations(&doc, 1, page);
+        assert_eq!(found.len(), 2);
+        let applied = update_annotation_texts(
+            &mut doc,
+            &[
+                AnnotationTextEdit {
+                    page: 1,
+                    annotation: found[0].object,
+                    text: "premier".to_string(),
+                },
+                AnnotationTextEdit {
+                    page: 1,
+                    annotation: found[1].object,
+                    text: "deuxieme".to_string(),
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(applied.len(), 2);
+        let annots = page_annots(&doc, page);
+        assert_eq!(annots.len(), 2);
+        assert_eq!(annots[0], Object::Reference(indirect_id));
+        assert!(matches!(annots[1], Object::Dictionary(_)));
+        let indirect_dict = doc.get_dictionary(indirect_id).unwrap().clone();
+        assert_eq!(
+            contents_of(&indirect_dict, &doc).as_deref(),
+            Some("premier")
+        );
+        let inline = inline_dict(&doc, page, 1);
+        assert_eq!(contents_of(&inline, &doc).as_deref(), Some("deuxieme"));
+    }
+
+    #[test]
+    fn empty_inline_edits_are_a_no_op() {
+        let text = dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Text",
+            "Rect" => vec![10.into(), 20.into(), 30.into(), 40.into()],
+            "Contents" => literal("note"),
+        };
+        let (mut doc, page) = page_document(vec![Object::Dictionary(text)], None);
+        let before = page_annots(&doc, page);
+        let applied = update_annotation_texts(&mut doc, &[]).unwrap();
+        assert!(applied.is_empty());
+        assert_eq!(page_annots(&doc, page), before);
     }
 }
