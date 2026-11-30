@@ -15,7 +15,7 @@ use torcular_content::xfa_marks::{border_ops, is_special_ui};
 use torcular_content::{xfa_substitute_face, FontSearch, SubstituteFont};
 use torcular_syntax::lopdf::{dictionary, Dictionary, ObjectId, Stream};
 use torcular_syntax::{Document, Object, PdfFile};
-use torcular_xfa::layout::{self, XfaItemKind, XfaTextRun, ASCENT_FACTOR};
+use torcular_xfa::layout::{XfaItemKind, XfaTextRun, ASCENT_FACTOR};
 use torcular_xfa::XfaForm;
 
 use crate::translate::insert_page_after;
@@ -60,12 +60,9 @@ pub fn write_xfa_pages(
     let mut document = input
         .document()
         .map_err(|error| WriteError::Parse(error.to_string()))?;
-    let form = XfaForm::from_document(&document)
+    let _form = XfaForm::from_document(&document)
         .map_err(|error| WriteError::Edit(error.to_string()))?
         .ok_or(WriteError::NotImplemented("XFA template packet"))?;
-    let page_count = layout::page_count(&form)
-        .map_err(|error| WriteError::Edit(error.to_string()))?
-        .max(1);
 
     let pages = document.get_pages();
     if pages.len() != 1 {
@@ -78,28 +75,26 @@ pub fn write_xfa_pages(
     guard_page_tree(&document, first_page_id)?;
     guard_page_geometry(&document, first_page_id)?;
 
-    // Lay every logical page out before the page tree is edited: the
-    // placeholder test reads the original content stream.
-    let mut layouts = Vec::with_capacity(page_count as usize);
-    for page_number in 1..=page_count {
-        let page = torcular_content::layout_xfa_page_items(
-            &document,
-            first_page_id,
-            page_number,
-            page_count,
-            search,
-            false,
-            true,
-        )
-        .ok_or_else(|| {
-            WriteError::Edit(format!("XFA page {page_number}: layout is not available"))
-        })?;
+    // Lay every page out before the page tree is edited: the placeholder
+    // test reads the original content stream.  The layout paginates the body
+    // flow across the template's page areas (and past them when it overflows).
+    let layouts = torcular_content::layout_xfa_pages(
+        &document,
+        first_page_id,
+        search,
+        false,
+        true,
+    )
+    .ok_or_else(|| WriteError::Edit("XFA layout is not available".to_string()))?;
+    if layouts.is_empty() {
+        return Err(WriteError::Edit("XFA layout produced no pages".to_string()));
+    }
+    for page in &layouts {
         if (page.width - media_w).abs() > 0.01 || (page.height - media_h).abs() > 0.01 {
             return Err(WriteError::NotImplemented(
                 "XFA page medium differs from the PDF MediaBox",
             ));
         }
-        layouts.push(page);
     }
 
     let original = (options.mode == WriteMode::Incremental).then(|| document.clone());
@@ -648,6 +643,49 @@ mod tests {
         assert_eq!(font.get(b"Subtype").unwrap().as_name().unwrap(), b"Type0");
         assert!(font.has(b"ToUnicode"));
         assert!(font.get(b"DescendantFonts").is_ok());
+    }
+
+    /// Ten 20pt draws in a 100pt content area: five per page, no split.
+    fn paginated_template() -> String {
+        let draws: String = (1..=10)
+            .map(|index| {
+                format!(
+                    r#"<draw name="L{index}" w="300pt" h="20pt"><font typeface="Helvetica" size="10pt"/><value><text>Line {index}</text></value></draw>"#
+                )
+            })
+            .collect();
+        format!(
+            r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="form1" layout="tb">
+        <pageSet>
+          <pageArea name="Page1">
+            <contentArea x="0.25in" y="0.25in" w="576pt" h="100pt"/>
+            <medium short="612pt" long="792pt"/>
+          </pageArea>
+        </pageSet>
+        <subform w="576pt" h="100pt">{draws}</subform>
+      </subform>
+    </template>"#
+        )
+    }
+
+    #[test]
+    fn body_overflow_writes_a_second_page_with_extractable_text() {
+        let template = paginated_template();
+        let input = build(&template, 1, 0);
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert_eq!(report.pages, 2, "warnings: {:?}", report.warnings);
+        let document = output.document().expect("parse output");
+        assert_eq!(document.get_pages().len(), 2);
+        let search = FontSearch::bundled();
+        assert_eq!(
+            page_text(&document, 1, &search),
+            "Line 1 Line 2 Line 3 Line 4 Line 5"
+        );
+        assert_eq!(
+            page_text(&document, 2, &search),
+            "Line 6 Line 7 Line 8 Line 9 Line 10"
+        );
     }
 
     #[test]
