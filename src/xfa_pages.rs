@@ -162,11 +162,20 @@ pub fn write_xfa_pages(
     ))
 }
 
+/// One tab-separated piece of a text run: its dx from the run origin plus the
+/// face gids and text for that piece.
+struct TextSegment {
+    dx: f64,
+    old_gids: Vec<u16>,
+    text: String,
+}
+
 /// Notes how one text run becomes a show operator, or why it was skipped.
 struct TextPlan {
     font_key: (String, bool, bool),
     face: Arc<SubstituteFont>,
-    old_gids: Vec<u16>,
+    /// One segment for a tab-free line; one per piece around a tab otherwise.
+    segments: Vec<TextSegment>,
     size: f64,
     x: f64,
     baseline: f64,
@@ -218,7 +227,7 @@ fn write_page(
                         texts
                             .entry(plan.font_key.clone())
                             .or_default()
-                            .push(run.text.clone());
+                            .push(plan.segments.iter().map(|s| s.text.as_str()).collect());
                         plans.push(ItemPlan::Text(plan));
                     }
                     Err(message) => {
@@ -282,16 +291,28 @@ fn write_page(
                 let Some(font) = fonts.get(&plan.font_key) else {
                     continue;
                 };
-                let mut gids = Vec::with_capacity(plan.old_gids.len());
+                // Each tab-separated segment is shown separately, positioned
+                // with its own Tm so a tab lands exactly on the layout's stop.
+                let mut shows: Vec<(f64, String)> = Vec::with_capacity(plan.segments.len());
                 let mut covered = true;
-                for old_gid in &plan.old_gids {
-                    match font.remapper.get(*old_gid) {
-                        Some(gid) => gids.push(gid),
-                        None => {
-                            covered = false;
-                            break;
+                for segment in &plan.segments {
+                    let mut gids = Vec::with_capacity(segment.old_gids.len());
+                    for old_gid in &segment.old_gids {
+                        match font.remapper.get(*old_gid) {
+                            Some(gid) => gids.push(gid),
+                            None => {
+                                covered = false;
+                                break;
+                            }
                         }
                     }
+                    if !covered {
+                        break;
+                    }
+                    shows.push((
+                        segment.dx,
+                        show_text(&segment.text, &gids, plan.word_spacing, plan.size),
+                    ));
                 }
                 if !covered {
                     warnings.push(format!(
@@ -300,23 +321,36 @@ fn write_page(
                     ));
                     continue;
                 }
-                let text = item
-                    .text
-                    .as_ref()
-                    .map(|run| run.text.as_str())
-                    .unwrap_or_default();
-                let show = show_text(text, &gids, plan.word_spacing, plan.size);
-                ops.push_str(&format!(
-                    "q {:.4} {:.4} {:.4} rg BT /{} {:.4} Tf 1 0 0 1 {:.4} {:.4} Tm {} ET Q\n",
+                // A run of only tabs has no visible segment (nothing to show).
+                if shows.is_empty() {
+                    continue;
+                }
+                let color = format!(
+                    "{:.4} {:.4} {:.4} rg",
                     f64::from(plan.color[0]) / 255.0,
                     f64::from(plan.color[1]) / 255.0,
-                    f64::from(plan.color[2]) / 255.0,
-                    font.resource,
-                    plan.size,
-                    plan.x,
-                    plan.baseline,
-                    show
-                ));
+                    f64::from(plan.color[2]) / 255.0
+                );
+                if shows.len() == 1 && shows[0].0 == 0.0 {
+                    // No tab: keep the original single-show byte layout.
+                    ops.push_str(&format!(
+                        "q {color} BT /{} {:.4} Tf 1 0 0 1 {:.4} {:.4} Tm {} ET Q\n",
+                        font.resource, plan.size, plan.x, plan.baseline, shows[0].1
+                    ));
+                } else {
+                    ops.push_str(&format!(
+                        "q {color} BT /{} {:.4} Tf ",
+                        font.resource, plan.size
+                    ));
+                    for (dx, show) in &shows {
+                        ops.push_str(&format!(
+                            "1 0 0 1 {:.4} {:.4} Tm {show} ",
+                            plan.x + dx,
+                            plan.baseline
+                        ));
+                    }
+                    ops.push_str("ET Q\n");
+                }
             }
             ItemPlan::Skip => {}
         }
@@ -384,17 +418,35 @@ fn plan_text(search: &FontSearch, run: &XfaTextRun) -> Result<TextPlan, String> 
         return Err(format!("fallback face {:?} has no charmap", face.family));
     };
     let charmap = font.charmap();
-    let mut old_gids = Vec::with_capacity(run.text.chars().count());
-    for ch in run.text.chars() {
-        match charmap.map(ch) {
-            Some(gid) if gid.to_u32() != 0 => old_gids.push(gid.to_u32() as u16),
-            _ => {
-                return Err(format!(
-                    "glyph {ch:?} is missing from {:?}; run skipped",
-                    face.family
-                ))
+    // A tab-separated line is emitted as one segment per piece, each at its
+    // own dx; the tab itself is never mapped to a glyph.
+    let pieces: Vec<(f64, &str)> = if run.text.contains('\t') {
+        run.tabs
+            .iter()
+            .map(|(dx, text)| (*dx, text.as_str()))
+            .collect()
+    } else {
+        vec![(0.0, run.text.as_str())]
+    };
+    let mut segments = Vec::with_capacity(pieces.len());
+    for (dx, text) in pieces {
+        let mut old_gids = Vec::with_capacity(text.chars().count());
+        for ch in text.chars() {
+            match charmap.map(ch) {
+                Some(gid) if gid.to_u32() != 0 => old_gids.push(gid.to_u32() as u16),
+                _ => {
+                    return Err(format!(
+                        "glyph {ch:?} is missing from {:?}; run skipped",
+                        face.family
+                    ))
+                }
             }
         }
+        segments.push(TextSegment {
+            dx,
+            old_gids,
+            text: text.to_string(),
+        });
     }
     // The painter's baseline formula (paint_text): a static draw run uses the
     // ascent normalised to the ascent..descent span, a field keeps the raw
@@ -410,7 +462,7 @@ fn plan_text(search: &FontSearch, run: &XfaTextRun) -> Result<TextPlan, String> 
     Ok(TextPlan {
         font_key: (run.font.family.clone(), run.font.bold, run.font.italic),
         face,
-        old_gids,
+        segments,
         size: run.font.size,
         x: run.origin_x,
         baseline: run.rect.top - ascent * run.font.size,
@@ -795,6 +847,73 @@ mod tests {
         assert!(
             (span - 200.0).abs() < 0.5,
             "written first line span {span}, painter target 200"
+        );
+    }
+
+    #[test]
+    fn tab_jump_is_written_at_the_layout_stop() {
+        // "A\tB" at 20pt: the writer positions the B segment with its own Tm
+        // 36pt past A, matching the painter's geometry.
+        let template = format!(
+            r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="form1" layout="tb">
+        <pageSet>
+          <pageArea name="Page1">
+            <contentArea x="0.25in" y="0.25in" w="576pt" h="756pt"/>
+            <medium short="612pt" long="792pt"/>
+          </pageArea>
+        </pageSet>
+        <subform w="576pt" h="756pt">
+          <draw name="Tabbed" x="0pt" y="0pt" w="300pt">
+            <font typeface="Helvetica" size="20pt"/>
+            <value><text>A{tab}B</text></value>
+          </draw>
+        </subform>
+      </subform>
+    </template>"#,
+            tab = '\t'
+        );
+        let input = build(&template, 1, 0);
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+        let document = output.document().expect("parse output");
+        let output_page = *document.get_pages().values().next().unwrap();
+        let content = String::from_utf8_lossy(&document.get_page_content(output_page)).into_owned();
+        assert_eq!(
+            content.matches("1 0 0 1").count(),
+            2,
+            "expected two Tm positions: {content}"
+        );
+
+        let info = torcular_content::document_info(&document).expect("info");
+        let info_page = &info.pages[0];
+        let mut interpreter = torcular_content::Interpreter::for_page_with_search(
+            &document,
+            info_page.object_id,
+            info_page.index,
+            info_page.page_box.clone(),
+            &FontSearch::bundled(),
+        );
+        interpreter.set_paint_glyphs(false);
+        interpreter
+            .run_page(&document, info_page.object_id)
+            .expect("run written page");
+        let (layout, _) = interpreter.finish_page();
+        const SCALE: f64 = 1_000_000.0;
+        let (mut left, mut right) = (f64::INFINITY, f64::NEG_INFINITY);
+        for index in 0..layout.glyphs.len() {
+            let Some(glyph) = layout.glyph(index) else {
+                continue;
+            };
+            let x = glyph.origin.x as f64 / SCALE;
+            left = left.min(x);
+            right = right.max(x);
+        }
+        assert!(
+            (right - left - 36.0).abs() < 0.5,
+            "written B pen at {right}, A at {left}: gap {}",
+            right - left
         );
     }
 
