@@ -1118,6 +1118,10 @@ pub struct PageWidget {
     pub read_only: bool,
     /// Annotation /F Invisible or Hidden.
     pub hidden: bool,
+    /// Raw inherited /Ff flags, for button kind (push/radio) tests.
+    pub flags: i64,
+    /// Widget /AS appearance state name, decoded (Yes, Off, ...).
+    pub state: Option<String>,
 }
 
 /// How a widget's inherited /V decoded.
@@ -1142,6 +1146,7 @@ struct WidgetFacts {
     flags: Option<i64>,
     da: Option<String>,
     hidden: bool,
+    state: Option<String>,
 }
 
 /// Returns the widgets attached to a page, in /Annots order.  Inline
@@ -1175,6 +1180,8 @@ pub fn page_widgets(document: &Document, page: u32, page_id: ObjectId) -> Vec<Pa
             name: facts.name,
             read_only: facts.flags.unwrap_or(0) & 1 != 0,
             hidden: facts.hidden,
+            flags: facts.flags.unwrap_or(0),
+            state: facts.state,
         });
     }
     found
@@ -1211,6 +1218,7 @@ fn widget_facts(document: &Document, widget: ObjectId) -> Option<WidgetFacts> {
         flags: None,
         da: None,
         hidden,
+        state: None,
     };
     let mut current = Some(widget);
     let mut depth = 0;
@@ -1264,6 +1272,13 @@ fn widget_facts(document: &Document, widget: ObjectId) -> Option<WidgetFacts> {
                 .map(decode_pdf_string)
                 .filter(|text| !text.is_empty());
         }
+        if facts.state.is_none() {
+            facts.state = dict
+                .get_deref(b"AS", document)
+                .ok()
+                .and_then(|object| object.as_name().ok())
+                .map(|name| String::from_utf8_lossy(name).into_owned());
+        }
         current = dict
             .get(b"Parent")
             .ok()
@@ -1300,6 +1315,553 @@ fn acroform_dictionary(document: &Document) -> Option<Dictionary> {
         Object::Dictionary(dict) => Some(dict.clone()),
         _ => None,
     }
+}
+
+/// One selected option of a /FT /Ch choice field.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChoiceSelection {
+    /// Zero-based index into /Opt.
+    pub index: i64,
+    /// The option's export value: a string entry, or an [export, display]
+    /// pair's first element.
+    pub export: String,
+    /// The option's display text: a string entry, or the pair's second
+    /// element (falling back to the export value).
+    pub display: String,
+}
+
+/// Reads one /Opt entry as (export, display).
+fn opt_entry(document: &Document, item: &Object) -> Option<(String, String)> {
+    let (_, item) = document.dereference(item).ok()?;
+    match item {
+        Object::String(bytes, _) => {
+            let text = decode_pdf_string(bytes);
+            Some((text.clone(), text))
+        }
+        Object::Array(values) => {
+            let get = |index: usize| -> Option<String> {
+                values
+                    .get(index)
+                    .and_then(|value| document.dereference(value).ok())
+                    .and_then(|(_, value)| value.as_str().ok())
+                    .map(decode_pdf_string)
+            };
+            let export = get(0)?;
+            let display = get(1).unwrap_or_else(|| export.clone());
+            Some((export, display))
+        }
+        _ => None,
+    }
+}
+
+/// Reads key from widget or the nearest /Parent that defines it,
+/// dereferencing a reference so the caller sees the array/dictionary itself.
+fn inherited_deref<'a>(
+    document: &'a Document,
+    widget: ObjectId,
+    key: &[u8],
+) -> Option<&'a Object> {
+    let mut current = Some(widget);
+    let mut depth = 0;
+    while let Some(id) = current {
+        if depth > 32 {
+            break;
+        }
+        depth += 1;
+        let dict = document.get_dictionary(id).ok()?;
+        if let Ok(value) = dict.get_deref(key, document) {
+            return Some(value);
+        }
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|parent| parent.as_reference().ok());
+    }
+    None
+}
+
+/// Returns the selected options of a /FT /Ch field, in /I order.  When /I is
+/// absent the selection is resolved from /V (the export value or display text
+/// of each option), matching pdfium's CPDF_FormField::GetSelectedItems.
+pub fn choice_selections(document: &Document, widget: ObjectId) -> Vec<ChoiceSelection> {
+    let options = inherited_deref(document, widget, b"Opt")
+        .and_then(|object| object.as_array().ok())
+        .map(|array| {
+            array
+                .iter()
+                .filter_map(|item| opt_entry(document, item))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if options.is_empty() {
+        return Vec::new();
+    }
+    let mut indices: Vec<i64> = inherited_deref(document, widget, b"I")
+        .and_then(|object| object.as_array().ok())
+        .map(|array| {
+            array
+                .iter()
+                .filter_map(|item| item.as_i64().ok())
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let values: Vec<String> = match inherited_deref(document, widget, b"V") {
+        Some(Object::String(bytes, _)) => vec![decode_pdf_string(bytes)],
+        Some(Object::Array(array)) => array
+            .iter()
+            .filter_map(|item| document.dereference(item).ok())
+            .filter_map(|(_, item)| item.as_str().ok().map(decode_pdf_string))
+            .collect(),
+        _ => Vec::new(),
+    };
+    if indices.is_empty() {
+        for value in &values {
+            if let Some(index) = options
+                .iter()
+                .position(|(export, display)| export == value || display == value)
+            {
+                indices.push(index as i64);
+            }
+        }
+    }
+    indices.retain(|index| *index >= 0 && (*index as usize) < options.len());
+    indices
+        .into_iter()
+        .map(|index| {
+            let (export, display) = options[index as usize].clone();
+            ChoiceSelection {
+                index,
+                export,
+                display,
+            }
+        })
+        .collect()
+}
+
+/// How one widget's value should be rewritten.
+#[derive(Clone, Debug, PartialEq)]
+pub enum WidgetValueTarget {
+    /// Replacement /V values for a /FT /Ch field: one entry per selected
+    /// option, in /I order.  A single-element list writes a string; a
+    /// multi-select keeps an array.
+    Choice(Vec<String>),
+    /// Check/radio state: Off or an on-state name that exists in /AP /N.
+    ButtonState(String),
+}
+
+/// One choice or button write-back edit.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WidgetValueEdit {
+    /// 1-based page number (validation and reporting only).
+    pub page: u32,
+    /// Widget annotation object id.
+    pub widget: ObjectId,
+    pub target: WidgetValueTarget,
+}
+
+/// Why a choice/button edit did not apply before the document was touched.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WidgetValueSkip {
+    /// Stable machine reason: not_a_widget, not_a_field, not_choice_field,
+    /// not_button_field, read_only, hidden, no_rect, empty_value,
+    /// value_count, push_button, unmatched_state, missing_font,
+    /// font_coverage or layout.
+    pub reason: &'static str,
+    /// Extra context, e.g. the /FT value, /DA font name or state name.
+    pub detail: Option<String>,
+    /// Characters the /DA face cannot encode (font_coverage only).
+    pub missing_glyphs: Vec<char>,
+}
+
+fn widget_value_skip(reason: &'static str) -> WidgetValueSkip {
+    WidgetValueSkip {
+        reason,
+        detail: None,
+        missing_glyphs: Vec::new(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AppliedWidgetValue {
+    pub page: u32,
+    pub widget: ObjectId,
+    /// The widget's /FT (Ch or Btn).
+    pub field_type: String,
+    /// True when /AP /N was regenerated (choice only).
+    pub appearance_regenerated: bool,
+}
+
+struct ChoicePlan {
+    widget: ObjectId,
+    value_owner: ObjectId,
+    values: Vec<String>,
+    selected: Vec<i64>,
+    multi: bool,
+    font_name: String,
+    font_id: ObjectId,
+    content: Vec<u8>,
+    bbox: [f64; 4],
+    opacity: f64,
+    blend: Vec<u8>,
+}
+
+fn widget_opacity_blend(document: &Document, widget: ObjectId) -> (f64, Vec<u8>) {
+    let dict = document.get_dictionary(widget).ok();
+    let opacity = dict
+        .as_ref()
+        .and_then(|dict| dict.get(b"CA").ok())
+        .and_then(|object| object.as_float().ok())
+        .map(f64::from)
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0);
+    let blend = dict
+        .as_ref()
+        .and_then(|dict| dict.get(b"BM").ok())
+        .and_then(|object| object.as_name().ok())
+        .map(|name| name.to_vec())
+        .unwrap_or_else(|| b"Normal".to_vec());
+    (opacity, blend)
+}
+
+fn plan_choice(
+    document: &mut Document,
+    widget: ObjectId,
+    values: &[String],
+    search: &FontSearch,
+) -> Result<ChoicePlan, WidgetValueSkip> {
+    let Some(facts) = widget_facts(document, widget) else {
+        return Err(widget_value_skip("not_a_widget"));
+    };
+    let Some(field) = facts.field else {
+        return Err(widget_value_skip("not_a_field"));
+    };
+    match facts.field_type.as_deref() {
+        Some("Ch") => {}
+        other => {
+            let mut skip = widget_value_skip("not_choice_field");
+            skip.detail = other.map(str::to_string);
+            return Err(skip);
+        }
+    }
+    if facts.flags.unwrap_or(0) & 1 != 0 {
+        return Err(widget_value_skip("read_only"));
+    }
+    if facts.hidden {
+        return Err(widget_value_skip("hidden"));
+    }
+    let Some(rect) = facts.rect else {
+        return Err(widget_value_skip("no_rect"));
+    };
+    if rect[2] <= rect[0] || rect[3] <= rect[1] {
+        return Err(widget_value_skip("no_rect"));
+    }
+    let selections = choice_selections(document, widget);
+    if selections.is_empty() {
+        return Err(widget_value_skip("empty_value"));
+    }
+    if values.len() != selections.len() {
+        let mut skip = widget_value_skip("value_count");
+        skip.detail = Some(format!(
+            "{} value(s) for {} selected option(s)",
+            values.len(),
+            selections.len()
+        ));
+        return Err(skip);
+    }
+    // The written /V is an array when the field is multi-select: originally
+    // an array, or more than one option selected.
+    let multi = matches!(inherited_deref(document, widget, b"V"), Some(Object::Array(_)))
+        || selections.len() > 1;
+    let selected: Vec<i64> = selections.iter().map(|selection| selection.index).collect();
+    let widget_dict = document
+        .get_dictionary(widget)
+        .map_err(|_| widget_value_skip("not_a_widget"))?
+        .clone();
+    // The renderer reads /Opt, /I and /TI from the widget dictionary; copy an
+    // inherited /Opt down so a regenerated appearance sees the same options,
+    // and pin /I to the selection we validated.
+    let mut render_dict = widget_dict.clone();
+    if render_dict.get(b"Opt").is_err() {
+        if let Some(opt) = inherited_deref(document, widget, b"Opt") {
+            render_dict.set("Opt", opt.clone());
+        }
+    }
+    render_dict.set(
+        "I",
+        Object::Array(selected.iter().map(|index| Object::Integer(*index)).collect()),
+    );
+    let acroform = acroform_dictionary(document);
+    let da_text = facts
+        .da
+        .or_else(|| {
+            acroform
+                .as_ref()
+                .and_then(|acroform| acroform.get_deref(b"DA", document).ok())
+                .and_then(|object| object.as_str().ok())
+                .map(decode_pdf_string)
+        })
+        .unwrap_or_else(|| "/Helv 0 Tf 0 0 0 rg".to_string());
+    let style = parse_default_appearance(&da_text);
+    let font_name = style.font.unwrap_or_else(|| "Helv".to_string());
+    let Some(font_id) = crate::formfill::da_font_resource(document, field, widget, &font_name)
+    else {
+        let mut skip = widget_value_skip("missing_font");
+        skip.detail = Some(font_name);
+        return Err(skip);
+    };
+    let Ok(font_dict) = document.get_dictionary(font_id).cloned() else {
+        let mut skip = widget_value_skip("missing_font");
+        skip.detail = Some(font_name);
+        return Err(skip);
+    };
+    let font = Font::from_dict_with_search(document, &font_dict, search);
+    let display_value = values.first().cloned().unwrap_or_default();
+    let generated = generate_text_field_appearance(
+        document,
+        &render_dict,
+        rect,
+        &display_value,
+        &font,
+        acroform.as_ref(),
+    )
+    .ok_or_else(|| widget_value_skip("layout"))?;
+    if !generated.missing_glyphs.is_empty() {
+        return Err(WidgetValueSkip {
+            reason: "font_coverage",
+            detail: Some(font_name),
+            missing_glyphs: generated.missing_glyphs,
+        });
+    }
+    let (opacity, blend) = widget_opacity_blend(document, widget);
+    Ok(ChoicePlan {
+        widget,
+        value_owner: facts.value_owner.unwrap_or(field),
+        values: values.to_vec(),
+        selected,
+        multi,
+        font_name,
+        font_id,
+        content: generated.content,
+        bbox: generated.bbox,
+        opacity,
+        blend,
+    })
+}
+
+fn apply_choice(document: &mut Document, plan: ChoicePlan) -> Result<(), WriteError> {
+    let value = if plan.multi {
+        Object::Array(plan.values.iter().map(|value| pdf_text_string(value)).collect())
+    } else {
+        pdf_text_string(plan.values.first().map(String::as_str).unwrap_or(""))
+    };
+    document
+        .get_dictionary_mut(plan.value_owner)
+        .map_err(|error| WriteError::Edit(format!("choice field {:?}: {error}", plan.value_owner)))?
+        .set("V", value);
+    let mut font_map = Dictionary::default();
+    font_map.set(plan.font_name.clone(), Object::Reference(plan.font_id));
+    let mut extgstates = Dictionary::default();
+    extgstates.set(
+        "GS",
+        Object::Dictionary(dictionary! {
+            "Type" => Object::Name(b"ExtGState".to_vec().into()),
+            "CA" => plan.opacity,
+            "ca" => plan.opacity,
+            "BM" => Object::Name(plan.blend.clone().into()),
+        }),
+    );
+    let mut resources = Dictionary::default();
+    resources.set("Font", Object::Dictionary(font_map));
+    resources.set("ExtGState", Object::Dictionary(extgstates));
+    let appearance_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => Object::Name(b"XObject".to_vec().into()),
+            "Subtype" => Object::Name(b"Form".to_vec().into()),
+            "FormType" => Object::Integer(1),
+            "BBox" => plan.bbox.iter().map(|value| (*value).into()).collect::<Vec<Object>>(),
+            "Resources" => Object::Dictionary(resources),
+        },
+        plan.content,
+    ));
+    let mut widget = document
+        .get_dictionary(plan.widget)
+        .map_err(|error| WriteError::Edit(format!("widget {:?}: {error}", plan.widget)))?
+        .clone();
+    let mut appearance = widget
+        .get_deref(b"AP", document)
+        .ok()
+        .and_then(|object| object.as_dict().ok())
+        .cloned()
+        .unwrap_or_default();
+    appearance.set("N", Object::Reference(appearance_id));
+    widget.set("AP", Object::Dictionary(appearance));
+    widget.set(
+        "I",
+        Object::Array(plan.selected.iter().map(|index| Object::Integer(*index)).collect()),
+    );
+    *document
+        .get_dictionary_mut(plan.widget)
+        .map_err(|error| WriteError::Edit(format!("widget {:?}: {error}", plan.widget)))? = widget;
+    Ok(())
+}
+
+struct ButtonPlan {
+    widget: ObjectId,
+    value_owner: ObjectId,
+    state: String,
+}
+
+/// On-state names a widget's /AP /N dictionary defines (Off excluded).
+fn button_on_states(document: &Document, widget: ObjectId) -> Vec<String> {
+    let Some(dict) = document.get_dictionary(widget).ok() else {
+        return Vec::new();
+    };
+    let Ok(ap) = dict.get_deref(b"AP", document).and_then(Object::as_dict) else {
+        return Vec::new();
+    };
+    let Ok(normal) = ap.get_deref(b"N", document).and_then(Object::as_dict) else {
+        return Vec::new();
+    };
+    normal
+        .iter()
+        .filter_map(|(name, _)| {
+            let name = String::from_utf8_lossy(name).into_owned();
+            (name != "Off").then_some(name)
+        })
+        .collect()
+}
+
+fn plan_button(
+    document: &Document,
+    widget: ObjectId,
+    state: &str,
+) -> Result<ButtonPlan, WidgetValueSkip> {
+    let Some(facts) = widget_facts(document, widget) else {
+        return Err(widget_value_skip("not_a_widget"));
+    };
+    let Some(field) = facts.field else {
+        return Err(widget_value_skip("not_a_field"));
+    };
+    match facts.field_type.as_deref() {
+        Some("Btn") => {}
+        other => {
+            let mut skip = widget_value_skip("not_button_field");
+            skip.detail = other.map(str::to_string);
+            return Err(skip);
+        }
+    }
+    // /Ff bit 17 is Pushbutton: push buttons are never value targets.
+    if facts.flags.unwrap_or(0) & 65536 != 0 {
+        return Err(widget_value_skip("push_button"));
+    }
+    if facts.flags.unwrap_or(0) & 1 != 0 {
+        return Err(widget_value_skip("read_only"));
+    }
+    if facts.hidden {
+        return Err(widget_value_skip("hidden"));
+    }
+    if state != "Off" && !button_on_states(document, widget).iter().any(|name| name == state) {
+        let mut skip = widget_value_skip("unmatched_state");
+        skip.detail = Some(state.to_string());
+        return Err(skip);
+    }
+    Ok(ButtonPlan {
+        widget,
+        value_owner: facts.value_owner.unwrap_or(field),
+        state: state.to_string(),
+    })
+}
+
+fn apply_button(document: &mut Document, plan: ButtonPlan) -> Result<(), WriteError> {
+    let name = Object::Name(plan.state.clone().into_bytes().into());
+    document
+        .get_dictionary_mut(plan.value_owner)
+        .map_err(|error| WriteError::Edit(format!("button field {:?}: {error}", plan.value_owner)))?
+        .set("V", name.clone());
+    document
+        .get_dictionary_mut(plan.widget)
+        .map_err(|error| WriteError::Edit(format!("widget {:?}: {error}", plan.widget)))?
+        .set("AS", name);
+    Ok(())
+}
+
+/// Checks that a choice/button edit can apply, without writing anything.
+pub fn preflight_widget_value(
+    document: &mut Document,
+    edit: &WidgetValueEdit,
+    search: &FontSearch,
+) -> Result<(), WidgetValueSkip> {
+    match &edit.target {
+        WidgetValueTarget::Choice(values) => {
+            plan_choice(document, edit.widget, values, search).map(|_| ())
+        }
+        WidgetValueTarget::ButtonState(state) => {
+            plan_button(document, edit.widget, state).map(|_| ())
+        }
+    }
+}
+
+/// Applies choice and check/radio edits.
+///
+/// A choice field gets a new /V (string or array), its /I selection kept, and
+/// a regenerated /AP /N from the renderer's own /Ch layout.  A check/radio
+/// gets /V and /AS set to the requested state; its stored appearance streams
+/// are left untouched.  Push buttons and edits whose preflight reasons fail
+/// are skipped.
+pub fn update_widget_values(
+    document: &mut Document,
+    edits: &[WidgetValueEdit],
+    search: &FontSearch,
+) -> Result<Vec<AppliedWidgetValue>, WriteError> {
+    let mut applied = Vec::new();
+    for edit in edits {
+        match &edit.target {
+            WidgetValueTarget::Choice(values) => {
+                let Ok(plan) = plan_choice(document, edit.widget, values, search) else {
+                    continue;
+                };
+                apply_choice(document, plan)?;
+                applied.push(AppliedWidgetValue {
+                    page: edit.page,
+                    widget: edit.widget,
+                    field_type: "Ch".to_string(),
+                    appearance_regenerated: true,
+                });
+            }
+            WidgetValueTarget::ButtonState(state) => {
+                let Ok(plan) = plan_button(document, edit.widget, state) else {
+                    continue;
+                };
+                apply_button(document, plan)?;
+                applied.push(AppliedWidgetValue {
+                    page: edit.page,
+                    widget: edit.widget,
+                    field_type: "Btn".to_string(),
+                    appearance_regenerated: false,
+                });
+            }
+        }
+    }
+    Ok(applied)
+}
+
+/// Applies choice/button edits and serialises the result with the same
+/// mode/signature rules as the other write paths.
+pub fn write_with_widget_values(
+    input: &PdfFile,
+    edits: &[WidgetValueEdit],
+    search: &FontSearch,
+    mode: crate::WriteMode,
+) -> Result<Vec<u8>, WriteError> {
+    if input.version.is_none() {
+        return Err(WriteError::NotPdf);
+    }
+    let mut document = input
+        .document()
+        .map_err(|error| WriteError::Parse(error.to_string()))?;
+    let original = (mode == crate::WriteMode::Incremental).then(|| document.clone());
+    update_widget_values(&mut document, edits, search)?;
+    crate::save_edited(input, original, document)
 }
 
 /// Why a text widget cannot be edited: the field is not a writable text
@@ -2344,6 +2906,251 @@ mod widget_tests {
         update_annotation_texts(&mut doc, &[]).unwrap();
         assert_eq!(doc.objects.len(), before, "no edits add no objects");
         assert!(doc.get_dictionary(field).unwrap().get(b"V").is_err());
+        assert!(doc.get_dictionary(widget).unwrap().get(b"AP").is_err());
+    }
+
+    fn integer_array(values: &[i64]) -> Object {
+        Object::Array(values.iter().map(|value| Object::Integer(*value)).collect())
+    }
+
+    fn array_ints(doc: &Document, id: ObjectId, key: &[u8]) -> Option<Vec<i64>> {
+        doc.get_dictionary(id)
+            .ok()?
+            .get_deref(key, doc)
+            .ok()?
+            .as_array()
+            .ok()
+            .map(|array| array.iter().filter_map(|item| item.as_i64().ok()).collect())
+    }
+
+    fn array_texts(doc: &Document, id: ObjectId, key: &[u8]) -> Option<Vec<String>> {
+        doc.get_dictionary(id)
+            .ok()?
+            .get_deref(key, doc)
+            .ok()?
+            .as_array()
+            .ok()
+            .map(|array| {
+                array
+                    .iter()
+                    .filter_map(|item| item.as_str().ok().map(decode_pdf_string))
+                    .collect()
+            })
+    }
+
+    fn name_of(doc: &Document, id: ObjectId, key: &[u8]) -> Option<String> {
+        doc.get_dictionary(id)
+            .ok()?
+            .get_deref(key, doc)
+            .ok()?
+            .as_name()
+            .ok()
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+    }
+
+    fn choice_document(
+        opt: Object,
+        value: Object,
+        index: Object,
+        flags: i64,
+    ) -> (Document, ObjectId, ObjectId) {
+        let (mut doc, _, field, widget) = base_document("/Helv 12 Tf 0 g");
+        set(&mut doc, field, "FT", Object::Name(b"Ch".to_vec().into()));
+        set(&mut doc, field, "Ff", Object::Integer(flags));
+        set(&mut doc, widget, "Opt", opt);
+        set(&mut doc, widget, "V", value);
+        set(&mut doc, widget, "I", index);
+        (doc, field, widget)
+    }
+
+    fn button_document(flags: i64, states: &[&str]) -> (Document, ObjectId, ObjectId) {
+        let (mut doc, _, field, widget) = base_document("/ZaDb 0 Tf 0 g");
+        set(&mut doc, field, "FT", Object::Name(b"Btn".to_vec().into()));
+        set(&mut doc, field, "Ff", Object::Integer(flags));
+        let mut normal = Dictionary::default();
+        for state in states {
+            let id = doc.add_object(Stream::new(Dictionary::default(), Vec::new()));
+            normal.set(state.as_bytes().to_vec(), Object::Reference(id));
+        }
+        set(
+            &mut doc,
+            widget,
+            "AP",
+            Object::Dictionary(dictionary! { "N" => Object::Dictionary(normal) }),
+        );
+        set(&mut doc, widget, "AS", Object::Name(b"Off".to_vec().into()));
+        (doc, field, widget)
+    }
+
+    #[test]
+    fn choice_option_string_is_written_with_its_index_and_appearance() {
+        let (mut doc, _field, widget) = choice_document(
+            Object::Array(vec![literal("alpha"), literal("beta")]),
+            literal("beta"),
+            integer_array(&[1]),
+            131072,
+        );
+        let selections = choice_selections(&doc, widget);
+        assert_eq!(selections.len(), 1);
+        assert_eq!(selections[0].index, 1);
+        assert_eq!(selections[0].display, "beta");
+
+        let edit = WidgetValueEdit {
+            page: 1,
+            widget,
+            target: WidgetValueTarget::Choice(vec!["gamma".to_string()]),
+        };
+        let applied = update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
+        assert_eq!(applied.len(), 1);
+        assert!(applied[0].appearance_regenerated);
+        assert_eq!(text_of(&doc, widget, b"V").as_deref(), Some("gamma"));
+        assert_eq!(array_ints(&doc, widget, b"I"), Some(vec![1]));
+        let content = appearance_content(&doc, widget);
+        assert!(content.contains("(gamma) Tj"), "{content}");
+    }
+
+    #[test]
+    fn choice_option_pair_uses_the_display_text() {
+        let pair = |export: &str, display: &str| {
+            Object::Array(vec![literal(export), literal(display)])
+        };
+        let (doc, _, widget) = choice_document(
+            Object::Array(vec![pair("e1", "Alpha"), pair("e2", "Beta")]),
+            literal("e2"),
+            integer_array(&[1]),
+            0,
+        );
+        let selections = choice_selections(&doc, widget);
+        assert_eq!(selections.len(), 1);
+        assert_eq!(selections[0].export, "e2");
+        assert_eq!(selections[0].display, "Beta");
+    }
+
+    #[test]
+    fn multi_select_keeps_an_array_and_the_index_list() {
+        let (mut doc, _field, widget) = choice_document(
+            Object::Array(vec![literal("a"), literal("b"), literal("c")]),
+            Object::Array(vec![literal("a"), literal("c")]),
+            integer_array(&[0, 2]),
+            2097152,
+        );
+        let selections = choice_selections(&doc, widget);
+        assert_eq!(
+            selections.iter().map(|s| s.display.as_str()).collect::<Vec<_>>(),
+            vec!["a", "c"]
+        );
+        let edit = WidgetValueEdit {
+            page: 1,
+            widget,
+            target: WidgetValueTarget::Choice(vec!["A".to_string(), "C".to_string()]),
+        };
+        update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
+        assert_eq!(
+            array_texts(&doc, widget, b"V"),
+            Some(vec!["A".to_string(), "C".to_string()])
+        );
+        assert_eq!(array_ints(&doc, widget, b"I"), Some(vec![0, 2]));
+    }
+
+    #[test]
+    fn list_box_appearance_highlights_the_selected_row() {
+        let (mut doc, _, widget) = choice_document(
+            Object::Array(vec![literal("one"), literal("two"), literal("three")]),
+            literal("two"),
+            integer_array(&[1]),
+            0,
+        );
+        let edit = WidgetValueEdit {
+            page: 1,
+            widget,
+            target: WidgetValueTarget::Choice(vec!["deux".to_string()]),
+        };
+        update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
+        let content = appearance_content(&doc, widget);
+        // The dark blue selection bar and the option rows come from the same
+        // /Ch layout the renderer uses.
+        assert!(content.contains("0.2 0.443"), "{content}");
+        assert!(content.contains("(one) Tj"), "{content}");
+    }
+
+    #[test]
+    fn selection_falls_back_to_value_when_index_is_missing() {
+        let (doc, _, widget) = choice_document(
+            Object::Array(vec![literal("one"), literal("two")]),
+            literal("two"),
+            Object::Array(Vec::new()),
+            0,
+        );
+        let selections = choice_selections(&doc, widget);
+        assert_eq!(selections.len(), 1);
+        assert_eq!(selections[0].index, 1);
+        assert_eq!(selections[0].display, "two");
+    }
+
+    #[test]
+    fn check_box_state_writes_value_and_as_without_touching_ap() {
+        let (mut doc, field, widget) = button_document(0, &["Yes"]);
+        let before = doc.get_dictionary(widget).unwrap().get(b"AP").unwrap().clone();
+        let edit = WidgetValueEdit {
+            page: 1,
+            widget,
+            target: WidgetValueTarget::ButtonState("Yes".to_string()),
+        };
+        let applied = update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
+        assert_eq!(applied.len(), 1);
+        assert!(!applied[0].appearance_regenerated);
+        assert_eq!(name_of(&doc, field, b"V").as_deref(), Some("Yes"));
+        assert_eq!(name_of(&doc, widget, b"AS").as_deref(), Some("Yes"));
+        assert_eq!(doc.get_dictionary(widget).unwrap().get(b"AP").unwrap(), &before);
+    }
+
+    #[test]
+    fn off_state_clears_the_selection() {
+        let (mut doc, field, widget) = button_document(0, &["Yes"]);
+        set(&mut doc, widget, "AS", Object::Name(b"Yes".to_vec().into()));
+        let edit = WidgetValueEdit {
+            page: 1,
+            widget,
+            target: WidgetValueTarget::ButtonState("Off".to_string()),
+        };
+        update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
+        assert_eq!(name_of(&doc, field, b"V").as_deref(), Some("Off"));
+        assert_eq!(name_of(&doc, widget, b"AS").as_deref(), Some("Off"));
+    }
+
+    #[test]
+    fn push_button_and_unknown_state_are_skipped() {
+        let (mut doc, _, widget) = button_document(65536, &["Yes"]);
+        let edit = WidgetValueEdit {
+            page: 1,
+            widget,
+            target: WidgetValueTarget::ButtonState("Yes".to_string()),
+        };
+        let problem = preflight_widget_value(&mut doc, &edit, &FontSearch::default()).unwrap_err();
+        assert_eq!(problem.reason, "push_button");
+
+        let (mut doc, _, widget) = button_document(0, &["Yes"]);
+        let edit = WidgetValueEdit {
+            page: 1,
+            widget,
+            target: WidgetValueTarget::ButtonState("Nope".to_string()),
+        };
+        let problem = preflight_widget_value(&mut doc, &edit, &FontSearch::default()).unwrap_err();
+        assert_eq!(problem.reason, "unmatched_state");
+        assert_eq!(problem.detail.as_deref(), Some("Nope"));
+    }
+
+    #[test]
+    fn no_widget_value_edits_add_no_objects() {
+        let (mut doc, _, widget) = choice_document(
+            Object::Array(vec![literal("alpha")]),
+            literal("alpha"),
+            integer_array(&[0]),
+            131072,
+        );
+        let before = doc.objects.len();
+        update_widget_values(&mut doc, &[], &FontSearch::default()).unwrap();
+        assert_eq!(doc.objects.len(), before, "no edits add no objects");
         assert!(doc.get_dictionary(widget).unwrap().get(b"AP").is_err());
     }
 }
