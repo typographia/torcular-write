@@ -29,6 +29,10 @@ pub struct XfaWriteOptions {
     /// Keep the `/AcroForm /XFA` packet (flattening is the default: an XFA
     /// viewer may otherwise re-layout the page tree this writer built).
     pub keep_xfa: bool,
+    /// Wrap static text that declares an explicit h (see
+    /// [torcular_xfa::layout]).  Off by default so the written page keeps
+    /// the checked-in layout geometry.
+    pub wrap_fixed: bool,
 }
 
 impl Default for XfaWriteOptions {
@@ -36,6 +40,7 @@ impl Default for XfaWriteOptions {
         Self {
             mode: WriteMode::Incremental,
             keep_xfa: false,
+            wrap_fixed: false,
         }
     }
 }
@@ -79,7 +84,14 @@ pub fn write_xfa_pages(
     // Lay every page out before the page tree is edited: the placeholder
     // test reads the original content stream.  The layout paginates the body
     // flow across the template's page areas (and past them when it overflows).
-    let layouts = torcular_content::layout_xfa_pages(&document, first_page_id, search, false, true)
+    let layouts = torcular_content::layout_xfa_pages(
+        &document,
+        first_page_id,
+        search,
+        false,
+        true,
+        options.wrap_fixed,
+    )
         .ok_or_else(|| WriteError::Edit("XFA layout is not available".to_string()))?;
     if layouts.is_empty() {
         return Err(WriteError::Edit("XFA layout produced no pages".to_string()));
@@ -721,6 +733,7 @@ mod tests {
             &FontSearch::bundled(),
             false,
             true,
+            false,
         )
         .expect("layout");
         let page = &pages[0];
