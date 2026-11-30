@@ -3,15 +3,16 @@
 //! The dynamic-XFA corpus ships a single PDF page whose content stream only
 //! prints "Please wait...".  This module turns the template's N logical pages
 //! into N real PDF pages: it replays the layout IR as vector text (subset
-//! fonts, one per XFA typeface/style) and rectangle/border marks.  Barcodes,
-//! images and the special UI marks the painter draws itself are skipped with
-//! a warning in this slice.
+//! fonts, one per XFA typeface/style), rectangle/border marks, the special UI
+//! marks and QR/PDF417 barcodes.  Those marks share their operators with the
+//! painter (crate::xfa_marks) so both produce the same page.  Images are still
+//! skipped with a warning: they need an Image XObject/compression path.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use skrifa::MetadataProvider;
-use torcular_content::xfa_marks::{border_ops, is_special_ui};
+use torcular_content::xfa_marks::{barcode_ops, border_ops, special_ui_ops};
 use torcular_content::{xfa_substitute_face, FontSearch, SubstituteFont};
 use torcular_syntax::lopdf::{dictionary, Dictionary, ObjectId, Stream};
 use torcular_syntax::{Document, Object, PdfFile};
@@ -78,14 +79,8 @@ pub fn write_xfa_pages(
     // Lay every page out before the page tree is edited: the placeholder
     // test reads the original content stream.  The layout paginates the body
     // flow across the template's page areas (and past them when it overflows).
-    let layouts = torcular_content::layout_xfa_pages(
-        &document,
-        first_page_id,
-        search,
-        false,
-        true,
-    )
-    .ok_or_else(|| WriteError::Edit("XFA layout is not available".to_string()))?;
+    let layouts = torcular_content::layout_xfa_pages(&document, first_page_id, search, false, true)
+        .ok_or_else(|| WriteError::Edit("XFA layout is not available".to_string()))?;
     if layouts.is_empty() {
         return Err(WriteError::Edit("XFA layout produced no pages".to_string()));
     }
@@ -168,6 +163,8 @@ struct TextPlan {
 
 enum ItemPlan {
     Border,
+    /// Operators shared with the painter (barcode grid, special UI mark).
+    Ops(String),
     Text(TextPlan),
     Skip,
 }
@@ -190,17 +187,10 @@ fn write_page(
     let mut texts: BTreeMap<(String, bool, bool), Vec<String>> = BTreeMap::new();
     for item in &page.items {
         match item.kind {
-            XfaItemKind::Border => {
-                if is_special_ui(item.ui.as_deref()) {
-                    warnings.push(format!(
-                        "{}: special UI mark {:?} is not written in slice 1",
-                        item.name, item.ui
-                    ));
-                    plans.push(ItemPlan::Skip);
-                } else {
-                    plans.push(ItemPlan::Border);
-                }
-            }
+            XfaItemKind::Border => match special_ui_ops(item) {
+                Some(ops) => plans.push(ItemPlan::Ops(ops)),
+                None => plans.push(ItemPlan::Border),
+            },
             XfaItemKind::Text => {
                 let Some(run) = &item.text else {
                     plans.push(ItemPlan::Skip);
@@ -224,8 +214,15 @@ fn write_page(
                 }
             }
             XfaItemKind::Barcode => {
-                warnings.push(format!("{}: barcode is not written in slice 1", item.name));
-                plans.push(ItemPlan::Skip);
+                let (ops, warning) = barcode_ops(item);
+                if let Some(warning) = warning {
+                    warnings.push(warning);
+                }
+                if ops.is_empty() {
+                    plans.push(ItemPlan::Skip);
+                } else {
+                    plans.push(ItemPlan::Ops(ops));
+                }
             }
             XfaItemKind::Image => {
                 warnings.push(format!("{}: image is not written in slice 1", item.name));
@@ -266,6 +263,7 @@ fn write_page(
                     ops.push_str(&ops_for_item);
                 }
             }
+            ItemPlan::Ops(planned) => ops.push_str(planned),
             ItemPlan::Text(plan) => {
                 let Some(font) = fonts.get(&plan.font_key) else {
                     continue;
@@ -784,5 +782,248 @@ mod tests {
         // The unencodable furniture run is skipped; the body run still paints.
         assert_eq!(page_text(&document, 1, &search), "Body");
         assert_eq!(page_text(&document, 2, &search), "");
+    }
+
+    /// The written page's display list, i.e. what a renderer sees.
+    fn written_display_list(
+        document: &Document,
+        page_number: usize,
+        search: &FontSearch,
+    ) -> torcular_render::DisplayList {
+        let info = torcular_content::document_info(document).expect("info");
+        let page = &info.pages[page_number - 1];
+        let mut interpreter = torcular_content::Interpreter::for_page_with_search(
+            document,
+            page.object_id,
+            page.index,
+            page.page_box.clone(),
+            search,
+        );
+        interpreter.set_paint_glyphs(false);
+        interpreter
+            .run_page(document, page.object_id)
+            .expect("run page");
+        let (_, display_list) = interpreter.finish_page();
+        display_list
+    }
+
+    /// Path bboxes (1/1e6 pt) from a page's content stream.
+    fn path_ops(
+        document: &Document,
+        page_number: usize,
+        search: &FontSearch,
+    ) -> Vec<(i64, i64, i64, i64)> {
+        collect_paths(&written_display_list(document, page_number, search))
+    }
+
+    fn raster(list: &torcular_render::DisplayList) -> Vec<u8> {
+        let viewport =
+            torcular_render::Viewport::from_page_box(&torcular_layout::PageBox::default(), 72.0);
+        torcular_render::render(list, &viewport)
+            .expect("render")
+            .data()
+            .to_vec()
+    }
+
+    fn dark_pixels(rgba: &[u8]) -> usize {
+        rgba.chunks(4).filter(|pixel| pixel[0] < 128).count()
+    }
+
+    fn collect_paths(list: &torcular_render::DisplayList) -> Vec<(i64, i64, i64, i64)> {
+        list.ops
+            .iter()
+            .filter_map(|op| match op {
+                torcular_render::DrawOp::Path { bbox, .. } => {
+                    Some((bbox.left, bbox.bottom, bbox.right, bbox.top))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The painter's own display list for the placeholder page (renderer
+    /// direct), i.e. what a plain `torcular render` draws.
+    fn painter_display_list(input: &PdfFile, search: &FontSearch) -> torcular_render::DisplayList {
+        let document = input.document().expect("parse input");
+        let page_id = *document.get_pages().values().next().expect("one page");
+        torcular_content::layout_xfa_page(
+            &document,
+            page_id,
+            1,
+            &torcular_layout::PageBox::default(),
+            search,
+            true,
+        )
+        .expect("layout")
+        .expect("xfa page")
+        .display_list
+    }
+
+    fn painter_paths(input: &PdfFile, search: &FontSearch) -> Vec<(i64, i64, i64, i64)> {
+        collect_paths(&painter_display_list(input, search))
+    }
+
+    fn sorted(mut paths: Vec<(i64, i64, i64, i64)>) -> Vec<(i64, i64, i64, i64)> {
+        paths.sort_unstable();
+        paths
+    }
+
+    /// A template whose body is just the supplied widget XML.
+    fn widget_template(fields: &str) -> String {
+        format!(
+            r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="form1" layout="tb">
+        <pageSet>
+          <pageArea name="Page1">
+            <contentArea x="0.25in" y="0.25in" w="576pt" h="756pt"/>
+            <medium short="612pt" long="792pt"/>
+          </pageArea>
+        </pageSet>
+        <subform w="576pt" h="756pt">{fields}</subform>
+      </subform>
+    </template>"#
+        )
+    }
+
+    fn qr_field(box_size: &str, value: &str) -> String {
+        format!(
+            r#"<field name="QR1" x="100pt" y="100pt" w="{box_size}" h="{box_size}" access="readOnly">
+            <ui><barcode type="QRCode" dataLength="100" moduleWidth="0.0167in"
+                         moduleHeight="0.0167in" errorCorrectionLevel="1"/></ui>
+            <value><text>{value}</text></value>
+          </field>"#
+        )
+    }
+
+    fn pdf417_field() -> String {
+        r#"<field name="PDF417" x="220pt" y="100pt" w="189pt" h="72pt" access="readOnly">
+            <ui><barcode type="pdf417" dataLength="100" moduleWidth="0.0133in"
+                        moduleHeight="0.02661in" errorCorrectionLevel="5"/></ui>
+            <value><text>1234567890</text></value>
+          </field>"#
+            .to_string()
+    }
+
+    #[test]
+    fn barcode_modules_match_the_painter() {
+        let fields = format!("{}{}", qr_field("72pt", "1234567890"), pdf417_field());
+        let input = build(&widget_template(&fields), 1, 0);
+        let search = FontSearch::bundled();
+        let expected = sorted(painter_paths(&input, &search));
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert_eq!(report.pages, 1);
+        let document = output.document().expect("parse output");
+
+        let actual = sorted(path_ops(&document, 1, &search));
+        // QR modules plus the PDF417 grid: all rectangular module fills.
+        assert!(actual.len() > 100, "too few module paths: {}", actual.len());
+        assert_eq!(actual, expected, "writer and painter modules differ");
+        let page_id = *document.get_pages().values().next().expect("one page");
+        let content = document.get_page_content(page_id);
+        let text = String::from_utf8_lossy(&content);
+        assert!(text.matches(" re f Q").count() > 100);
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("barcode")),
+            "warnings: {:?}",
+            report.warnings
+        );
+    }
+
+    fn checked_check_box(mark: &str) -> String {
+        format!(
+            r#"<field name="Check1" x="20pt" y="120pt" w="20pt" h="20pt" access="readOnly">
+            <ui><checkButton mark="{mark}"><border><edge stroke="lowered"/></border></checkButton></ui>
+            <items><text>on</text></items>
+            <value><text>on</text></value>
+          </field>"#
+        )
+    }
+
+    #[test]
+    fn check_mark_matches_the_painter() {
+        let input = build(&widget_template(&checked_check_box("check")), 1, 0);
+        let search = FontSearch::bundled();
+        let expected = sorted(painter_paths(&input, &search));
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("special UI")),
+            "warnings: {:?}",
+            report.warnings
+        );
+        let document = output.document().expect("parse output");
+        let actual = sorted(path_ops(&document, 1, &search));
+        assert!(!actual.is_empty(), "check mark must paint a path");
+        assert_eq!(actual, expected, "writer and painter check marks differ");
+    }
+
+    #[test]
+    fn empty_qr_value_warns_and_paints_nothing() {
+        let input = build(&widget_template(&qr_field("72pt", "")), 1, 0);
+        let search = FontSearch::bundled();
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("has no value")),
+            "warnings: {:?}",
+            report.warnings
+        );
+        let document = output.document().expect("parse output");
+        assert!(path_ops(&document, 1, &search).is_empty());
+    }
+
+    #[test]
+    fn tiny_qr_field_warns_instead_of_panicking() {
+        let input = build(&widget_template(&qr_field("8pt", "1234567890")), 1, 0);
+        let search = FontSearch::bundled();
+        let expected = sorted(painter_paths(&input, &search));
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("too small")),
+            "warnings: {:?}",
+            report.warnings
+        );
+        let document = output.document().expect("parse output");
+        let actual = sorted(path_ops(&document, 1, &search));
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn writer_raster_matches_the_painter_raster() {
+        let fields = format!(
+            "{}{}{}",
+            qr_field("72pt", "1234567890"),
+            pdf417_field(),
+            checked_check_box("check")
+        );
+        let input = build(&widget_template(&fields), 1, 0);
+        let search = FontSearch::bundled();
+        let expected = raster(&painter_display_list(&input, &search));
+
+        let (output, _) = write(&input, XfaWriteOptions::default());
+        let document = output.document().expect("parse output");
+        let actual = raster(&written_display_list(&document, 1, &search));
+
+        let expected_dark = dark_pixels(&expected);
+        let actual_dark = dark_pixels(&actual);
+        assert!(actual_dark > 500, "too few dark pixels: {actual_dark}");
+        assert_eq!(
+            actual_dark, expected_dark,
+            "dark pixel count differs: writer {actual_dark} vs painter {expected_dark}"
+        );
+        assert!(
+            actual == expected,
+            "writer raster differs from the painter raster"
+        );
     }
 }
