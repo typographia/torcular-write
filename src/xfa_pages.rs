@@ -917,6 +917,69 @@ mod tests {
         );
     }
 
+    #[test]
+    fn right_tab_stop_is_written_at_the_layout_position() {
+        // "A\tB" at 20pt with a right stop at 72: the writer puts B's Tm 62pt
+        // after A (B is 10pt wide), matching the painter and layout.
+        let template = format!(
+            r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="form1" layout="tb">
+        <pageSet>
+          <pageArea name="Page1">
+            <contentArea x="0.25in" y="0.25in" w="576pt" h="756pt"/>
+            <medium short="612pt" long="792pt"/>
+          </pageArea>
+        </pageSet>
+        <subform w="576pt" h="756pt">
+          <draw name="Tabbed" x="0pt" y="0pt" w="300pt">
+            <font typeface="Helvetica" size="20pt"/>
+            <para tabStops="right 72pt"/>
+            <value><text>A{tab}B</text></value>
+          </draw>
+        </subform>
+      </subform>
+    </template>"#,
+            tab = '\t'
+        );
+        let input = build(&template, 1, 0);
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+        let document = output.document().expect("parse output");
+        let info = torcular_content::document_info(&document).expect("info");
+        let info_page = &info.pages[0];
+        let mut interpreter = torcular_content::Interpreter::for_page_with_search(
+            &document,
+            info_page.object_id,
+            info_page.index,
+            info_page.page_box.clone(),
+            &FontSearch::bundled(),
+        );
+        interpreter.set_paint_glyphs(false);
+        interpreter
+            .run_page(&document, info_page.object_id)
+            .expect("run written page");
+        let (layout, _) = interpreter.finish_page();
+        const SCALE: f64 = 1_000_000.0;
+        let (mut left, mut right_edge) = (f64::INFINITY, f64::NEG_INFINITY);
+        for index in 0..layout.glyphs.len() {
+            let Some(glyph) = layout.glyph(index) else {
+                continue;
+            };
+            let x = glyph.origin.x as f64 / SCALE;
+            let advance = glyph.advance.x as f64 / SCALE;
+            left = left.min(x);
+            right_edge = right_edge.max(x + advance);
+        }
+        // B ends on the 72pt stop even though its real face is wider than the
+        // layout's approximate 10pt.
+        assert!(
+            (right_edge - left - 72.0).abs() < 0.5,
+            "written line right edge {right_edge}, A at {left}: span {}",
+            right_edge - left
+        );
+    }
+
     /// Ten 20pt draws in a 100pt content area: five per page, no split.
     fn paginated_template() -> String {
         let draws: String = (1..=10)
