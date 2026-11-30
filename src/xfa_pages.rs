@@ -159,6 +159,8 @@ struct TextPlan {
     x: f64,
     baseline: f64,
     color: [u8; 4],
+    /// Extra advance per space for a justified line, in points.
+    word_spacing: f64,
 }
 
 enum ItemPlan {
@@ -268,11 +270,11 @@ fn write_page(
                 let Some(font) = fonts.get(&plan.font_key) else {
                     continue;
                 };
-                let mut hex = String::with_capacity(plan.old_gids.len() * 4);
+                let mut gids = Vec::with_capacity(plan.old_gids.len());
                 let mut covered = true;
                 for old_gid in &plan.old_gids {
                     match font.remapper.get(*old_gid) {
-                        Some(gid) => hex.push_str(&format!("{gid:04X}")),
+                        Some(gid) => gids.push(gid),
                         None => {
                             covered = false;
                             break;
@@ -286,8 +288,14 @@ fn write_page(
                     ));
                     continue;
                 }
+                let text = item
+                    .text
+                    .as_ref()
+                    .map(|run| run.text.as_str())
+                    .unwrap_or_default();
+                let show = show_text(text, &gids, plan.word_spacing, plan.size);
                 ops.push_str(&format!(
-                    "q {:.4} {:.4} {:.4} rg BT /{} {:.4} Tf 1 0 0 1 {:.4} {:.4} Tm <{}> Tj ET Q\n",
+                    "q {:.4} {:.4} {:.4} rg BT /{} {:.4} Tf 1 0 0 1 {:.4} {:.4} Tm {} ET Q\n",
                     f64::from(plan.color[0]) / 255.0,
                     f64::from(plan.color[1]) / 255.0,
                     f64::from(plan.color[2]) / 255.0,
@@ -295,13 +303,48 @@ fn write_page(
                     plan.size,
                     plan.x,
                     plan.baseline,
-                    hex
+                    show
                 ));
             }
             ItemPlan::Skip => {}
         }
     }
     Ok(ops.into_bytes())
+}
+
+/// The show operator for one run.  A justified line keeps the ordinary
+/// single-string `Tj` shape when it has no extra spacing; otherwise it is a
+/// `TJ` array whose negative numbers widen each space by `word_spacing`
+/// (a TJ number shifts the next glyph by `-n/1000 * size`, so the adjustment
+/// is `-word_spacing * 1000 / size`, the same geometry the painter applies).
+fn show_text(text: &str, gids: &[u16], word_spacing: f64, size: f64) -> String {
+    let mut hex = String::with_capacity(gids.len() * 4);
+    for gid in gids {
+        hex.push_str(&format!("{gid:04X}"));
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if word_spacing <= 0.0
+        || size <= 0.0
+        || chars.len() != gids.len()
+        || !chars.contains(&' ')
+    {
+        return format!("<{hex}> Tj");
+    }
+    let adjust = -word_spacing * 1000.0 / size;
+    let mut out = String::from("[");
+    let mut segment = String::new();
+    for (index, (ch, gid)) in chars.iter().zip(gids.iter()).enumerate() {
+        segment.push_str(&format!("{gid:04X}"));
+        if *ch == ' ' && index + 1 < chars.len() {
+            out.push_str(&format!("<{segment}> {adjust:.4} "));
+            segment.clear();
+        }
+    }
+    if !segment.is_empty() {
+        out.push_str(&format!("<{segment}>"));
+    }
+    out.push_str("] TJ");
+    out
 }
 
 fn plan_text(search: &FontSearch, run: &XfaTextRun) -> Result<TextPlan, String> {
@@ -360,6 +403,7 @@ fn plan_text(search: &FontSearch, run: &XfaTextRun) -> Result<TextPlan, String> 
         x: run.origin_x,
         baseline: run.rect.top - ascent * run.font.size,
         color: run.font.color,
+        word_spacing: run.word_spacing,
     })
 }
 
@@ -641,6 +685,104 @@ mod tests {
         assert_eq!(font.get(b"Subtype").unwrap().as_name().unwrap(), b"Type0");
         assert!(font.has(b"ToUnicode"));
         assert!(font.get(b"DescendantFonts").is_ok());
+    }
+
+    const JUSTIFY_TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="form1" layout="tb">
+        <pageSet>
+          <pageArea name="Page1">
+            <contentArea x="0.25in" y="0.25in" w="576pt" h="756pt"/>
+            <medium short="612pt" long="792pt"/>
+          </pageArea>
+        </pageSet>
+        <subform w="576pt" h="756pt">
+          <draw name="Just" x="0pt" y="0pt" w="200pt">
+            <font typeface="Helvetica" size="10pt"/>
+            <para hAlign="justify"/>
+            <value><text>alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima</text></value>
+          </draw>
+        </subform>
+      </subform>
+    </template>"#;
+
+    #[test]
+    fn justified_line_writes_a_tj_array_that_matches_the_layout() {
+        let input = build(JUSTIFY_TEMPLATE, 1, 0);
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+
+        // The source layout carries the extra space; the writer must emit the
+        // equivalent TJ adjustment, -(word_spacing * 1000 / size).
+        let source = input.document().expect("source");
+        let source_page = *source.get_pages().values().next().unwrap();
+        let pages = torcular_content::layout_xfa_pages(
+            &source,
+            source_page,
+            &FontSearch::bundled(),
+            false,
+            true,
+        )
+        .expect("layout");
+        let page = &pages[0];
+        let runs: Vec<&XfaTextRun> = page
+            .items
+            .iter()
+            .filter_map(|item| item.text.as_ref())
+            .collect();
+        assert!(runs.len() > 1, "{runs:?}");
+        assert!(runs[0].word_spacing > 0.0, "{runs:?}");
+        assert_eq!(runs.last().unwrap().word_spacing, 0.0);
+
+        let document = output.document().expect("parse output");
+        let output_page = *document.get_pages().values().next().unwrap();
+        let content = String::from_utf8_lossy(&document.get_page_content(output_page)).into_owned();
+        assert!(content.contains(" TJ"), "no TJ operator: {content}");
+        let adjust = -runs[0].word_spacing * 1000.0 / runs[0].font.size;
+        assert!(
+            content.contains(&format!("{adjust:.4}")),
+            "TJ adjustment {adjust:.4} missing: {content}"
+        );
+
+        // Re-read the written page: the TJ adjustment must place the glyphs
+        // exactly where the painter puts them, i.e. the first line fills the
+        // 200pt box within half a point.
+        let info = torcular_content::document_info(&document).expect("info");
+        let info_page = &info.pages[0];
+        let mut interpreter = torcular_content::Interpreter::for_page_with_search(
+            &document,
+            info_page.object_id,
+            info_page.index,
+            info_page.page_box.clone(),
+            &FontSearch::bundled(),
+        );
+        interpreter.set_paint_glyphs(false);
+        interpreter
+            .run_page(&document, info_page.object_id)
+            .expect("run written page");
+        let (layout, _) = interpreter.finish_page();
+        let items = layout.text_items();
+        let first = items
+            .iter()
+            .find(|item| item.text.starts_with("alpha"))
+            .expect("written first line");
+        const SCALE: f64 = 1_000_000.0;
+        let (mut left, mut right) = (f64::INFINITY, f64::NEG_INFINITY);
+        for index in 0..layout.glyphs.len() {
+            let Some(glyph) = layout.glyph(index) else {
+                continue;
+            };
+            let y = glyph.origin.y as f64 / SCALE;
+            if (y - first.origin[1]).abs() > 0.5 {
+                continue;
+            }
+            left = left.min(glyph.origin.x as f64 / SCALE);
+            right = right.max(glyph.origin.x as f64 / SCALE + glyph.advance.x as f64 / SCALE);
+        }
+        let span = right - left;
+        assert!(
+            (span - 200.0).abs() < 0.5,
+            "written first line span {span}, painter target 200"
+        );
     }
 
     /// Ten 20pt draws in a 100pt content area: five per page, no split.
