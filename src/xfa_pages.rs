@@ -611,6 +611,14 @@ fn embed_png(
     if reader.info().bit_depth != png::BitDepth::Eight {
         return Err("PNG is not 8 bits per channel; image skipped".to_string());
     }
+    // Check the source color type, not the decoder's output type: EXPAND
+    // turns an 8-bit palette image into RGB, so the post-decode match below
+    // would embed it instead of skipping.
+    if reader.info().color_type == png::ColorType::Indexed {
+        return Err(
+            "PNG is indexed; palette expansion is not supported; image skipped".to_string(),
+        );
+    }
     let size = reader
         .output_buffer_size()
         .ok_or_else(|| "PNG output buffer is too large; image skipped".to_string())?;
@@ -1993,5 +2001,188 @@ mod tests {
         // matching the pdfium golden's ink bbox.
         let rgba = raster(&written_display_list(&document, 1, &search));
         assert_eq!(ink_bbox(&rgba), (18, 18, 98, 98));
+    }
+
+    // A 4x4 8-bit RGB PNG (filter 0 on every scanline): the top two rows are
+    // red, the bottom two blue.  The long flat runs keep the Flate stream
+    // well under Stream::compress's 19-byte saving threshold, while a
+    // transpose or row flip still changes the bytes, so the exact-pixel
+    // assertion pins orientation.  Inline so the test builds no files and
+    // exercises the exact base64 -> layout -> writer path the XFA template
+    // uses.
+    const PNG_RGB_4X4: &str = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAAFElEQVR42mP4z8AARwwoHDQuggMAnqMP8QyY6uUAAAAASUVORK5CYII=";
+
+    /// A minimal dynamic-XFA template whose only body item is an inline
+    /// base64 image.  `build` adds the placeholder page the writer's global
+    /// fallback guard expects, so this does not relax `page_is_xfa_fallback`.
+    fn png_template(content_type: &str, base64: &str) -> String {
+        format!(
+            r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="form1" layout="tb">
+        <pageSet>
+          <pageArea name="Page1">
+            <contentArea x="18pt" y="18pt" w="576pt" h="756pt"/>
+            <medium short="612pt" long="792pt"/>
+          </pageArea>
+        </pageSet>
+        <subform w="576pt" h="756pt">
+          <field name="ImageField" x="18pt" y="18pt" w="80pt" h="80pt">
+            <ui><imageEdit data="embed"/></ui>
+            <value><image contentType="{content_type}" aspect="fit" transferEncoding="base64">{base64}</image></value>
+          </field>
+        </subform>
+      </subform>
+    </template>"#
+        )
+    }
+
+    /// The page's /Resources/XObject dictionary, empty when the writer added
+    /// no image (a skipped image must not leave a resource behind).
+    fn page_xobjects(document: &Document) -> Dictionary {
+        let page_id = *document.get_pages().values().next().expect("one page");
+        let page = document.get_dictionary(page_id).expect("page dict");
+        page.get(b"Resources")
+            .ok()
+            .and_then(|object| document.dereference(object).ok())
+            .map(|(_, object)| object)
+            .and_then(|object| object.as_dict().ok())
+            .and_then(|resources| resources.get(b"XObject").ok())
+            .and_then(|object| document.dereference(object).ok())
+            .map(|(_, object)| object)
+            .and_then(|object| object.as_dict().ok())
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// The only image XObject, asserting there is exactly one.
+    #[cfg(feature = "image-png")]
+    fn only_image(document: &Document) -> (Vec<u8>, &Stream) {
+        let xobjects = page_xobjects(document);
+        assert_eq!(xobjects.len(), 1, "exactly one image XObject: {xobjects:?}");
+        let (name, object) = xobjects.iter().next().expect("one xobject");
+        let id = object.as_reference().expect("image reference");
+        let stream = document
+            .get_object(id)
+            .and_then(Object::as_stream)
+            .expect("image stream");
+        (name.to_vec(), stream)
+    }
+
+    #[cfg(not(feature = "image-png"))]
+    #[test]
+    fn inline_png_without_feature_warns_and_skips() {
+        let input = build(&png_template("image/png", PNG_RGB_4X4), 1, 0);
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(
+            report.warnings.iter().any(|warning| warning.contains("ImageField")
+                && warning.contains("requires the image-png feature")),
+            "expected the feature gate warning: {:?}",
+            report.warnings
+        );
+        let document = output.document().expect("parse output");
+        assert!(
+            page_xobjects(&document).is_empty(),
+            "a skipped PNG must not add an image XObject"
+        );
+    }
+
+    #[cfg(feature = "image-png")]
+    #[test]
+    fn inline_rgb_png_becomes_a_flate_image_xobject() {
+        let input = build(&png_template("image/png", PNG_RGB_4X4), 1, 0);
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("ImageField")),
+            "unexpected image warning: {:?}",
+            report.warnings
+        );
+
+        let document = output.document().expect("parse output");
+        let (name, image) = only_image(&document);
+        assert_eq!(name.as_slice(), b"XFI0");
+        let dict = &image.dict;
+        assert_eq!(
+            dict.get(b"Subtype").and_then(Object::as_name).expect("subtype"),
+            b"Image"
+        );
+        assert_eq!(
+            dict.get(b"Width").and_then(Object::as_i64).expect("width"),
+            4
+        );
+        assert_eq!(
+            dict.get(b"Height").and_then(Object::as_i64).expect("height"),
+            4
+        );
+        assert_eq!(
+            dict.get(b"BitsPerComponent")
+                .and_then(Object::as_i64)
+                .expect("bits"),
+            8
+        );
+        assert_eq!(
+            dict.get(b"ColorSpace")
+                .and_then(Object::as_name)
+                .expect("colorspace"),
+            b"DeviceRGB"
+        );
+        // The stream must decode to exactly the source pixels, not a
+        // resampled or palette-expanded buffer.
+        let mut expected = Vec::new();
+        for y in 0..4u32 {
+            for _ in 0..4u32 {
+                expected.extend(if y < 2 {
+                    [255, 0, 0]
+                } else {
+                    [0, 0, 255]
+                });
+            }
+        }
+        assert_eq!(
+            image.decompressed_content().expect("inflate image stream"),
+            expected,
+            "stream pixels differ from the encoded 4x4 RGB image"
+        );
+        assert_eq!(
+            dict.get(b"Filter").and_then(Object::as_name).ok(),
+            Some(&b"FlateDecode"[..]),
+            "image dictionary: {dict:?}"
+        );
+
+        let page_id = *document.get_pages().values().next().expect("page");
+        let content = String::from_utf8_lossy(&document.get_page_content(page_id)).into_owned();
+        assert!(content.contains("80 0 0 80"), "fit matrix missing: {content}");
+        assert!(content.contains("/XFI0 Do"), "image Do missing: {content}");
+    }
+
+    #[cfg(feature = "image-png")]
+    const PNG_RGBA_2X2: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAG0lEQVR42mNgYGj4/5+h4T4Dw/+G+///N+wHAEe5CXmktZW2AAAAAElFTkSuQmCC";
+
+    #[cfg(feature = "image-png")]
+    const PNG_INDEXED_2X2: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAMAAABFaP0WAAAABlBMVEX/AAAA/wDSh+9xAAAADElEQVR42mNgYARCAAAMAAMVnhj8AAAAAElFTkSuQmCC";
+
+    #[cfg(feature = "image-png")]
+    #[test]
+    fn alpha_and_indexed_png_warn_and_skip() {
+        for (content_type, base64, needle) in [
+            ("image/png", PNG_RGBA_2X2, "alpha channel"),
+            ("image/png", PNG_INDEXED_2X2, "indexed"),
+        ] {
+            let input = build(&png_template(content_type, base64), 1, 0);
+            let (output, report) = write(&input, XfaWriteOptions::default());
+            assert!(
+                report.warnings.iter().any(|warning| warning.contains("ImageField")
+                    && warning.contains(needle)),
+                "expected a {needle:?} skip warning: {:?}",
+                report.warnings
+            );
+            let document = output.document().expect("parse output");
+            assert!(
+                page_xobjects(&document).is_empty(),
+                "{needle:?} PNG must not add an image XObject"
+            );
+        }
     }
 }
