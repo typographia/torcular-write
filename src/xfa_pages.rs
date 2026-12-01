@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use skrifa::MetadataProvider;
-use torcular_content::xfa_marks::{barcode_ops, border_ops, special_ui_ops};
+use torcular_content::xfa_marks::{barcode_ops, border_ops, special_ui_ops, text_clip_ops};
 use torcular_content::{xfa_substitute_face, FontSearch, SubstituteFont};
 use torcular_syntax::lopdf::{dictionary, Dictionary, ObjectId, Stream};
 use torcular_syntax::{Document, Object, PdfFile};
@@ -183,6 +183,8 @@ struct TextPlan {
     color: [u8; 4],
     /// Extra advance per space for a justified line, in points.
     word_spacing: f64,
+    /// `re W n` ops for a clipped fixed-h run; empty when the run fits.
+    clip_ops: String,
 }
 
 enum ItemPlan {
@@ -332,15 +334,18 @@ fn write_page(
                     f64::from(plan.color[1]) / 255.0,
                     f64::from(plan.color[2]) / 255.0
                 );
+                // A clipped run opens its clip in the same q/Q as the colour:
+                // with no clip this string is empty, so fitted runs keep the
+                // original single-show byte layout.
+                let clip = &plan.clip_ops;
                 if shows.len() == 1 && shows[0].0 == 0.0 {
-                    // No tab: keep the original single-show byte layout.
                     ops.push_str(&format!(
-                        "q {color} BT /{} {:.4} Tf 1 0 0 1 {:.4} {:.4} Tm {} ET Q\n",
+                        "q {clip}{color} BT /{} {:.4} Tf 1 0 0 1 {:.4} {:.4} Tm {} ET Q\n",
                         font.resource, plan.size, plan.x, plan.baseline, shows[0].1
                     ));
                 } else {
                     ops.push_str(&format!(
-                        "q {color} BT /{} {:.4} Tf ",
+                        "q {clip}{color} BT /{} {:.4} Tf ",
                         font.resource, plan.size
                     ));
                     for (dx, show) in &shows {
@@ -469,6 +474,11 @@ fn plan_text(search: &FontSearch, run: &XfaTextRun) -> Result<TextPlan, String> 
         baseline: run.rect.top - ascent * run.font.size,
         color: run.font.color,
         word_spacing: run.word_spacing,
+        clip_ops: if run.clip {
+            text_clip_ops(run.rect)
+        } else {
+            String::new()
+        },
     })
 }
 
@@ -616,6 +626,8 @@ fn flatten(document: &mut Document) -> Result<bool, WriteError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use torcular_content::{paint_xfa_page_with_options, XfaPaintOutcome};
+    use torcular_layout::PageBox;
     use torcular_syntax::lopdf::dictionary;
 
     const TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
@@ -1201,6 +1213,56 @@ mod tests {
         collect_paths(&painter_display_list(input, search))
     }
 
+    /// Painter display list with fixed-h wrapping switched off, so a single
+    /// over-long token stays on one line and has to be clipped horizontally.
+    fn painter_display_list_no_wrap(
+        input: &PdfFile,
+        search: &FontSearch,
+    ) -> torcular_render::DisplayList {
+        let document = input.document().expect("parse input");
+        let page_id = *document.get_pages().values().next().expect("one page");
+        let mut interpreter = torcular_content::Interpreter::for_page_with_search(
+            &document,
+            page_id,
+            1,
+            PageBox::default(),
+            search,
+        );
+        interpreter.set_paint_glyphs(true);
+        let outcome = paint_xfa_page_with_options(
+            &mut interpreter,
+            &document,
+            page_id,
+            1,
+            search,
+            false,
+            false,
+            false,
+        );
+        assert!(matches!(outcome, XfaPaintOutcome::Painted { .. }));
+        let (_, list) = interpreter.finish_page();
+        list
+    }
+
+    /// Ink bounding box in device pixels, `(left, top, right, bottom)` with an
+    /// exclusive right/bottom.  A pixel counts as ink when any RGB channel is
+    /// below 250; the raster's paper is opaque white.
+    fn ink_bbox(rgba: &[u8]) -> (usize, usize, usize, usize) {
+        let width = 612usize;
+        let mut box_ = (width, 792, 0usize, 0usize);
+        for (index, pixel) in rgba.chunks(4).enumerate() {
+            if pixel[0] < 250 || pixel[1] < 250 || pixel[2] < 250 {
+                let x = index % width;
+                let y = index / width;
+                box_.0 = box_.0.min(x);
+                box_.1 = box_.1.min(y);
+                box_.2 = box_.2.max(x + 1);
+                box_.3 = box_.3.max(y + 1);
+            }
+        }
+        box_
+    }
+
     fn sorted(mut paths: Vec<(i64, i64, i64, i64)>) -> Vec<(i64, i64, i64, i64)> {
         paths.sort_unstable();
         paths
@@ -1363,5 +1425,80 @@ mod tests {
             actual == expected,
             "writer raster differs from the painter raster"
         );
+    }
+
+    /// A 100pt-wide draw with explicit h and 36 unbreakable 12pt `W`s: the
+    /// line wants ~400pt, so it must be clipped at the draw box instead of
+    /// painting over the rest of the page.
+    const CLIP_TEMPLATE: &str = r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="form1" layout="tb">
+        <pageSet>
+          <pageArea name="Page1">
+            <contentArea x="0.25in" y="0.25in" w="576pt" h="756pt"/>
+            <medium short="612pt" long="792pt"/>
+          </pageArea>
+        </pageSet>
+        <subform w="576pt" h="756pt">
+          <draw name="Wide" x="20pt" y="20pt" w="100pt" h="40pt">
+            <font typeface="Helvetica" size="12pt"/>
+            <value><text>WWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWWW</text></value>
+          </draw>
+        </subform>
+      </subform>
+    </template>"#;
+
+    #[test]
+    fn fixed_h_token_clips_at_the_box_in_both_painter_and_writer() {
+        let input = build(CLIP_TEMPLATE, 1, 0);
+        let search = FontSearch::bundled();
+        let expected = raster(&painter_display_list_no_wrap(&input, &search));
+        let (output, _) = write(
+            &input,
+            XfaWriteOptions {
+                wrap_fixed: false,
+                ..XfaWriteOptions::default()
+            },
+        );
+        let document = output.document().expect("parse output");
+        let actual = raster(&written_display_list(&document, 1, &search));
+
+        let expected_box = ink_bbox(&expected);
+        let actual_box = ink_bbox(&actual);
+        // The draw box is x 38..138, y 38..50 in device points at 72 dpi.
+        assert!(expected_box.0 < 100, "no ink inside the box: {expected_box:?}");
+        assert!(actual_box.0 < 100, "no ink inside the box: {actual_box:?}");
+        assert!(
+            expected_box.2 <= 139,
+            "painter paints past the 100pt box: {expected_box:?}"
+        );
+        assert!(
+            actual_box.2 <= 139,
+            "writer paints past the 100pt box: {actual_box:?}"
+        );
+        for (a, b) in [expected_box.0, expected_box.1, expected_box.2, expected_box.3]
+            .into_iter()
+            .zip([actual_box.0, actual_box.1, actual_box.2, actual_box.3])
+        {
+            assert!(
+                a.abs_diff(b) <= 2,
+                "painter {expected_box:?} vs writer {actual_box:?}"
+            );
+        }
+
+        // The writer emits the clip as a real PDF clipping path.
+        let page = document
+            .get_dictionary(*document.get_pages().get(&1).unwrap())
+            .unwrap();
+        let content_id = page
+            .get(b"Contents")
+            .unwrap()
+            .as_reference()
+            .expect("contents");
+        let stream = document
+            .get_object(content_id)
+            .and_then(Object::as_stream)
+            .expect("content stream");
+        let content = String::from_utf8_lossy(&stream.get_plain_content().expect("plain")).into_owned();
+        assert!(content.contains(" re W n "), "no clip operator: {content}");
     }
 }
