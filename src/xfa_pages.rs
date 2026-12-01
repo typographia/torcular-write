@@ -5,8 +5,10 @@
 //! into N real PDF pages: it replays the layout IR as vector text (subset
 //! fonts, one per XFA typeface/style), rectangle/border marks, the special UI
 //! marks and QR/PDF417 barcodes.  Those marks share their operators with the
-//! painter (crate::xfa_marks) so both produce the same page.  Images are still
-//! skipped with a warning: they need an Image XObject/compression path.
+//! painter (crate::xfa_marks) so both produce the same page.  Inline JPEG
+//! images become DCTDecode image XObjects under the page's /XObject
+//! resources; PNG is available behind the `image-png` feature.  Non-inline
+//! sources go through [ImageProvider], which is inline-only by default.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -16,11 +18,41 @@ use torcular_content::xfa_marks::{barcode_ops, border_ops, special_ui_ops, text_
 use torcular_content::{xfa_substitute_face, FontSearch, SubstituteFont};
 use torcular_syntax::lopdf::{dictionary, Dictionary, ObjectId, Stream};
 use torcular_syntax::{Document, Object, PdfFile};
-use torcular_xfa::layout::{XfaItemKind, XfaTextRun, ASCENT_FACTOR};
+use torcular_xfa::layout::{
+    XfaBox, XfaImageAspect, XfaImageFormat, XfaImageSource, XfaItem, XfaItemKind,
+    XfaTextRun, ASCENT_FACTOR,
+};
 use torcular_xfa::XfaForm;
 
 use crate::translate::insert_page_after;
-use crate::{add_named_font_resource, create_subset_font, save_edited, WriteError, WriteMode};
+use crate::{
+    add_named_font_resource, add_named_page_resource, create_subset_font, save_edited, WriteError,
+    WriteMode,
+};
+
+/// Resolves an [XfaImageSource] to the bytes a writer embeds.  The default
+/// [InlineImageProvider] handles the template's already-decoded inline
+/// content and rejects href references; a native HTTP client, a wasm host
+/// callback, or a form-runtime image store can implement this trait without
+/// changing the writer.  Network access is never enabled by this crate.
+pub trait ImageProvider {
+    fn resolve(&self, source: &XfaImageSource) -> Result<Arc<Vec<u8>>, String>;
+}
+
+/// The only provider enabled by default: inline template bytes, no I/O.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InlineImageProvider;
+
+impl ImageProvider for InlineImageProvider {
+    fn resolve(&self, source: &XfaImageSource) -> Result<Arc<Vec<u8>>, String> {
+        match source {
+            XfaImageSource::Inline(data) => Ok(Arc::clone(data)),
+            XfaImageSource::Href(href) => Err(format!(
+                "image href {href:?} needs an image provider; image skipped"
+            )),
+        }
+    }
+}
 
 /// Options for [write_xfa_pages].
 #[derive(Clone, Copy, Debug)]
@@ -55,11 +87,23 @@ pub struct XfaWriteReport {
     pub flattened: bool,
 }
 
-/// Replays a dynamic-XFA template as a real N-page PDF.
+/// Replays a dynamic-XFA template as a real N-page PDF, resolving outside
+/// image sources through the default [InlineImageProvider].
 pub fn write_xfa_pages(
     input: &PdfFile,
     search: &FontSearch,
     options: XfaWriteOptions,
+) -> Result<(Vec<u8>, XfaWriteReport), WriteError> {
+    write_xfa_pages_with_provider(input, search, options, &InlineImageProvider)
+}
+
+/// Replays a dynamic-XFA template as a real N-page PDF, asking `provider` for
+/// any image source the layout could not decode itself (href/usehref today).
+pub fn write_xfa_pages_with_provider(
+    input: &PdfFile,
+    search: &FontSearch,
+    options: XfaWriteOptions,
+    provider: &dyn ImageProvider,
 ) -> Result<(Vec<u8>, XfaWriteReport), WriteError> {
     if input.version.is_none() {
         return Err(WriteError::NotPdf);
@@ -93,7 +137,7 @@ pub fn write_xfa_pages(
         true,
         options.wrap_fixed,
     )
-        .ok_or_else(|| WriteError::Edit("XFA layout is not available".to_string()))?;
+    .ok_or_else(|| WriteError::Edit("XFA layout is not available".to_string()))?;
     if layouts.is_empty() {
         return Err(WriteError::Edit("XFA layout produced no pages".to_string()));
     }
@@ -134,7 +178,14 @@ pub fn write_xfa_pages(
     for (index, page) in layouts.iter().enumerate() {
         let page_id = page_ids[index];
         warnings.extend(page.warnings.iter().cloned());
-        let content = write_page(&mut document, page_id, page, search, &mut warnings)?;
+        let content = write_page(
+            &mut document,
+            page_id,
+            page,
+            search,
+            provider,
+            &mut warnings,
+        )?;
         let stream_id = document.add_object(Stream::new(dictionary! {}, content));
         let page_dict = document
             .get_dictionary_mut(page_id)
@@ -192,7 +243,19 @@ enum ItemPlan {
     /// Operators shared with the painter (barcode grid, special UI mark).
     Ops(String),
     Text(TextPlan),
+    Image(ImagePlan),
     Skip,
+}
+
+/// One image that will become an image XObject.  The frame is the XFA
+/// widget/content box; the intrinsic size comes from the encoded bytes, and
+/// Fit scaling is applied when the operators are emitted.
+struct ImagePlan {
+    /// Per-page image ordinal, used as the XObject name (`XFI{n}`).
+    index: usize,
+    frame: XfaBox,
+    data: Arc<Vec<u8>>,
+    format: XfaImageFormat,
 }
 
 struct PageFont {
@@ -206,11 +269,13 @@ fn write_page(
     page_id: ObjectId,
     page: &torcular_xfa::layout::XfaLayoutPage,
     search: &FontSearch,
+    provider: &dyn ImageProvider,
     warnings: &mut Vec<String>,
 ) -> Result<Vec<u8>, WriteError> {
     let mut plans = Vec::with_capacity(page.items.len());
     let mut faces: BTreeMap<(String, bool, bool), Arc<SubstituteFont>> = BTreeMap::new();
     let mut texts: BTreeMap<(String, bool, bool), Vec<String>> = BTreeMap::new();
+    let mut image_index = 0usize;
     for item in &page.items {
         match item.kind {
             XfaItemKind::Border => match special_ui_ops(item) {
@@ -250,10 +315,16 @@ fn write_page(
                     plans.push(ItemPlan::Ops(ops));
                 }
             }
-            XfaItemKind::Image => {
-                warnings.push(format!("{}: image is not written in slice 1", item.name));
-                plans.push(ItemPlan::Skip);
-            }
+            XfaItemKind::Image => match plan_image(item, image_index, provider) {
+                Ok(plan) => {
+                    image_index += 1;
+                    plans.push(ItemPlan::Image(plan));
+                }
+                Err(message) => {
+                    warnings.push(format!("{}: {message}", item.name));
+                    plans.push(ItemPlan::Skip);
+                }
+            },
         }
     }
 
@@ -358,6 +429,12 @@ fn write_page(
                     ops.push_str("ET Q\n");
                 }
             }
+            ItemPlan::Image(plan) => match embed_image(document, page_id, plan) {
+                Ok((width, height, resource)) => {
+                    ops.push_str(&image_ops(plan.frame, width, height, &resource));
+                }
+                Err(message) => warnings.push(format!("{}: {message}", item.name)),
+            },
             ItemPlan::Skip => {}
         }
     }
@@ -375,11 +452,7 @@ fn show_text(text: &str, gids: &[u16], word_spacing: f64, size: f64) -> String {
         hex.push_str(&format!("{gid:04X}"));
     }
     let chars: Vec<char> = text.chars().collect();
-    if word_spacing <= 0.0
-        || size <= 0.0
-        || chars.len() != gids.len()
-        || !chars.contains(&' ')
-    {
+    if word_spacing <= 0.0 || size <= 0.0 || chars.len() != gids.len() || !chars.contains(&' ') {
         return format!("<{hex}> Tj");
     }
     let adjust = -word_spacing * 1000.0 / size;
@@ -397,6 +470,243 @@ fn show_text(text: &str, gids: &[u16], word_spacing: f64, size: f64) -> String {
     }
     out.push_str("] TJ");
     out
+}
+
+/// Validates an image item and asks the provider for its bytes.  Aspect and
+/// format support are writer concerns; a skip is reported through the item
+/// name by the caller and never fails the page.
+fn plan_image(
+    item: &XfaItem,
+    index: usize,
+    provider: &dyn ImageProvider,
+) -> Result<ImagePlan, String> {
+    let image = item
+        .image
+        .as_ref()
+        .ok_or_else(|| "image item has no payload; image skipped".to_string())?;
+    if image.aspect != XfaImageAspect::Fit {
+        return Err(format!(
+            "image aspect {:?} is not implemented; image skipped",
+            image.aspect
+        ));
+    }
+    let data = provider.resolve(&image.source)?;
+    let format = match image.format {
+        XfaImageFormat::Unknown => torcular_xfa::layout::image_format(&data),
+        format => format,
+    };
+    if format == XfaImageFormat::Unknown {
+        return Err(format!(
+            "image contentType {:?} is not a supported JPEG/PNG stream; image skipped",
+            image.content_type
+        ));
+    }
+    Ok(ImagePlan {
+        index,
+        frame: item.rect,
+        data,
+        format,
+    })
+}
+
+/// True when the page's /Resources/XObject dictionary already uses `name`.
+fn xobject_name_taken(document: &Document, page_id: ObjectId, name: &str) -> bool {
+    let Some(page) = document.get_dictionary(page_id).ok() else {
+        return false;
+    };
+    let Some(resources) = page
+        .get(b"Resources")
+        .ok()
+        .and_then(|object| document.dereference(object).ok())
+        .map(|(_, object)| object)
+        .and_then(|object| object.as_dict().ok())
+    else {
+        return false;
+    };
+    let Some(xobjects) = resources
+        .get(b"XObject")
+        .ok()
+        .and_then(|object| document.dereference(object).ok())
+        .map(|(_, object)| object)
+        .and_then(|object| object.as_dict().ok())
+    else {
+        return false;
+    };
+    xobjects.has(name.as_bytes())
+}
+
+fn unique_xobject_name(document: &Document, page_id: ObjectId, start: usize) -> String {
+    let mut index = start;
+    loop {
+        let name = format!("XFI{index}");
+        if !xobject_name_taken(document, page_id, &name) {
+            return name;
+        }
+        index += 1;
+    }
+}
+
+/// Adds a DCTDecode image XObject carrying the original JPEG bytes.
+fn embed_jpeg(
+    document: &mut Document,
+    page_id: ObjectId,
+    plan: &ImagePlan,
+) -> Result<(u32, u32, String), String> {
+    if !plan.data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Err("inline image is not a JPEG (no FF D8 FF magic); image skipped".to_string());
+    }
+    let mut decoder = jpeg_decoder::Decoder::new(plan.data.as_slice());
+    decoder
+        .read_info()
+        .map_err(|error| format!("JPEG header parse failed: {error}; image skipped"))?;
+    let info = decoder
+        .info()
+        .ok_or_else(|| "JPEG header has no image info; image skipped".to_string())?;
+    let color_space = match info.pixel_format {
+        jpeg_decoder::PixelFormat::L8 => "DeviceGray",
+        jpeg_decoder::PixelFormat::RGB24 => "DeviceRGB",
+        jpeg_decoder::PixelFormat::CMYK32 => {
+            return Err("JPEG is CMYK; only RGB/Gray are supported; image skipped".to_string())
+        }
+        other => {
+            return Err(format!(
+                "JPEG pixel format {other:?} is not supported; image skipped"
+            ))
+        }
+    };
+    let name = unique_xobject_name(document, page_id, plan.index);
+    let width = u32::from(info.width);
+    let height = u32::from(info.height);
+    let stream = Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => i64::from(info.width),
+            "Height" => i64::from(info.height),
+            "ColorSpace" => color_space,
+            "BitsPerComponent" => 8,
+            "Filter" => "DCTDecode",
+        },
+        plan.data.as_ref().clone(),
+    );
+    let id = document.add_object(stream);
+    add_named_page_resource(document, page_id, b"XObject", name.as_bytes(), id)
+        .map_err(|error| format!("image resource: {error}; image skipped"))?;
+    Ok((width, height, name))
+}
+
+/// Decodes a PNG to 8-bit RGB/Gray and embeds it Flate-compressed.  Alpha and
+/// indexed PNGs need an SMask/palette path, so they warn and skip.
+#[cfg(feature = "image-png")]
+fn embed_png(
+    document: &mut Document,
+    page_id: ObjectId,
+    plan: &ImagePlan,
+) -> Result<(u32, u32, String), String> {
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(plan.data.as_slice()));
+    decoder.set_transformations(png::Transformations::EXPAND);
+    let mut reader = decoder
+        .read_info()
+        .map_err(|error| format!("PNG header parse failed: {error}; image skipped"))?;
+    if reader.info().bit_depth != png::BitDepth::Eight {
+        return Err("PNG is not 8 bits per channel; image skipped".to_string());
+    }
+    let size = reader
+        .output_buffer_size()
+        .ok_or_else(|| "PNG output buffer is too large; image skipped".to_string())?;
+    let mut buffer = vec![0u8; size];
+    let output = reader
+        .next_frame(&mut buffer)
+        .map_err(|error| format!("PNG decode failed: {error}; image skipped"))?;
+    let color_space = match output.color_type {
+        png::ColorType::Rgb => "DeviceRGB",
+        png::ColorType::Grayscale => "DeviceGray",
+        png::ColorType::Rgba | png::ColorType::GrayscaleAlpha => {
+            return Err(
+                "PNG has an alpha channel; SMask is not supported; image skipped".to_string(),
+            )
+        }
+        png::ColorType::Indexed => {
+            return Err(
+                "PNG is indexed; palette expansion is not supported; image skipped".to_string(),
+            )
+        }
+    };
+    buffer.truncate(output.buffer_size());
+    let name = unique_xobject_name(document, page_id, plan.index);
+    let mut stream = Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Image",
+            "Width" => i64::from(output.width),
+            "Height" => i64::from(output.height),
+            "ColorSpace" => color_space,
+            "BitsPerComponent" => 8,
+        },
+        buffer,
+    );
+    stream
+        .compress()
+        .map_err(|error| format!("PNG stream compression failed: {error}; image skipped"))?;
+    let id = document.add_object(stream);
+    add_named_page_resource(document, page_id, b"XObject", name.as_bytes(), id)
+        .map_err(|error| format!("image resource: {error}; image skipped"))?;
+    Ok((output.width, output.height, name))
+}
+
+#[cfg(not(feature = "image-png"))]
+fn embed_png(
+    _document: &mut Document,
+    _page_id: ObjectId,
+    _plan: &ImagePlan,
+) -> Result<(u32, u32, String), String> {
+    Err("PNG image requires the image-png feature; image skipped".to_string())
+}
+
+fn embed_image(
+    document: &mut Document,
+    page_id: ObjectId,
+    plan: &ImagePlan,
+) -> Result<(u32, u32, String), String> {
+    match plan.format {
+        XfaImageFormat::Jpeg => embed_jpeg(document, page_id, plan),
+        XfaImageFormat::Png => embed_png(document, page_id, plan),
+        XfaImageFormat::Unknown => Err("image format is not supported; image skipped".to_string()),
+    }
+}
+
+/// Trim a point value to the shortest exact decimal (`80`, not `80.0000`).
+fn point(value: f64) -> String {
+    let text = format!("{value:.4}");
+    if text.contains('.') {
+        text.trim_end_matches('0').trim_end_matches('.').to_string()
+    } else {
+        text
+    }
+}
+
+/// Fit the intrinsic image into the frame (pdfium XFA_DrawImage Fit case),
+/// anchored at the paragraph's default left/top, clipped to the frame.
+fn image_ops(frame: XfaBox, width: u32, height: u32, resource: &str) -> String {
+    let pixel_width = f64::from(width);
+    let pixel_height = f64::from(height);
+    if pixel_width <= 0.0 || pixel_height <= 0.0 {
+        return String::new();
+    }
+    let scale = (frame.width() / pixel_width).min(frame.height() / pixel_height);
+    let draw_width = pixel_width * scale;
+    let draw_height = pixel_height * scale;
+    let x = frame.left;
+    let y = frame.top - draw_height;
+    format!(
+        "q {}{} 0 0 {} {} {} cm /{} Do Q\n",
+        torcular_content::xfa_marks::text_clip_ops(frame),
+        point(draw_width),
+        point(draw_height),
+        point(x),
+        point(y),
+        resource
+    )
 }
 
 fn plan_text(search: &FontSearch, run: &XfaTextRun) -> Result<TextPlan, String> {
@@ -724,6 +1034,28 @@ mod tests {
             .map(|item| item.text.as_str())
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    /// The pdfium xfa_image_edit fixture: one dynamic XFA page with an
+    /// inline base64 mona_lisa.jpg (120x120 RGB).  Its page has no /Contents,
+    /// so add the "Please wait..." placeholder stream the writer's fallback
+    /// guard expects instead of relaxing that global predicate.
+    fn image_fixture() -> PdfFile {
+        let input =
+            PdfFile::from_bytes(include_bytes!("../tests/fixtures/xfa_image_edit.pdf").to_vec());
+        let mut document = input.document().expect("fixture document");
+        let page_id = *document.get_pages().values().next().expect("one page");
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET".to_vec(),
+        ));
+        document
+            .get_dictionary_mut(page_id)
+            .expect("page")
+            .set("Contents", Object::Reference(content_id));
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("save fixture");
+        PdfFile::from_bytes(bytes)
     }
 
     fn write(input: &PdfFile, options: XfaWriteOptions) -> (PdfFile, XfaWriteReport) {
@@ -1501,7 +1833,10 @@ mod tests {
         let expected_box = ink_bbox(&expected);
         let actual_box = ink_bbox(&actual);
         // The draw box is x 38..138, y 38..50 in device points at 72 dpi.
-        assert!(expected_box.0 < 100, "no ink inside the box: {expected_box:?}");
+        assert!(
+            expected_box.0 < 100,
+            "no ink inside the box: {expected_box:?}"
+        );
         assert!(actual_box.0 < 100, "no ink inside the box: {actual_box:?}");
         assert!(
             expected_box.2 <= 139,
@@ -1511,9 +1846,14 @@ mod tests {
             actual_box.2 <= 139,
             "writer paints past the 100pt box: {actual_box:?}"
         );
-        for (a, b) in [expected_box.0, expected_box.1, expected_box.2, expected_box.3]
-            .into_iter()
-            .zip([actual_box.0, actual_box.1, actual_box.2, actual_box.3])
+        for (a, b) in [
+            expected_box.0,
+            expected_box.1,
+            expected_box.2,
+            expected_box.3,
+        ]
+        .into_iter()
+        .zip([actual_box.0, actual_box.1, actual_box.2, actual_box.3])
         {
             assert!(
                 a.abs_diff(b) <= 2,
@@ -1534,7 +1874,124 @@ mod tests {
             .get_object(content_id)
             .and_then(Object::as_stream)
             .expect("content stream");
-        let content = String::from_utf8_lossy(&stream.get_plain_content().expect("plain")).into_owned();
+        let content =
+            String::from_utf8_lossy(&stream.get_plain_content().expect("plain")).into_owned();
         assert!(content.contains(" re W n "), "no clip operator: {content}");
+    }
+
+    #[test]
+    fn inline_base64_jpeg_becomes_a_dctdecode_image_xobject() {
+        let input = image_fixture();
+        let search = FontSearch::bundled();
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("image")),
+            "{:?}",
+            report.warnings
+        );
+
+        // The layout decoded the template's base64 content to the exact JPEG.
+        let source = input.document().expect("source");
+        let source_page = *source.get_pages().values().next().expect("page");
+        let layouts =
+            torcular_content::layout_xfa_pages(&source, source_page, &search, false, true, true)
+                .expect("layout");
+        let expected = layouts[0]
+            .items
+            .iter()
+            .find_map(
+                |item| match item.image.as_ref().map(|image| &image.source) {
+                    Some(XfaImageSource::Inline(data)) => Some(data.as_ref().clone()),
+                    _ => None,
+                },
+            )
+            .expect("layout image");
+        assert_eq!(expected.len(), 6167);
+        assert_eq!(&expected[..3], &[0xFF, 0xD8, 0xFF]);
+
+        let document = output.document().expect("parse output");
+        let page_id = *document.get_pages().values().next().expect("page");
+        let page = document.get_dictionary(page_id).expect("page dict");
+        let resources = page
+            .get(b"Resources")
+            .and_then(|object| document.dereference(object))
+            .map(|(_, object)| object)
+            .and_then(Object::as_dict)
+            .expect("resources");
+        let xobjects = resources
+            .get(b"XObject")
+            .and_then(|object| document.dereference(object))
+            .map(|(_, object)| object)
+            .and_then(Object::as_dict)
+            .expect("xobjects");
+        assert_eq!(xobjects.len(), 1, "exactly one image XObject");
+        let (name, object) = xobjects.iter().next().expect("one xobject");
+        assert_eq!(name.as_slice(), b"XFI0");
+        let image_id = object.as_reference().expect("image reference");
+        let image = document
+            .get_object(image_id)
+            .and_then(Object::as_stream)
+            .expect("image stream");
+        let dict = &image.dict;
+        assert_eq!(
+            dict.get(b"Subtype")
+                .and_then(Object::as_name)
+                .expect("subtype"),
+            b"Image"
+        );
+        assert_eq!(
+            dict.get(b"Width").and_then(Object::as_i64).expect("width"),
+            120
+        );
+        assert_eq!(
+            dict.get(b"Height")
+                .and_then(Object::as_i64)
+                .expect("height"),
+            120
+        );
+        assert_eq!(
+            dict.get(b"ColorSpace")
+                .and_then(Object::as_name)
+                .expect("colorspace"),
+            b"DeviceRGB"
+        );
+        assert_eq!(
+            dict.get(b"BitsPerComponent")
+                .and_then(Object::as_i64)
+                .expect("bits"),
+            8
+        );
+        assert_eq!(
+            dict.get(b"Filter")
+                .and_then(Object::as_name)
+                .expect("filter"),
+            b"DCTDecode"
+        );
+        assert_eq!(image.content, expected, "stream is the original JPEG bytes");
+
+        let content_id = page
+            .get(b"Contents")
+            .and_then(Object::as_reference)
+            .expect("contents");
+        let content = document
+            .get_object(content_id)
+            .and_then(Object::as_stream)
+            .expect("content stream")
+            .get_plain_content()
+            .expect("plain content");
+        let content = String::from_utf8_lossy(&content).into_owned();
+        assert!(
+            content.contains("80 0 0 80 18 694 cm"),
+            "fit matrix missing: {content}"
+        );
+        assert!(content.contains("/XFI0 Do"), "image Do missing: {content}");
+
+        // Rendered geometry: the 120x120 image covers (18,18)-(97,97),
+        // matching the pdfium golden's ink bbox.
+        let rgba = raster(&written_display_list(&document, 1, &search));
+        assert_eq!(ink_bbox(&rgba), (18, 18, 98, 98));
     }
 }

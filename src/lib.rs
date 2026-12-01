@@ -2240,42 +2240,55 @@ pub(crate) fn add_named_font_resource(
     name: &[u8],
     font_id: ObjectId,
 ) -> Result<(), WriteError> {
+    add_named_page_resource(document, page_id, b"Font", name, font_id)
+}
+
+/// Registers one object under a page's /Resources/<category> dictionary,
+/// creating the page resource dictionaries when absent.  Category is /Font or
+/// /XObject; the lookup follows the same reference-or-inline shapes.
+pub(crate) fn add_named_page_resource(
+    document: &mut Document,
+    page_id: ObjectId,
+    category: &[u8],
+    name: &[u8],
+    object_id: ObjectId,
+) -> Result<(), WriteError> {
     let resources_id = object_dict(document, page_id)
         .and_then(|page| page.get(b"Resources").and_then(Object::as_reference).ok());
 
     if let Some(resources_id) = resources_id {
-        let font_ref = document
+        let category_ref = document
             .get_dictionary(resources_id)
             .ok()
-            .and_then(|resources| resources.get(b"Font").and_then(Object::as_reference).ok());
-        if let Some(font_ref) = font_ref {
-            object_dict_mut(document, font_ref)
-                .ok_or_else(|| WriteError::Edit("font resource is not a dictionary".to_string()))?
-                .set(name.to_vec(), font_id);
+            .and_then(|resources| resources.get(category).and_then(Object::as_reference).ok());
+        if let Some(category_ref) = category_ref {
+            object_dict_mut(document, category_ref)
+                .ok_or_else(|| WriteError::Edit("resource is not a dictionary".to_string()))?
+                .set(name.to_vec(), object_id);
         } else {
             let resources = object_dict_mut(document, resources_id)
                 .ok_or_else(|| WriteError::Edit("resources is not a dictionary".to_string()))?;
-            if !resources.has(b"Font") {
-                resources.set(b"Font", Dictionary::new());
+            if !resources.has(category) {
+                resources.set(category.to_vec(), Dictionary::new());
             }
             resources
-                .get_mut(b"Font")
+                .get_mut(category)
                 .and_then(Object::as_dict_mut)
                 .map_err(|error| WriteError::Edit(error.to_string()))?
-                .set(name.to_vec(), font_id);
+                .set(name.to_vec(), object_id);
         }
         return Ok(());
     }
 
-    let font_ref = object_dict(document, page_id)
+    let category_ref = object_dict(document, page_id)
         .and_then(|page| page.get(b"Resources").ok())
         .and_then(|object| object.as_dict().ok())
-        .and_then(|resources| resources.get(b"Font").and_then(Object::as_reference).ok());
-    if let Some(font_ref) = font_ref {
+        .and_then(|resources| resources.get(category).and_then(Object::as_reference).ok());
+    if let Some(category_ref) = category_ref {
         document
-            .get_dictionary_mut(font_ref)
+            .get_dictionary_mut(category_ref)
             .map_err(|error| WriteError::Edit(error.to_string()))?
-            .set(name.to_vec(), font_id);
+            .set(name.to_vec(), object_id);
         return Ok(());
     }
 
@@ -2288,14 +2301,14 @@ pub(crate) fn add_named_font_resource(
         .get_mut(b"Resources")
         .and_then(Object::as_dict_mut)
         .map_err(|error| WriteError::Edit(error.to_string()))?;
-    if !resources.has(b"Font") {
-        resources.set(b"Font", Dictionary::new());
+    if !resources.has(category) {
+        resources.set(category.to_vec(), Dictionary::new());
     }
     resources
-        .get_mut(b"Font")
+        .get_mut(category)
         .and_then(Object::as_dict_mut)
         .map_err(|error| WriteError::Edit(error.to_string()))?
-        .set(name.to_vec(), font_id);
+        .set(name.to_vec(), object_id);
     Ok(())
 }
 

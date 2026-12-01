@@ -23,6 +23,20 @@ subsetter = "0.2"
 serde = { workspace = true }
 serde_json = "1"
 quick-xml = "0.42"
+# JPEG header parsing only (width/height/components); the stream bytes are
+# copied verbatim into a DCTDecode image XObject, never re-encoded.
+jpeg-decoder = "0.3"
+# PNG is an opt-in image format path: enabling `image-png` is the only thing
+# that compiles or links the decoder.
+png = { version = "0.18.1", optional = true }
+
+[features]
+default = []
+# Decode and embed inline PNG images (alpha/indexed PNGs still warn and skip).
+# Off by default so no PNG code or dependency is built.
+image-png = ["dep:png"]
+# Reserved for an opt-in native HTTP ImageProvider; the core writer only ships
+# the trait and an inline provider, so no network client is linked here.
 
 [dev-dependencies]
 # Raster/display-list parity tests: the XFA writer's page must produce the
