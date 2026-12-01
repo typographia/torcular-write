@@ -18,9 +18,10 @@ use torcular_content::xfa_marks::{barcode_ops, border_ops, special_ui_ops, text_
 use torcular_content::{xfa_substitute_face, FontSearch, SubstituteFont};
 use torcular_syntax::lopdf::{dictionary, Dictionary, ObjectId, Stream};
 use torcular_syntax::{Document, Object, PdfFile};
+use torcular_xfa::image::{image_placement, jpeg_dpi};
 use torcular_xfa::layout::{
-    XfaBox, XfaImageAspect, XfaImageFormat, XfaImageSource, XfaItem, XfaItemKind,
-    XfaTextRun, ASCENT_FACTOR,
+    XfaBox, XfaHAlign, XfaImageAspect, XfaImageFormat, XfaImageSource, XfaItem, XfaItemKind,
+    XfaTextRun, XfaVAlign, ASCENT_FACTOR,
 };
 use torcular_xfa::XfaForm;
 
@@ -249,13 +250,20 @@ enum ItemPlan {
 
 /// One image that will become an image XObject.  The frame is the XFA
 /// widget/content box; the intrinsic size comes from the encoded bytes, and
-/// Fit scaling is applied when the operators are emitted.
+/// the shared [image_placement] geometry resolves aspect and alignment when
+/// the operators are emitted.
 struct ImagePlan {
     /// Per-page image ordinal, used as the XObject name (`XFI{n}`).
     index: usize,
     frame: XfaBox,
     data: Arc<Vec<u8>>,
     format: XfaImageFormat,
+    aspect: XfaImageAspect,
+    h_align: XfaHAlign,
+    v_align: XfaVAlign,
+    /// Physical resolution for `aspect="actual"`: the JPEG JFIF density
+    /// when declared, 96 dpi otherwise.
+    dpi: f64,
 }
 
 struct PageFont {
@@ -431,7 +439,7 @@ fn write_page(
             }
             ItemPlan::Image(plan) => match embed_image(document, page_id, plan) {
                 Ok((width, height, resource)) => {
-                    ops.push_str(&image_ops(plan.frame, width, height, &resource));
+                    ops.push_str(&image_ops(plan, width, height, &resource));
                 }
                 Err(message) => warnings.push(format!("{}: {message}", item.name)),
             },
@@ -472,9 +480,10 @@ fn show_text(text: &str, gids: &[u16], word_spacing: f64, size: f64) -> String {
     out
 }
 
-/// Validates an image item and asks the provider for its bytes.  Aspect and
-/// format support are writer concerns; a skip is reported through the item
-/// name by the caller and never fails the page.
+/// Validates an image item and asks the provider for its bytes.  Every
+/// aspect and alignment is carried into [ImagePlan]; only an unsupported
+/// container format skips the image, reported through the item name by the
+/// caller and never failing the page.
 fn plan_image(
     item: &XfaItem,
     index: usize,
@@ -484,12 +493,6 @@ fn plan_image(
         .image
         .as_ref()
         .ok_or_else(|| "image item has no payload; image skipped".to_string())?;
-    if image.aspect != XfaImageAspect::Fit {
-        return Err(format!(
-            "image aspect {:?} is not implemented; image skipped",
-            image.aspect
-        ));
-    }
     let data = provider.resolve(&image.source)?;
     let format = match image.format {
         XfaImageFormat::Unknown => torcular_xfa::layout::image_format(&data),
@@ -501,11 +504,21 @@ fn plan_image(
             image.content_type
         ));
     }
+    // `aspect="actual"` uses the stream's JFIF density when it declares one.
+    // PNG has no equivalent here yet, so it keeps the 96 dpi default.
+    let dpi = match format {
+        XfaImageFormat::Jpeg => jpeg_dpi(&data).unwrap_or(96.0),
+        _ => 96.0,
+    };
     Ok(ImagePlan {
         index,
         frame: item.rect,
         data,
         format,
+        aspect: image.aspect,
+        h_align: image.h_align,
+        v_align: image.v_align,
+        dpi,
     })
 }
 
@@ -693,26 +706,28 @@ fn point(value: f64) -> String {
     }
 }
 
-/// Fit the intrinsic image into the frame (pdfium XFA_DrawImage Fit case),
-/// anchored at the paragraph's default left/top, clipped to the frame.
-fn image_ops(frame: XfaBox, width: u32, height: u32, resource: &str) -> String {
-    let pixel_width = f64::from(width);
-    let pixel_height = f64::from(height);
-    if pixel_width <= 0.0 || pixel_height <= 0.0 {
+/// Emits the image `q/clip/cm/Do/Q` with the rectangle resolved by the
+/// shared [image_placement] geometry: the same aspect scaling and
+/// `hAlign`/`vAlign` anchoring the painter applies, clipped to the frame.
+fn image_ops(plan: &ImagePlan, width: u32, height: u32, resource: &str) -> String {
+    let Some(placement) = image_placement(
+        plan.frame,
+        f64::from(width),
+        f64::from(height),
+        plan.aspect,
+        plan.dpi,
+        plan.h_align,
+        plan.v_align,
+    ) else {
         return String::new();
-    }
-    let scale = (frame.width() / pixel_width).min(frame.height() / pixel_height);
-    let draw_width = pixel_width * scale;
-    let draw_height = pixel_height * scale;
-    let x = frame.left;
-    let y = frame.top - draw_height;
+    };
     format!(
         "q {}{} 0 0 {} {} {} cm /{} Do Q\n",
-        torcular_content::xfa_marks::text_clip_ops(frame),
-        point(draw_width),
-        point(draw_height),
-        point(x),
-        point(y),
+        torcular_content::xfa_marks::text_clip_ops(plan.frame),
+        point(placement.width),
+        point(placement.height),
+        point(placement.x),
+        point(placement.y),
         resource
     )
 }
@@ -2184,5 +2199,136 @@ mod tests {
                 "{needle:?} PNG must not add an image XObject"
             );
         }
+    }
+
+    /// The fixture's XFA template XML (the inline 120x120 JPEG lives there).
+    fn image_template() -> String {
+        let file =
+            PdfFile::from_bytes(include_bytes!("../tests/fixtures/xfa_image_edit.pdf").to_vec());
+        let document = file.document().expect("fixture document");
+        XfaForm::from_document(&document)
+            .expect("xfa packets")
+            .expect("xfa form")
+            .packet("template")
+            .expect("template packet")
+            .to_string()
+    }
+
+    /// One plan for the fixture's 425x80 field at (18, 18), with no bytes to
+    /// embed: image_ops only needs the geometry.
+    fn plan(aspect: XfaImageAspect, h: XfaHAlign, v: XfaVAlign, dpi: f64) -> ImagePlan {
+        ImagePlan {
+            index: 0,
+            frame: XfaBox {
+                left: 18.0,
+                bottom: 18.0,
+                right: 443.0,
+                top: 98.0,
+            },
+            data: Arc::new(Vec::new()),
+            format: XfaImageFormat::Jpeg,
+            aspect,
+            h_align: h,
+            v_align: v,
+            dpi,
+        }
+    }
+
+    #[test]
+    fn image_ops_follow_every_aspect_and_alignment() {
+        // Fit/Height: min(425, 80) -> 80x80 at the frame's top-left.
+        let fit = image_ops(
+            &plan(XfaImageAspect::Fit, XfaHAlign::Left, XfaVAlign::Top, 96.0),
+            120,
+            120,
+            "XFI0",
+        );
+        assert!(fit.contains("80 0 0 80 18 18 cm"), "{fit}");
+        assert!(
+            fit.contains("18.0000 18.0000 425.0000 80.0000 re W n"),
+            "clip to frame: {fit}"
+        );
+        let height = image_ops(
+            &plan(XfaImageAspect::Height, XfaHAlign::Left, XfaVAlign::Top, 96.0),
+            120,
+            120,
+            "XFI0",
+        );
+        assert!(height.contains("80 0 0 80 18 18 cm"), "{height}");
+
+        // Width fills 425, so the horizontal centre adds no offset; the
+        // vertical middle is 18 + (80 - 425) / 2 = -154.5.  The frame clip
+        // keeps the visible 80 pt.
+        let width = image_ops(
+            &plan(XfaImageAspect::Width, XfaHAlign::Center, XfaVAlign::Middle, 96.0),
+            120,
+            120,
+            "XFI0",
+        );
+        assert!(width.contains("425 0 0 425 18 -154.5 cm"), "{width}");
+
+        // None: intrinsic 120x120, right/bottom anchored.
+        let none = image_ops(
+            &plan(XfaImageAspect::None, XfaHAlign::Right, XfaVAlign::Bottom, 96.0),
+            120,
+            120,
+            "XFI0",
+        );
+        assert!(none.contains("120 0 0 120 323 18 cm"), "{none}");
+
+        // Actual at 96 dpi is 120 * 72/96 = 90x90; 72 dpi is the identity.
+        let actual = image_ops(
+            &plan(XfaImageAspect::Actual, XfaHAlign::Left, XfaVAlign::Top, 96.0),
+            120,
+            120,
+            "XFI0",
+        );
+        assert!(actual.contains("90 0 0 90 18 8 cm"), "{actual}");
+        let actual72 = image_ops(
+            &plan(XfaImageAspect::Actual, XfaHAlign::Left, XfaVAlign::Top, 72.0),
+            120,
+            120,
+            "XFI0",
+        );
+        assert!(actual72.contains("120 0 0 120 18 -22 cm"), "{actual72}");
+    }
+
+    #[test]
+    fn written_page_places_a_width_image_like_the_painter() {
+        let template = image_template();
+        let patched = template.replace(
+            r#"<image contentType="image/jpg">"#,
+            r#"<image contentType="image/jpg" aspect="width" hAlign="center" vAlign="middle">"#,
+        );
+        assert_ne!(patched, template, "fixture carries the image element");
+        let input = build(&patched, 1, 0);
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(
+            !report.warnings.iter().any(|warning| warning.contains("image")),
+            "{:?}",
+            report.warnings
+        );
+        let document = output.document().expect("parse output");
+        let page_id = *document.get_pages().values().next().expect("page");
+        let page = document.get_dictionary(page_id).expect("page dict");
+        let content_id = page
+            .get(b"Contents")
+            .and_then(Object::as_reference)
+            .expect("contents");
+        let content = document
+            .get_object(content_id)
+            .and_then(Object::as_stream)
+            .expect("content stream")
+            .get_plain_content()
+            .expect("plain content");
+        let content = String::from_utf8_lossy(&content).into_owned();
+        // Same matrix the painter builds from image_placement(): 425x425 at
+        // (18, 521.5), middle-anchored in the 694..774 frame.
+        assert!(content.contains("425 0 0 425 18 521.5 cm"), "{content}");
+        assert!(
+            content.contains("18.0000 694.0000 425.0000 80.0000 re W n"),
+            "{content}"
+        );
+        assert!(content.contains("/XFI0 Do"), "{content}");
     }
 }
