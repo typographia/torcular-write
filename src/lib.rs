@@ -132,6 +132,12 @@ pub struct OverlayText {
     /// joined scripts fall back to `Tj`.  Off (the default) is byte-identical
     /// to the unshaped writer.
     pub shaped: bool,
+    /// Marked-content id of the source line this text replaces.  When set,
+    /// the writer wraps the painted text in `/P <</MCID m>> BDC … EMC` so a
+    /// structure-order text extractor still finds it through the page's
+    /// existing `/StructParents` / ParentTree.  `None` (the default) keeps
+    /// the historical unmarked byte stream.
+    pub mcid: Option<u32>,
 }
 
 /// What the surgical write did to one page, for the QA report.
@@ -513,14 +519,25 @@ impl PdfWriter {
         let mut stripped = Vec::with_capacity(page_numbers.len());
         for page in page_numbers {
             let page_id = pages[&page];
+            // Each overlay MCID is re-emitted in the appended content stream,
+            // so the now-empty source BDC/EMC pair has to be spliced out
+            // (ISO 32000-1 §14.8.4.4: one sequence per MCID on a page).
+            let unmark: std::collections::BTreeSet<u32> = items
+                .iter()
+                .filter(|item| item.page == page)
+                .filter_map(|item| item.mcid)
+                .collect();
             let stats = match selection.and_then(|selection| selection.get(&page)) {
-                Some(boxes) => crate::translate::strip_text_spans_in_place(
+                Some(boxes) => crate::translate::strip_text_spans_in_place_unmark(
                     &mut document,
                     page_id,
                     boxes,
                     search,
+                    &unmark,
                 )?,
-                None => crate::translate::strip_text_in_place(&mut document, page_id)?,
+                None => {
+                    crate::translate::strip_text_in_place_unmark(&mut document, page_id, &unmark)?
+                }
             };
             stripped.push(StrippedPageStats { page, stats });
         }
@@ -1889,31 +1906,34 @@ fn overlay_content_cjk(
         )
     });
     let mut operations = cover_operations(item.cover);
-    operations.extend([
-        Operation::new("q", vec![]),
-        Operation::new("BT", vec![]),
-        Operation::new(
-            "Tf",
-            vec![
-                Object::Name(b"FOverlay".to_vec().into()),
-                Object::Real(item.size.max(0.1)),
-            ],
-        ),
-        Operation::new(
-            "Tm",
-            vec![
-                Object::Real(1.0),
-                Object::Real(0.0),
-                Object::Real(0.0),
-                Object::Real(1.0),
-                Object::Real(item.x),
-                Object::Real(item.y),
-            ],
-        ),
-        show,
-        Operation::new("ET", vec![]),
-        Operation::new("Q", vec![]),
-    ]);
+    operations.extend(mcid_wrap(
+        item,
+        vec![
+            Operation::new("q", vec![]),
+            Operation::new("BT", vec![]),
+            Operation::new(
+                "Tf",
+                vec![
+                    Object::Name(b"FOverlay".to_vec().into()),
+                    Object::Real(item.size.max(0.1)),
+                ],
+            ),
+            Operation::new(
+                "Tm",
+                vec![
+                    Object::Real(1.0),
+                    Object::Real(0.0),
+                    Object::Real(0.0),
+                    Object::Real(1.0),
+                    Object::Real(item.x),
+                    Object::Real(item.y),
+                ],
+            ),
+            show,
+            Operation::new("ET", vec![]),
+            Operation::new("Q", vec![]),
+        ],
+    ));
     Content { operations }
         .encode()
         .map_err(|error| WriteError::Edit(error.to_string()))
@@ -2034,6 +2054,30 @@ pub(crate) fn win_ansi_code(ch: char) -> Option<u8> {
     }
 }
 
+/// Wrap the painted text in a single tagged marked-content sequence.
+///
+/// ISO 32000-1 §14.8.4.4 keys each content sequence by an MCID that is unique
+/// within the page's concatenated content streams.  The surgical strip has
+/// already removed the source show operators; the caller removes the now
+/// empty BDC/EMC pair for this MCID, so this wrapper becomes the one sequence
+/// the parent tree resolves.  `None` changes no bytes at all.
+fn mcid_wrap(item: &OverlayText, mut text_ops: Vec<Operation>) -> Vec<Operation> {
+    let Some(mcid) = item.mcid else {
+        return text_ops;
+    };
+    let mut wrapped = Vec::with_capacity(text_ops.len() + 2);
+    wrapped.push(Operation::new(
+        "BDC",
+        vec![
+            Object::Name(b"P".to_vec().into()),
+            Object::Dictionary(dictionary! { "MCID" => Object::Integer(i64::from(mcid)) }),
+        ],
+    ));
+    wrapped.append(&mut text_ops);
+    wrapped.push(Operation::new("EMC", vec![]));
+    wrapped
+}
+
 fn overlay_content(item: &OverlayText) -> Result<Vec<u8>, WriteError> {
     let mut encoded = Vec::with_capacity(item.text.len());
     for ch in item.text.chars() {
@@ -2045,31 +2089,34 @@ fn overlay_content(item: &OverlayText) -> Result<Vec<u8>, WriteError> {
         encoded.push(code);
     }
     let mut operations = cover_operations(item.cover);
-    operations.extend([
-        Operation::new("q", vec![]),
-        Operation::new("BT", vec![]),
-        Operation::new(
-            "Tf",
-            vec![
-                Object::Name(b"FOverlay".to_vec().into()),
-                Object::Real(item.size.max(0.1)),
-            ],
-        ),
-        Operation::new(
-            "Tm",
-            vec![
-                Object::Real(1.0),
-                Object::Real(0.0),
-                Object::Real(0.0),
-                Object::Real(1.0),
-                Object::Real(item.x),
-                Object::Real(item.y),
-            ],
-        ),
-        Operation::new("Tj", vec![Object::string_literal(encoded)]),
-        Operation::new("ET", vec![]),
-        Operation::new("Q", vec![]),
-    ]);
+    operations.extend(mcid_wrap(
+        item,
+        vec![
+            Operation::new("q", vec![]),
+            Operation::new("BT", vec![]),
+            Operation::new(
+                "Tf",
+                vec![
+                    Object::Name(b"FOverlay".to_vec().into()),
+                    Object::Real(item.size.max(0.1)),
+                ],
+            ),
+            Operation::new(
+                "Tm",
+                vec![
+                    Object::Real(1.0),
+                    Object::Real(0.0),
+                    Object::Real(0.0),
+                    Object::Real(1.0),
+                    Object::Real(item.x),
+                    Object::Real(item.y),
+                ],
+            ),
+            Operation::new("Tj", vec![Object::string_literal(encoded)]),
+            Operation::new("ET", vec![]),
+            Operation::new("Q", vec![]),
+        ],
+    ));
     Content { operations }
         .encode()
         .map_err(|error| WriteError::Edit(error.to_string()))
@@ -2788,6 +2835,7 @@ mod tests {
                 text: "Hallo".to_string(),
                 cover: None,
                 shaped: false,
+                mcid: None,
             }],
             None,
             WriteMode::Incremental,
@@ -3380,6 +3428,7 @@ mod tests {
                 text: "Hello".to_string(),
                 cover: None,
                 shaped: false,
+                mcid: None,
             }],
         )
         .unwrap();
@@ -3404,6 +3453,7 @@ mod tests {
                 text: "café €".to_string(),
                 cover: None,
                 shaped: false,
+                mcid: None,
             }],
         )
         .unwrap();
@@ -3424,6 +3474,7 @@ mod tests {
                 text: "日本語".to_string(),
                 cover: None,
                 shaped: false,
+                mcid: None,
             }],
         )
         .unwrap_err();
@@ -3486,6 +3537,7 @@ mod tests {
                 text: text.to_string(),
                 cover: None,
                 shaped,
+                mcid: None,
             }],
             Some(bundled_fallback_font()),
             WriteMode::Full,
@@ -3562,6 +3614,7 @@ mod tests {
                 text: "fi".to_string(),
                 cover: None,
                 shaped: true,
+                mcid: None,
             }],
             Some(liga),
             WriteMode::Full,
@@ -3612,5 +3665,219 @@ mod tests {
         assert_eq!(&output[..bytes.len()], &bytes[..]);
         let reparsed = Document::load_mem(&output).unwrap();
         assert_eq!(reparsed.get_pages().len(), 1);
+    }
+
+    /// Mirrors `torcular-content/src/structure.rs::tagged_document()` (the
+    /// fixture is test-private there): Document → Part → P(MCID 0, /Alt).
+    fn tagged_document(content: &[u8]) -> (Document, ObjectId) {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let page_id = doc.new_object_id();
+        let struct_root_id = doc.new_object_id();
+        let part_id = doc.new_object_id();
+        let p_elem_id = doc.new_object_id();
+        let parent_tree_id = doc.new_object_id();
+        let content_id = doc.add_object(Stream::new(Dictionary::default(), content.to_vec()));
+        let font_id = doc.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        doc.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Page",
+                "Parent" => Object::Reference(pages_id),
+                "Contents" => Object::Reference(content_id),
+                "StructParents" => Object::Integer(0),
+                "Resources" => dictionary! {
+                    "Font" => dictionary! { "F1" => Object::Reference(font_id) },
+                },
+            }),
+        );
+        doc.objects.insert(
+            p_elem_id,
+            Object::Dictionary(dictionary! {
+                "Type" => Object::Name(b"StructElem".to_vec().into()),
+                "S" => Object::Name(b"P".to_vec().into()),
+                "P" => Object::Reference(part_id),
+                "Pg" => Object::Reference(page_id),
+                "K" => vec![Object::Integer(0)],
+                "A" => dictionary! {
+                    "O" => Object::Name(b"Layout".to_vec().into()),
+                    "Alt" => Object::String(b"a paragraph".to_vec().into(), StringFormat::Literal),
+                },
+            }),
+        );
+        doc.objects.insert(
+            part_id,
+            Object::Dictionary(dictionary! {
+                "Type" => Object::Name(b"StructElem".to_vec().into()),
+                "S" => Object::Name(b"Custom".to_vec().into()),
+                "P" => Object::Reference(struct_root_id),
+                "K" => vec![Object::Reference(p_elem_id)],
+            }),
+        );
+        doc.objects.insert(
+            struct_root_id,
+            Object::Dictionary(dictionary! {
+                "Type" => Object::Name(b"StructTreeRoot".to_vec().into()),
+                "K" => vec![Object::Reference(part_id)],
+                "RoleMap" => dictionary! { "Custom" => Object::Name(b"Section".to_vec().into()) },
+                "ParentTree" => Object::Reference(parent_tree_id),
+            }),
+        );
+        doc.objects.insert(
+            parent_tree_id,
+            Object::Dictionary(dictionary! {
+                "Nums" => vec![
+                    Object::Integer(0),
+                    Object::Array(vec![Object::Reference(p_elem_id)]),
+                ],
+            }),
+        );
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => Object::Integer(1),
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+            "StructTreeRoot" => Object::Reference(struct_root_id),
+            "MarkInfo" => dictionary! { "Marked" => true },
+        });
+        doc.trailer.set("Root", catalog_id);
+        (doc, page_id)
+    }
+
+    #[test]
+    fn overlay_without_mcid_keeps_the_unmarked_bytes() {
+        let plain = overlay_content(&OverlayText {
+            page: 1,
+            x: 10.0,
+            y: 100.0,
+            size: 12.0,
+            text: "hello".to_string(),
+            cover: None,
+            shaped: false,
+            mcid: None,
+        })
+        .unwrap();
+        let plain = String::from_utf8_lossy(&plain);
+        assert!(!plain.contains("BDC") && !plain.contains("EMC"));
+
+        let tagged = overlay_content(&OverlayText {
+            mcid: Some(4),
+            ..OverlayText {
+                page: 1,
+                x: 10.0,
+                y: 100.0,
+                size: 12.0,
+                text: "hello".to_string(),
+                cover: None,
+                shaped: false,
+                mcid: None,
+            }
+        })
+        .unwrap();
+        let tagged = String::from_utf8_lossy(&tagged);
+        assert!(tagged.contains("/P <</MCID 4>> BDC"), "{tagged}");
+        assert!(tagged.contains("EMC"), "{tagged}");
+    }
+
+    #[test]
+    fn tagged_surgical_overlay_is_readable_in_structure_order() {
+        let (mut doc, page_id) =
+            tagged_document(b"BT /F1 12 Tf 10 100 Td /P <</MCID 0>> BDC (hello) Tj EMC ET");
+        let unmark = BTreeSet::from([0u32]);
+        crate::translate::strip_text_in_place_unmark(&mut doc, page_id, &unmark).unwrap();
+
+        // Reusing MCID 0 must not leave a second, emptied sequence with the
+        // same id in the page's concatenated content streams.
+        let contents = doc
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"Contents")
+            .unwrap()
+            .clone();
+        let ids: Vec<ObjectId> = match contents {
+            Object::Array(items) => items
+                .into_iter()
+                .filter_map(|item| item.as_reference().ok())
+                .collect(),
+            other => vec![other.as_reference().unwrap()],
+        };
+        let mut source = Vec::new();
+        for id in ids {
+            if let Ok(stream) = doc.get_object(id).and_then(Object::as_stream) {
+                source.extend(stream.get_plain_content().unwrap());
+            }
+        }
+        let source = String::from_utf8_lossy(&source);
+        assert!(!source.contains("BDC"), "source tag survived: {source}");
+        assert!(
+            !source.contains("(hello)"),
+            "source text survived: {source}"
+        );
+
+        write_overlay_body(
+            &mut doc,
+            &[OverlayText {
+                page: 1,
+                x: 10.0,
+                y: 100.0,
+                size: 12.0,
+                text: "translated".to_string(),
+                cover: None,
+                shaped: false,
+                mcid: Some(0),
+            }],
+            None,
+        )
+        .unwrap();
+
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let input = PdfFile::from_bytes(bytes);
+        let document = input.document().unwrap();
+        let tree = torcular_content::structure::document_structure(&document).unwrap();
+        let pid = *document.get_pages().get(&1).unwrap();
+        let marked = torcular_content::structure::page_marked_content(&document, &tree, pid);
+        assert_eq!(marked.len(), 1, "parent tree must still resolve MCID 0");
+        assert_eq!(marked[0].0, 0);
+        assert_eq!(marked[0].1.structure_type, "P");
+
+        let info = torcular_content::document_info(&document).unwrap();
+        let page = info.pages.iter().find(|page| page.index == 1).unwrap();
+        let mut interpreter = torcular_content::Interpreter::for_page_with_search(
+            &document,
+            page.object_id,
+            page.index,
+            page.page_box.clone(),
+            &FontSearch::default(),
+        );
+        interpreter.run_page(&document, page.object_id).unwrap();
+        let (layout, _display_list) = interpreter.finish_page();
+        assert!(!layout.glyphs.is_empty());
+        assert!(layout
+            .glyphs
+            .iter()
+            .all(|glyph| layout.styles[glyph.style as usize].mcid() == Some(0)));
+        assert_eq!(layout.line_mcid(&layout.blocks[0].lines[0]), Some(0));
+
+        let text_page =
+            torcular_content::textpage::structure_text_page(&document, pid, &layout).unwrap();
+        assert!(
+            text_page
+                .lines
+                .iter()
+                .any(|line| line.text.contains("translated")),
+            "structure order lost the translation: {:?}",
+            text_page.lines
+        );
     }
 }
