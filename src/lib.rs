@@ -10,6 +10,7 @@ mod select;
 pub mod translate;
 pub mod formfill;
 pub mod xfa_datasets;
+pub mod xfa_image;
 pub mod xfa_pages;
 pub mod xfdf;
 
