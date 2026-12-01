@@ -944,6 +944,7 @@ fn flatten(document: &mut Document) -> Result<bool, WriteError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::xfa_image::CallbackImageProvider;
     use torcular_content::{paint_xfa_page_with_options, XfaPaintOutcome};
     use torcular_layout::PageBox;
     use torcular_syntax::lopdf::dictionary;
@@ -2003,6 +2004,153 @@ mod tests {
         assert_eq!(ink_bbox(&rgba), (18, 18, 98, 98));
     }
 
+    /// A dynamic-XFA template whose only body item is an `href` image, so the
+    /// bytes can only come from an [ImageProvider].
+    fn href_template(href: &str) -> String {
+        format!(
+            r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+      <subform name="form1" layout="tb">
+        <pageSet>
+          <pageArea name="Page1">
+            <contentArea x="18pt" y="18pt" w="576pt" h="756pt"/>
+            <medium short="612pt" long="792pt"/>
+          </pageArea>
+        </pageSet>
+        <subform w="576pt" h="756pt">
+          <field name="ImageField" x="18pt" y="18pt" w="80pt" h="80pt">
+            <ui><imageEdit data="embed"/></ui>
+            <value><image contentType="image/jpg" aspect="fit" href="{href}"/></value>
+          </field>
+        </subform>
+      </subform>
+    </template>"#
+        )
+    }
+
+    /// The fixture's inline mona_lisa.jpg, reused as the bytes a host
+    /// callback would hand back for an href.
+    fn fixture_jpeg() -> Vec<u8> {
+        let input = image_fixture();
+        let source = input.document().expect("source");
+        let source_page = *source.get_pages().values().next().expect("page");
+        let layouts = torcular_content::layout_xfa_pages(
+            &source,
+            source_page,
+            &FontSearch::bundled(),
+            false,
+            true,
+            true,
+        )
+        .expect("layout");
+        layouts[0]
+            .items
+            .iter()
+            .find_map(
+                |item| match item.image.as_ref().map(|image| &image.source) {
+                    Some(XfaImageSource::Inline(data)) => Some(data.as_ref().clone()),
+                    _ => None,
+                },
+            )
+            .expect("inline jpeg")
+    }
+
+    #[test]
+    fn callback_provider_embeds_an_href_jpeg() {
+        let input = build(&href_template("mona.jpg"), 1, 0);
+        let jpeg = fixture_jpeg();
+        let expected = jpeg.clone();
+        let provider = CallbackImageProvider::new(move |href: &str| {
+            assert_eq!(href, "mona.jpg");
+            Ok(jpeg.clone())
+        });
+        let (bytes, report) = write_xfa_pages_with_provider(
+            &input,
+            &FontSearch::bundled(),
+            XfaWriteOptions::default(),
+            &provider,
+        )
+        .expect("write with callback provider");
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("image")),
+            "{:?}",
+            report.warnings
+        );
+
+        let output = PdfFile::from_bytes(bytes);
+        let document = output.document().expect("output document");
+        let xobjects = page_xobjects(&document);
+        assert_eq!(xobjects.len(), 1, "exactly one image XObject: {xobjects:?}");
+        let (name, object) = xobjects.iter().next().expect("one xobject");
+        assert_eq!(name.as_slice(), b"XFI0");
+        let image_id = object.as_reference().expect("image reference");
+        let image = document
+            .get_object(image_id)
+            .and_then(Object::as_stream)
+            .expect("image stream");
+        assert_eq!(
+            image.dict.get(b"Filter").and_then(Object::as_name).unwrap(),
+            b"DCTDecode"
+        );
+        assert_eq!(
+            image.dict.get(b"Width").and_then(Object::as_i64).unwrap(),
+            120
+        );
+        assert_eq!(
+            image.dict.get(b"Height").and_then(Object::as_i64).unwrap(),
+            120
+        );
+        // The provider's bytes are embedded verbatim, not re-encoded.
+        assert_eq!(image.content.as_slice(), expected.as_slice());
+    }
+
+    #[test]
+    fn default_provider_warns_on_href_and_embeds_nothing() {
+        let input = build(&href_template("mona.jpg"), 1, 0);
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("needs an image provider")),
+            "{:?}",
+            report.warnings
+        );
+        let document = output.document().expect("parse output");
+        assert!(
+            page_xobjects(&document).is_empty(),
+            "skipped image must leave no /XObject"
+        );
+    }
+
+    #[test]
+    fn callback_provider_refuses_a_file_href() {
+        let input = build(&href_template("file:///etc/passwd"), 1, 0);
+        let provider = CallbackImageProvider::new(|_: &str| -> Result<Vec<u8>, String> {
+            panic!("the host must not resolve a file: href")
+        });
+        let (bytes, report) = write_xfa_pages_with_provider(
+            &input,
+            &FontSearch::bundled(),
+            XfaWriteOptions::default(),
+            &provider,
+        )
+        .expect("write");
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("scheme") && warning.contains("image skipped")),
+            "{:?}",
+            report.warnings
+        );
+        let output = PdfFile::from_bytes(bytes);
+        let document = output.document().expect("document");
+        assert!(page_xobjects(&document).is_empty());
+    }
+
     // A 4x4 8-bit RGB PNG (filter 0 on every scanline): the top two rows are
     // red, the bottom two blue.  The long flat runs keep the Flate stream
     // well under Stream::compress's 19-byte saving threshold, while a
@@ -2074,8 +2222,11 @@ mod tests {
         let input = build(&png_template("image/png", PNG_RGB_4X4), 1, 0);
         let (output, report) = write(&input, XfaWriteOptions::default());
         assert!(
-            report.warnings.iter().any(|warning| warning.contains("ImageField")
-                && warning.contains("requires the image-png feature")),
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("ImageField")
+                    && warning.contains("requires the image-png feature")),
             "expected the feature gate warning: {:?}",
             report.warnings
         );
@@ -2105,7 +2256,9 @@ mod tests {
         assert_eq!(name.as_slice(), b"XFI0");
         let dict = &image.dict;
         assert_eq!(
-            dict.get(b"Subtype").and_then(Object::as_name).expect("subtype"),
+            dict.get(b"Subtype")
+                .and_then(Object::as_name)
+                .expect("subtype"),
             b"Image"
         );
         assert_eq!(
@@ -2113,7 +2266,9 @@ mod tests {
             4
         );
         assert_eq!(
-            dict.get(b"Height").and_then(Object::as_i64).expect("height"),
+            dict.get(b"Height")
+                .and_then(Object::as_i64)
+                .expect("height"),
             4
         );
         assert_eq!(
@@ -2133,11 +2288,7 @@ mod tests {
         let mut expected = Vec::new();
         for y in 0..4u32 {
             for _ in 0..4u32 {
-                expected.extend(if y < 2 {
-                    [255, 0, 0]
-                } else {
-                    [0, 0, 255]
-                });
+                expected.extend(if y < 2 { [255, 0, 0] } else { [0, 0, 255] });
             }
         }
         assert_eq!(
@@ -2153,7 +2304,10 @@ mod tests {
 
         let page_id = *document.get_pages().values().next().expect("page");
         let content = String::from_utf8_lossy(&document.get_page_content(page_id)).into_owned();
-        assert!(content.contains("80 0 0 80"), "fit matrix missing: {content}");
+        assert!(
+            content.contains("80 0 0 80"),
+            "fit matrix missing: {content}"
+        );
         assert!(content.contains("/XFI0 Do"), "image Do missing: {content}");
     }
 
@@ -2173,8 +2327,10 @@ mod tests {
             let input = build(&png_template(content_type, base64), 1, 0);
             let (output, report) = write(&input, XfaWriteOptions::default());
             assert!(
-                report.warnings.iter().any(|warning| warning.contains("ImageField")
-                    && warning.contains(needle)),
+                report
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("ImageField") && warning.contains(needle)),
                 "expected a {needle:?} skip warning: {:?}",
                 report.warnings
             );
