@@ -1782,15 +1782,34 @@ pub(crate) fn create_subset_font<'a>(
     base_name: &str,
     face_index: u32,
 ) -> Result<(ObjectId, subsetter::GlyphRemapper), WriteError> {
-    let mut glyphs = std::collections::BTreeMap::<u16, char>::new();
+    let mut glyphs = std::collections::BTreeMap::<u16, String>::new();
     for text in texts {
         for ch in text.chars() {
             if let Some(gid) = font.charmap().map(ch) {
-                glyphs.entry(gid.to_u32() as u16).or_insert(ch);
+                glyphs
+                    .entry(gid.to_u32() as u16)
+                    .or_insert_with(|| ch.to_string());
             }
         }
     }
+    create_subset_font_with_glyphs(document, font_data, &glyphs, font, base_name, face_index)
+}
 
+/// Subsets `font_data` to `glyphs` and adds the Type0 font to `document`.
+///
+/// `glyphs` maps an original glyph id to the text its ToUnicode entry reports.
+/// The values are not limited to a single character: a ligature glyph reports
+/// the whole cluster (`0066 0069` for `fi`), which ISO 32000-1 §9.10.3 allows
+/// as a multi-code-unit destination.  The subsetter itself already accepts
+/// arbitrary original ids, so a shaped run only has to name the ids it paints.
+pub(crate) fn create_subset_font_with_glyphs(
+    document: &mut Document,
+    font_data: &[u8],
+    glyphs: &std::collections::BTreeMap<u16, String>,
+    font: &FontRef<'_>,
+    base_name: &str,
+    face_index: u32,
+) -> Result<(ObjectId, subsetter::GlyphRemapper), WriteError> {
     let metrics = font.glyph_metrics(Size::new(1000.0), LocationRef::default());
     let mut remapper = subsetter::GlyphRemapper::new();
     for gid in glyphs.keys() {
@@ -1801,7 +1820,7 @@ pub(crate) fn create_subset_font<'a>(
 
     let mut widths = Vec::new();
     let mut remapped_glyphs = std::collections::BTreeMap::new();
-    for (old_gid, ch) in &glyphs {
+    for (old_gid, text) in glyphs {
         let Some(new_gid) = remapper.get(*old_gid) else {
             continue;
         };
@@ -1811,7 +1830,7 @@ pub(crate) fn create_subset_font<'a>(
             .round();
         widths.push(Object::Integer(i64::from(new_gid)));
         widths.push(Object::Array(vec![Object::Real(width)]));
-        remapped_glyphs.insert(new_gid, *ch);
+        remapped_glyphs.insert(new_gid, text.clone());
     }
 
     let font_file_id = document.add_object(Stream::new(
@@ -1865,14 +1884,17 @@ pub(crate) fn create_subset_font<'a>(
     Ok((type0_id, remapper))
 }
 
-fn to_unicode_cmap(glyphs: &std::collections::BTreeMap<u16, char>) -> Vec<u8> {
+/// ToUnicode CMap for the subset: one `bfchar` per glyph, whose destination is
+/// every UTF-16 code unit of the glyph's text.  A one-to-one glyph carries one
+/// character, so its entry is byte-identical to the pre-shaping output.
+fn to_unicode_cmap(glyphs: &std::collections::BTreeMap<u16, String>) -> Vec<u8> {
     let mut text = String::from(
         "/CIDInit /ProcSet findresource begin\n         12 dict begin\n         begincmap\n         /CIDSystemInfo << /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def\n         /CMapName /Adobe-Identity-UCS def\n         /CMapType 2 def\n         1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n",
     );
     for chunk in glyphs.iter().collect::<Vec<_>>().chunks(100) {
         text.push_str(&format!("{} beginbfchar\n", chunk.len()));
-        for (gid, ch) in chunk {
-            let units: Vec<u16> = ch.to_string().encode_utf16().collect();
+        for (gid, value) in chunk {
+            let units: Vec<u16> = value.encode_utf16().collect();
             let hex: String = units.iter().map(|unit| format!("{unit:04X}")).collect();
             text.push_str(&format!("<{gid:04X}> <{hex}>\n"));
         }
@@ -1882,11 +1904,17 @@ fn to_unicode_cmap(glyphs: &std::collections::BTreeMap<u16, char>) -> Vec<u8> {
     text.into_bytes()
 }
 
+/// Content for one overlay item.
+///
+/// `ligature` is the shaped run the body decided it could subset (see
+/// [`shaping::shape_ligature_run`]): its glyph ids are painted instead of the
+/// characters' own, and `None` keeps the previous bytes exactly.
 fn overlay_content_cjk(
     item: &OverlayText,
     font: &FontRef<'_>,
     remapper: &subsetter::GlyphRemapper,
     font_data: &[u8],
+    ligature: Option<&crate::shaping::ShapedRun>,
 ) -> Result<Vec<u8>, WriteError> {
     let mut bytes = Vec::new();
     for ch in item.text.chars() {
@@ -1894,10 +1922,10 @@ fn overlay_content_cjk(
         let gid = remapper.get(old_gid.to_u32() as u16).unwrap_or(0);
         bytes.extend_from_slice(&gid.to_be_bytes());
     }
-    let show = if item.shaped {
-        shaped_show(font_data, item, font, remapper)
-    } else {
-        None
+    let show = match (item.shaped, ligature) {
+        (true, Some(run)) => shaped_ligature_show(run, font, remapper),
+        (true, None) => shaped_show(font_data, item, font, remapper),
+        (false, _) => None,
     }
     .unwrap_or_else(|| {
         Operation::new(
@@ -1954,11 +1982,47 @@ fn shaped_show(
     remapper: &subsetter::GlyphRemapper,
 ) -> Option<Operation> {
     let (glyphs, units_per_em) = crate::shaping::shape_one_to_one(font_data, &item.text)?;
+    let (gids, diffs) = shaped_gids_and_diffs(&glyphs, units_per_em, font, remapper)?;
+    // Unkerned text keeps the plain Tj bytes: nothing to adjust means the
+    // shaped run paints exactly what the unshaped writer paints.
+    if diffs.iter().all(|diff| diff.round() == 0.0) {
+        return None;
+    }
+    Some(show_gids_adjusted(gids, diffs))
+}
+
+/// Paints a substituted run from its shaped glyph ids: the ligature the face
+/// chose, at the shaped advances.
+///
+/// A single substituted glyph is already at its `/W` advance, so it stays one
+/// `Tj` with one glyph code; a multi-glyph run whose advances differ uses the
+/// same TJ adjustments as the one-to-one path.
+fn shaped_ligature_show(
+    run: &crate::shaping::ShapedRun,
+    font: &FontRef<'_>,
+    remapper: &subsetter::GlyphRemapper,
+) -> Option<Operation> {
+    let (gids, diffs) = shaped_gids_and_diffs(&run.glyphs, run.units_per_em, font, remapper)?;
+    if diffs.iter().all(|diff| diff.round() == 0.0) {
+        return Some(show_gids(&gids));
+    }
+    Some(show_gids_adjusted(gids, diffs))
+}
+
+/// The subset ids of a shaped run, with the adjustment that moves each glyph
+/// from the `/W` advance the subset declares onto its shaped advance (in
+/// thousandths of an em).
+fn shaped_gids_and_diffs(
+    glyphs: &[crate::shaping::ShapedGlyph],
+    units_per_em: i32,
+    font: &FontRef<'_>,
+    remapper: &subsetter::GlyphRemapper,
+) -> Option<(Vec<u16>, Vec<f64>)> {
     let units_per_em = f64::from(units_per_em.max(1));
     let metrics = font.glyph_metrics(Size::new(1000.0), LocationRef::default());
-    let mut diffs = Vec::with_capacity(glyphs.len());
     let mut gids = Vec::with_capacity(glyphs.len());
-    for glyph in &glyphs {
+    let mut diffs = Vec::with_capacity(glyphs.len());
+    for glyph in glyphs {
         let gid = remapper.get(u16::try_from(glyph.glyph_id).ok()?)?;
         let advance = f64::from(
             metrics
@@ -1970,14 +2034,27 @@ fn shaped_show(
         gids.push(gid);
         diffs.push(advance - shaped);
     }
-    // Unkerned text keeps the plain Tj bytes: nothing to adjust means the
-    // shaped run paints exactly what the unshaped writer paints.
-    if diffs.iter().all(|diff| diff.round() == 0.0) {
-        return None;
+    Some((gids, diffs))
+}
+
+/// `Tj` painting every glyph once: the shaped advances already equal the
+/// declared `/W` advances, so no adjustment is needed.
+fn show_gids(gids: &[u16]) -> Operation {
+    let mut bytes = Vec::with_capacity(gids.len() * 2);
+    for gid in gids {
+        bytes.extend_from_slice(&gid.to_be_bytes());
     }
+    Operation::new(
+        "Tj",
+        vec![Object::String(bytes.into(), StringFormat::Hexadecimal)],
+    )
+}
+
+/// `TJ` array carrying the shaped adjustments.  The rounding remainder is
+/// carried into the next glyph so the adjustments sum to the shaped width
+/// rather than drifting by half a thousandth each.
+fn show_gids_adjusted(gids: Vec<u16>, diffs: Vec<f64>) -> Operation {
     let mut items = Vec::with_capacity(gids.len() * 2);
-    // Carry the rounding remainder into the next glyph so the adjustments sum
-    // to the shaped width rather than drifting by half a thousandth each.
     let mut carry = 0.0;
     for (gid, diff) in gids.into_iter().zip(diffs) {
         let want = diff + carry;
@@ -1991,7 +2068,7 @@ fn shaped_show(
             items.push(Object::Integer(adjustment as i64));
         }
     }
-    Some(Operation::new("TJ", vec![Object::Array(items)]))
+    Operation::new("TJ", vec![Object::Array(items)])
 }
 
 fn cover_operations(cover: Option<[f32; 4]>) -> Vec<Operation> {
@@ -2241,21 +2318,67 @@ fn write_overlay_body(
                 missing.into_iter().collect::<String>()
             )));
         }
-        let (font_id, remapper) = create_subset_font(
+        // Every character keeps its own ToUnicode entry: a run that falls back
+        // to plain Tj still needs one, and the shaped entries only add to it.
+        let mut glyph_texts = std::collections::BTreeMap::<u16, String>::new();
+        for ch in items.iter().flat_map(|item| item.text.chars()) {
+            if let Some(gid) = font.charmap().map(ch) {
+                glyph_texts
+                    .entry(gid.to_u32() as u16)
+                    .or_insert_with(|| ch.to_string());
+            }
+        }
+        // Resolve the shaped ligature runs before subsetting: each one adds the
+        // cluster text of every glyph it paints.  A gid that two runs want for
+        // different text cannot have one ToUnicode entry, so that run keeps the
+        // unshaped Tj bytes instead of publishing an ambiguous CMap.
+        let mut ligatures = Vec::with_capacity(items.len());
+        for item in items {
+            let mut run = if item.shaped {
+                crate::shaping::shape_ligature_run(font_data, &item.text)
+            } else {
+                None
+            };
+            if let Some((shaped, texts)) = run.take() {
+                let fits = shaped.glyphs.iter().zip(texts.iter()).all(|(glyph, text)| {
+                    u16::try_from(glyph.glyph_id).is_ok_and(|gid| {
+                        glyph_texts
+                            .get(&gid)
+                            .is_none_or(|existing| existing == text)
+                    })
+                });
+                if fits {
+                    for (glyph, text) in shaped.glyphs.iter().zip(texts.iter()) {
+                        if let Ok(gid) = u16::try_from(glyph.glyph_id) {
+                            glyph_texts.entry(gid).or_insert_with(|| text.clone());
+                        }
+                    }
+                    run = Some((shaped, texts));
+                }
+            }
+            ligatures.push(run);
+        }
+        let (font_id, remapper) = create_subset_font_with_glyphs(
             document,
             font_data,
-            items.iter().map(|item| item.text.as_str()),
+            &glyph_texts,
             &font,
             "CJKOverlay",
             0,
         )?;
         let pages = document.get_pages();
-        for item in items {
+        for (item, ligature) in items.iter().zip(ligatures.iter()) {
             let page_id = *pages
                 .get(&item.page)
                 .ok_or_else(|| WriteError::Edit(format!("page {} not found", item.page)))?;
             add_font_resource(document, page_id, font_id)?;
-            let content = overlay_content_cjk(item, &font, &remapper, font_data)?;
+            let content = overlay_content_cjk(
+                item,
+                &font,
+                &remapper,
+                font_data,
+                ligature.as_ref().map(|(run, _)| run),
+            )?;
             let stream = document.add_object(Stream::new(dictionary! {}, content));
             append_page_content(document, page_id, stream)?;
         }
@@ -3526,6 +3649,10 @@ mod tests {
     }
 
     fn overlay_with_font(text: &str, shaped: bool) -> Vec<u8> {
+        overlay_with_font_data(text, shaped, bundled_fallback_font())
+    }
+
+    fn overlay_with_font_data(text: &str, shaped: bool, font_data: &[u8]) -> Vec<u8> {
         let input = PdfFile::from_bytes(sample_pdf());
         PdfWriter::append_text_overlay_with_options(
             &input,
@@ -3539,10 +3666,48 @@ mod tests {
                 shaped,
                 mcid: None,
             }],
-            Some(bundled_fallback_font()),
+            Some(font_data),
             WriteMode::Full,
         )
         .unwrap()
+    }
+
+    /// The text the reader extracts from page 1, in the same order and with the
+    /// same ToUnicode decoding the `torcular text` command uses.
+    fn extracted_text(bytes: &[u8]) -> String {
+        let document = Document::load_mem(bytes).unwrap();
+        let info = torcular_content::document_info(&document).unwrap();
+        let page = info.pages.iter().find(|page| page.index == 1).unwrap();
+        let mut interpreter = torcular_content::Interpreter::for_page_with_search(
+            &document,
+            page.object_id,
+            page.index,
+            page.page_box.clone(),
+            &FontSearch::default(),
+        );
+        interpreter.run_page(&document, page.object_id).unwrap();
+        let (layout, _) = interpreter.finish_page();
+        layout
+            .build_pdfium_text_page()
+            .lines
+            .iter()
+            .map(|line| line.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn liga_font() -> &'static [u8] {
+        include_bytes!("../../torcular-content/data/fonts/test/noto-serif-fi-liga-subset.otf")
+    }
+
+    /// The appended overlay stream: everything after the last `Tm`.
+    fn appended_show(bytes: &[u8]) -> String {
+        let content = String::from_utf8_lossy(&page_content(bytes)).into_owned();
+        content
+            .rsplit("Tm\n")
+            .next()
+            .unwrap_or_default()
+            .to_string()
     }
 
     fn page_content(bytes: &[u8]) -> Vec<u8> {
@@ -3597,33 +3762,102 @@ mod tests {
     }
 
     #[test]
-    fn a_liga_font_falls_back_to_plain_tj() {
+    fn a_shaped_ligature_paints_the_substituted_glyph() {
         // Noto Serif CJK subset to f/i and their liga glyph: "fi" shapes to
-        // one glyph, which a byte-level TJ cannot express.
-        let liga = include_bytes!(
-            "../../torcular-content/data/fonts/test/noto-serif-fi-liga-subset.otf"
+        // one glyph, so the overlay must paint that one code, not f then i.
+        let output = overlay_with_font_data("fi", true, liga_font());
+        let show = appended_show(&output);
+        assert!(show.starts_with('<'), "one glyph code, got {show:?}");
+        let close = show.find('>').expect("hex string");
+        let code = &show[1..close];
+        assert_eq!(code.len(), 4, "exactly one glyph code: {show:?}");
+        assert!(show.ends_with("> Tj\nET\nQ\n"), "no TJ array: {show:?}");
+        // The ligature gid is not the f or i the one-to-one path would paint.
+        let font = FontRef::new(liga_font()).unwrap();
+        let f = font.charmap().map('f').unwrap().to_u32();
+        let i = font.charmap().map('i').unwrap().to_u32();
+        let painted = u32::from_str_radix(code.trim(), 16).unwrap();
+        assert!(
+            painted != f && painted != i,
+            "painted {painted} must be the liga glyph, not charmap {f}/{i}"
         );
-        let input = PdfFile::from_bytes(sample_pdf());
-        let output = PdfWriter::append_text_overlay_with_options(
-            &input,
-            &[OverlayText {
-                page: 1,
-                x: 100.0,
-                y: 200.0,
-                size: 12.0,
-                text: "fi".to_string(),
-                cover: None,
-                shaped: true,
-                mcid: None,
-            }],
-            Some(liga),
-            WriteMode::Full,
-        )
-        .unwrap();
-        let content = page_content(&output);
-        let text = String::from_utf8_lossy(&content);
-        assert!(text.contains(" Tj"), "ligature must paint as Tj: {text}");
-        assert!(!text.contains("] TJ"));
+    }
+
+    #[test]
+    fn a_shaped_ligature_publishes_the_cluster_in_to_unicode() {
+        // The gid painted above is not in the font's cmap, so only the CMap can
+        // tell a reader that it stands for both characters.
+        let output = overlay_with_font_data("fi", true, liga_font());
+        let show = appended_show(&output);
+        let code = &show[1..show.find('>').unwrap()];
+        let pdf = String::from_utf8_lossy(&output).into_owned();
+        assert!(
+            pdf.contains(&format!("<{code}> <00660069>")),
+            "ToUnicode must map {code} to 0066 0069: {pdf}"
+        );
+        // f and i keep their own entries as the unshaped fallback.
+        assert!(pdf.contains("<0066>") && pdf.contains("<0069>"), "{pdf}");
+        assert_eq!(extracted_text(&output), "fi");
+    }
+
+    #[test]
+    fn a_shaped_ligature_paints_its_measured_width() {
+        // One liga glyph at 12 pt: the /W advance is the hmtx one and the
+        // shaped advance is the same, so the painted width is the measured
+        // width with no TJ adjustment.
+        let output = overlay_with_font_data("fi", true, liga_font());
+        assert!(!appended_show(&output).contains("] TJ"));
+        let font = FontRef::new(liga_font()).unwrap();
+        let metrics = font.glyph_metrics(Size::new(1000.0), LocationRef::default());
+        let glyph = crate::shaping::shape_ligature_run(liga_font(), "fi")
+            .expect("ligature")
+            .0
+            .glyphs[0];
+        let painted = f64::from(
+            metrics
+                .advance_width(skrifa::GlyphId::new(glyph.glyph_id))
+                .unwrap()
+                .round(),
+        ) / 1000.0
+            * 12.0;
+        let shaped = crate::shaping::measure_shaped_text_width(liga_font(), "fi", 12.0).unwrap();
+        assert!(
+            (painted - shaped).abs() < 0.01,
+            "painted {painted} must match shaped {shaped}"
+        );
+    }
+
+    #[test]
+    fn an_unshaped_ligature_keeps_the_old_bytes() {
+        // Byte-for-byte the pre-shaping writer: f then i, one plain Tj.
+        let output = overlay_with_font_data("fi", false, liga_font());
+        assert_eq!(appended_show(&output), "<00010002> Tj\nET\nQ\n");
+        // The unshaped run also keeps the one-to-one ToUnicode entries only.
+        let pdf = String::from_utf8_lossy(&output).into_owned();
+        assert!(pdf.contains("<0001> <0066>") && pdf.contains("<0002> <0069>"));
+    }
+
+    #[test]
+    fn a_shaped_one_to_one_run_keeps_the_t_type_1b2_bytes() {
+        // "To AV" has no substitution: the ligature path declines and the
+        // kern TJ array must stay exactly what T-TYPE-1b2 wrote.
+        let output = overlay_with_font("To AV", true);
+        assert_eq!(
+            appended_show(&output),
+            "[<0003> 111<0005><0001> 55<0002> 74<0004>] TJ\nET\nQ\n"
+        );
+    }
+
+    #[test]
+    fn joined_arabic_is_still_not_shaped() {
+        // The Arabic fixture has joined glyphs, but the run is right-to-left:
+        // the guard declines and the bytes equal the unshaped writer's.
+        let arabic =
+            include_bytes!("../../torcular-content/data/fonts/test/noto-arabic-subset.ttf");
+        let shaped = overlay_with_font_data("السلام", true, arabic);
+        let unshaped = overlay_with_font_data("السلام", false, arabic);
+        assert_eq!(shaped, unshaped, "guarded run must keep the unshaped bytes");
+        assert!(!appended_show(&shaped).contains("] TJ"));
     }
 
     #[test]

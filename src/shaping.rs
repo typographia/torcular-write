@@ -10,12 +10,14 @@
 //! (`CFX_Font::LoadGlyph` advances come from the shaped run in
 //! `cpdf_textobject.cpp`).
 //!
-//! The writer can also use this shaping for output: `shape_one_to_one` returns
-//! the per-glyph advances of a plain left-to-right run, and `torcular-write`
-//! turns them into TJ adjustments that pull each glyph from its `hmtx` advance
-//! onto the shaped one (T-TYPE-1b2).  Runs with substitutions (ligatures,
-//! joined Arabic) decline and stay on plain `Tj`, so only their measurement is
-//! shaped.
+//! The writer can also use this shaping for output.  `shape_one_to_one`
+//! returns the per-glyph advances of a plain left-to-right run, and
+//! `torcular-write` turns them into TJ adjustments that pull each glyph from
+//! its `hmtx` advance onto the shaped one (T-TYPE-1b2).  `shape_ligature_run`
+//! adds the glyph ids of a substituted run (a Latin ligature) with the source
+//! text of each cluster, so the writer can subset those ids and publish a
+//! ToUnicode entry per gid.  Runs that need bidi or mark reordering (joined
+//! Arabic) still decline and keep plain `Tj`.
 
 use rustybuzz::{Face, UnicodeBuffer};
 
@@ -68,13 +70,169 @@ pub fn measure_text_width_shaped(font_data: &[u8], text: &str, size: f64) -> Opt
         .or_else(|| super::measure_text_width(font_data, text, size))
 }
 
-/// One shaped glyph of a run that maps one-to-one onto its characters.
+/// One shaped glyph: the id the run paints, its placement in font units, and
+/// the byte offset of the source cluster it came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ShapedGlyph {
     /// Font glyph id, in the same space as the face charmap and the subsetter.
     pub glyph_id: u32,
     /// Horizontal advance in font units.
     pub x_advance: i32,
+    /// Horizontal offset the run places the glyph at, in font units.  A TJ
+    /// array cannot carry it, so any non-zero offset disqualifies a run.
+    pub x_offset: i32,
+    /// Vertical offset the run places the glyph at, in font units.
+    pub y_offset: i32,
+    /// UTF-8 byte offset of the first character of the cluster this glyph
+    /// belongs to (rustybuzz's `cluster` value).
+    pub cluster: u32,
+}
+
+/// A shaped run: every glyph in paint order plus the em the advances use.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ShapedRun {
+    /// Glyphs in visual order as the shaper emits them.
+    pub glyphs: Vec<ShapedGlyph>,
+    /// Font units per em; advances are divided by it to reach thousandths.
+    pub units_per_em: i32,
+}
+
+/// Shapes `text` with the whole OpenType layout and keeps the placement.
+fn shape_on_face(face: &Face<'_>, text: &str) -> ShapedRun {
+    let mut buffer = UnicodeBuffer::new();
+    buffer.push_str(text);
+    buffer.guess_segment_properties();
+    let glyphs = rustybuzz::shape(face, &[], buffer);
+    let positions = glyphs.glyph_positions();
+    let shaped = glyphs
+        .glyph_infos()
+        .iter()
+        .zip(positions)
+        .map(|(info, position)| ShapedGlyph {
+            glyph_id: info.glyph_id,
+            x_advance: position.x_advance,
+            x_offset: position.x_offset,
+            y_offset: position.y_offset,
+            cluster: info.cluster,
+        })
+        .collect();
+    ShapedRun {
+        glyphs: shaped,
+        units_per_em: face.units_per_em().max(1),
+    }
+}
+
+/// Shapes `text` and returns every glyph with its advance, offsets and
+/// cluster.  Unlike [`shape_one_to_one`] this keeps substitutions and
+/// reordering, so it is the entry point for writing shaped glyph ids.
+pub fn shape_run(font_data: &[u8], text: &str) -> Option<ShapedRun> {
+    if font_data.is_empty() || text.is_empty() {
+        return None;
+    }
+    let face = Face::from_slice(font_data, 0)?;
+    Some(shape_on_face(&face, text))
+}
+
+/// The source text of every cluster, in ascending byte order.
+///
+/// `glyphs` may repeat a cluster (several glyphs out of one character); each
+/// distinct cluster yields one string, so the result is shorter than `glyphs`
+/// when the run reordered or split.  A cluster that does not fall on a UTF-8
+/// boundary yields an empty string for that slot.
+pub fn cluster_texts(text: &str, glyphs: &[ShapedGlyph]) -> Vec<String> {
+    let mut clusters: Vec<u32> = glyphs.iter().map(|glyph| glyph.cluster).collect();
+    clusters.sort_unstable();
+    clusters.dedup();
+    let end_of_text = text.len() as u32;
+    clusters
+        .iter()
+        .enumerate()
+        .map(|(index, start)| {
+            let end = clusters.get(index + 1).copied().unwrap_or(end_of_text);
+            let (start, end) = (*start as usize, end as usize);
+            if start <= end
+                && end <= text.len()
+                && text.is_char_boundary(start)
+                && text.is_char_boundary(end)
+            {
+                text[start..end].to_string()
+            } else {
+                String::new()
+            }
+        })
+        .collect()
+}
+
+/// Shapes `text` and returns the run only when it can be painted as its
+/// shaped glyph ids, together with the text of each glyph's cluster.
+///
+/// The guard is what a TJ array and a single ToUnicode entry per gid can
+/// express: left-to-right order (strictly increasing clusters), one glyph per
+/// cluster, no placement offsets, valid UTF-8 cluster boundaries, and at least
+/// one glyph that is not the cluster's charmap entry (otherwise the one-to-one
+/// path is already correct and must keep its bytes).  Joined Arabic declines
+/// on the cluster order and on the offsets, so a run that needs bidi or
+/// mark reordering never reaches the writer.
+pub fn shape_ligature_run(font_data: &[u8], text: &str) -> Option<(ShapedRun, Vec<String>)> {
+    if font_data.is_empty() || text.is_empty() {
+        return None;
+    }
+    let face = Face::from_slice(font_data, 0)?;
+    // A character the face cannot map shapes to .notdef, whose cluster text
+    // and gid the writer cannot publish; keep such runs on the old path.
+    if text
+        .chars()
+        .any(|ch| !ch.is_whitespace() && !ch.is_control() && face.glyph_index(ch).is_none())
+    {
+        return None;
+    }
+    let run = shape_on_face(&face, text);
+    if run.glyphs.is_empty() {
+        return None;
+    }
+    // Placement offsets have no TJ encoding, and strictly increasing clusters
+    // mean the visual order is the logical order (no bidi or mark reordering).
+    if run
+        .glyphs
+        .iter()
+        .any(|glyph| glyph.x_offset != 0 || glyph.y_offset != 0)
+    {
+        return None;
+    }
+    if run
+        .glyphs
+        .windows(2)
+        .any(|pair| pair[0].cluster >= pair[1].cluster)
+    {
+        return None;
+    }
+    if run
+        .glyphs
+        .iter()
+        .any(|glyph| !text.is_char_boundary(glyph.cluster as usize))
+    {
+        return None;
+    }
+    let cluster_texts = cluster_texts(text, &run.glyphs);
+    if cluster_texts.len() != run.glyphs.len() || cluster_texts.iter().any(String::is_empty) {
+        return None;
+    }
+    let substituted = run
+        .glyphs
+        .iter()
+        .zip(cluster_texts.iter())
+        .any(|(glyph, cluster)| {
+            cluster
+                .chars()
+                .next()
+                .and_then(|ch| face.glyph_index(ch))
+                .map(|glyph| u32::from(glyph.0))
+                != Some(glyph.glyph_id)
+        });
+    if !substituted {
+        return None;
+    }
+    Some((run, cluster_texts))
 }
 
 /// Shapes `text` and returns its glyphs with advances, but only when the run
@@ -91,31 +249,21 @@ pub fn shape_one_to_one(font_data: &[u8], text: &str) -> Option<(Vec<ShapedGlyph
         return None;
     }
     let face = Face::from_slice(font_data, 0)?;
-    let mut buffer = UnicodeBuffer::new();
-    buffer.push_str(text);
-    buffer.guess_segment_properties();
-    let glyphs = rustybuzz::shape(&face, &[], buffer);
-    let infos = glyphs.glyph_infos();
-    let positions = glyphs.glyph_positions();
-    if infos.len() != text.chars().count() {
+    let run = shape_on_face(&face, text);
+    if run.glyphs.len() != text.chars().count() {
         return None;
     }
-    let mut shaped = Vec::with_capacity(infos.len());
-    for ((info, position), (offset, ch)) in infos.iter().zip(positions).zip(text.char_indices()) {
+    for (glyph, (offset, ch)) in run.glyphs.iter().zip(text.char_indices()) {
         // One cluster per character means no reordering and no ligature; the
         // glyph must also be the charmap entry, not a contextual substitute.
-        if info.cluster as usize != offset {
+        if glyph.cluster as usize != offset {
             return None;
         }
-        if face.glyph_index(ch).map(|glyph| u32::from(glyph.0)) != Some(info.glyph_id) {
+        if face.glyph_index(ch).map(|glyph| u32::from(glyph.0)) != Some(glyph.glyph_id) {
             return None;
         }
-        shaped.push(ShapedGlyph {
-            glyph_id: info.glyph_id,
-            x_advance: position.x_advance,
-        });
     }
-    Some((shaped, face.units_per_em().max(1)))
+    Some((run.glyphs, run.units_per_em))
 }
 
 #[cfg(test)]
@@ -207,6 +355,62 @@ mod tests {
         assert!(shape_one_to_one(arabic(), "السلام").is_none());
         assert!(shape_one_to_one(liberation_sans(), "").is_none());
         assert!(shape_one_to_one(&[0x5au8; 64], "AV").is_none());
+    }
+
+    #[test]
+    fn a_ligature_run_keeps_its_glyph_and_cluster_text() {
+        let (run, texts) = shape_ligature_run(noto_fi_liga(), "fi").expect("fi ligature");
+        assert_eq!(run.glyphs.len(), 1, "the liga feature must merge fi");
+        assert_eq!(run.glyphs[0].cluster, 0);
+        assert_eq!(run.glyphs[0].x_offset, 0);
+        assert_eq!(run.glyphs[0].y_offset, 0);
+        assert_eq!(texts, vec!["fi".to_string()]);
+        // The run must not be the characters' own glyphs: that is what makes
+        // the one-to-one path decline and this one take over.
+        let face = Face::from_slice(noto_fi_liga(), 0).unwrap();
+        let f = face.glyph_index('f').unwrap().0;
+        assert_ne!(run.glyphs[0].glyph_id, u32::from(f));
+        assert_eq!(run.units_per_em, 1000);
+    }
+
+    #[test]
+    fn cluster_texts_slice_at_the_cluster_offsets() {
+        let run = shape_run(noto_fi_liga(), "ffi").expect("shaped ffi");
+        let texts = cluster_texts("ffi", &run.glyphs);
+        // Every byte of the run belongs to exactly one cluster, in order.
+        assert_eq!(texts.concat(), "ffi");
+        assert_eq!(texts.len(), run.glyphs.len());
+        let (run, texts) = shape_ligature_run(noto_fi_liga(), "ffi").expect("ffi ligature");
+        assert_eq!(run.glyphs.len(), texts.len());
+        assert_eq!(texts.concat(), "ffi");
+    }
+
+    #[test]
+    fn a_plain_run_has_nothing_to_substitute() {
+        // Kerning alone is already expressible as a TJ adjustment, so the
+        // shaped-id path must decline and keep the one-to-one bytes.
+        assert!(shape_ligature_run(liberation_sans(), "To AV").is_none());
+        assert!(shape_ligature_run(&[0x5au8; 64], "AV").is_none());
+        assert!(shape_ligature_run(liberation_sans(), "").is_none());
+        // A face without the characters must not publish .notdef ids.
+        assert!(shape_ligature_run(liberation_sans(), "السلام").is_none());
+    }
+
+    #[test]
+    fn joined_arabic_declines_the_ligature_path() {
+        // The joined run is right-to-left, so its clusters decrease and a
+        // single-byte-order Tj cannot paint it; the guard must catch the
+        // order before the writer ever sees the glyph ids.
+        let run = shape_run(arabic(), "السلام").expect("arabic shaped run");
+        assert!(
+            run.glyphs
+                .windows(2)
+                .any(|pair| pair[0].cluster >= pair[1].cluster)
+                || run.glyphs.iter().any(|glyph| glyph.x_offset != 0),
+            "guard needs a property this run violates"
+        );
+        assert!(shape_ligature_run(arabic(), "السلام").is_none());
+        assert!(shape_one_to_one(arabic(), "السلام").is_none());
     }
 
     #[test]
