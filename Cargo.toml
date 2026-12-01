@@ -29,12 +29,17 @@ jpeg-decoder = "0.3"
 # PNG is an opt-in image format path: enabling `image-png` is the only thing
 # that compiles or links the decoder.
 png = { version = "0.18.1", optional = true }
+# Flate compressor for the PNG base image and /SMask streams.  Forcing Flate
+# (rather than Stream::compress's size threshold) keeps a tiny alpha mask a
+# FlateDecode stream too.  Optional: only the image-png path links it.
+flate2 = { version = "1.1", optional = true }
 
 [features]
 default = []
-# Decode and embed inline PNG images (alpha/indexed PNGs still warn and skip).
+# Decode and embed inline PNG images; RGB/Gray plus RGBA/GrayAlpha get an
+# /SMask (indexed PNGs still warn and skip).
 # Off by default so no PNG code or dependency is built.
-image-png = ["dep:png"]
+image-png = ["dep:png", "dep:flate2"]
 # Opt-in native HTTP ImageProvider (crate::xfa_image::ReqwestImageProvider).
 # Off by default: the core writer only ships the trait, an inline provider and
 # a host callback, so no network client is compiled or linked.

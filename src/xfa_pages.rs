@@ -608,8 +608,31 @@ fn embed_jpeg(
     Ok((width, height, name))
 }
 
-/// Decodes a PNG to 8-bit RGB/Gray and embeds it Flate-compressed.  Alpha and
-/// indexed PNGs need an SMask/palette path, so they warn and skip.
+/// Flate-compresses `stream` unconditionally and marks it `/FlateDecode`.
+///
+/// [Stream::compress] only applies Flate when it saves at least 19 bytes, so
+/// a tiny alpha mask would otherwise stay raw.  Both the PNG base image and
+/// its /SMask must be Flate streams, so this path compresses deterministically.
+#[cfg(feature = "image-png")]
+fn flate_stream(stream: &mut Stream) -> Result<(), String> {
+    use std::io::Write;
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder
+        .write_all(&stream.content)
+        .map_err(|error| format!("PNG stream compression failed: {error}; image skipped"))?;
+    let compressed = encoder
+        .finish()
+        .map_err(|error| format!("PNG stream compression failed: {error}; image skipped"))?;
+    stream.dict.set("Filter", "FlateDecode");
+    stream.set_content(compressed);
+    Ok(())
+}
+
+/// Decodes a PNG to 8-bit RGB/Gray and embeds it Flate-compressed.  An alpha
+/// channel (RGBA, GrayAlpha, or a tRNS colour key expanded to alpha) becomes
+/// a separate 8-bit DeviceGray /SMask stream, also Flate-compressed; a fully
+/// opaque image omits the /SMask.  Indexed PNGs still need a palette path, so
+/// they warn and skip.
 #[cfg(feature = "image-png")]
 fn embed_png(
     document: &mut Document,
@@ -639,13 +662,31 @@ fn embed_png(
     let output = reader
         .next_frame(&mut buffer)
         .map_err(|error| format!("PNG decode failed: {error}; image skipped"))?;
-    let color_space = match output.color_type {
-        png::ColorType::Rgb => "DeviceRGB",
-        png::ColorType::Grayscale => "DeviceGray",
-        png::ColorType::Rgba | png::ColorType::GrayscaleAlpha => {
-            return Err(
-                "PNG has an alpha channel; SMask is not supported; image skipped".to_string(),
-            )
+    buffer.truncate(output.buffer_size());
+    let pixels = output.width as usize * output.height as usize;
+    // Split an alpha channel into its own plane; the base image keeps the
+    // colour samples so the renderer sees a standard RGB/Gray image plus an
+    // /SMask, never an alpha-blended one.
+    let (color_space, base, alpha): (&str, Vec<u8>, Option<Vec<u8>>) = match output.color_type {
+        png::ColorType::Rgb => ("DeviceRGB", buffer, None),
+        png::ColorType::Grayscale => ("DeviceGray", buffer, None),
+        png::ColorType::Rgba => {
+            let mut rgb = Vec::with_capacity(pixels * 3);
+            let mut mask = Vec::with_capacity(pixels);
+            for pixel in buffer.chunks_exact(4) {
+                rgb.extend_from_slice(&pixel[..3]);
+                mask.push(pixel[3]);
+            }
+            ("DeviceRGB", rgb, Some(mask))
+        }
+        png::ColorType::GrayscaleAlpha => {
+            let mut gray = Vec::with_capacity(pixels);
+            let mut mask = Vec::with_capacity(pixels);
+            for pixel in buffer.chunks_exact(2) {
+                gray.push(pixel[0]);
+                mask.push(pixel[1]);
+            }
+            ("DeviceGray", gray, Some(mask))
         }
         png::ColorType::Indexed => {
             return Err(
@@ -653,22 +694,41 @@ fn embed_png(
             )
         }
     };
-    buffer.truncate(output.buffer_size());
+    // A fully opaque mask carries no information; drop it so a plain RGB
+    // source and an RGBA source that never uses transparency embed alike.
+    let alpha = alpha.filter(|mask| mask.iter().any(|sample| *sample != 255));
+    let smask_id = match alpha {
+        Some(mask) => {
+            let mut smask = Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Image",
+                    "Width" => i64::from(output.width),
+                    "Height" => i64::from(output.height),
+                    "ColorSpace" => "DeviceGray",
+                    "BitsPerComponent" => 8,
+                },
+                mask,
+            );
+            flate_stream(&mut smask)?;
+            Some(document.add_object(smask))
+        }
+        None => None,
+    };
     let name = unique_xobject_name(document, page_id, plan.index);
-    let mut stream = Stream::new(
-        dictionary! {
-            "Type" => "XObject",
-            "Subtype" => "Image",
-            "Width" => i64::from(output.width),
-            "Height" => i64::from(output.height),
-            "ColorSpace" => color_space,
-            "BitsPerComponent" => 8,
-        },
-        buffer,
-    );
-    stream
-        .compress()
-        .map_err(|error| format!("PNG stream compression failed: {error}; image skipped"))?;
+    let mut dict = dictionary! {
+        "Type" => "XObject",
+        "Subtype" => "Image",
+        "Width" => i64::from(output.width),
+        "Height" => i64::from(output.height),
+        "ColorSpace" => color_space,
+        "BitsPerComponent" => 8,
+    };
+    if let Some(smask_id) = smask_id {
+        dict.set("SMask", Object::Reference(smask_id));
+    }
+    let mut stream = Stream::new(dict, base);
+    flate_stream(&mut stream)?;
     let id = document.add_object(stream);
     add_named_page_resource(document, page_id, b"XObject", name.as_bytes(), id)
         .map_err(|error| format!("image resource: {error}; image skipped"))?;
@@ -2326,35 +2386,209 @@ mod tests {
         assert!(content.contains("/XFI0 Do"), "image Do missing: {content}");
     }
 
+    // A 4x4 8-bit RGBA PNG (filter 0 on every scanline).  Each row has its
+    // own colour and the same alpha strip: 0, 128, 255, 255.  The writer must
+    // keep the colour samples in the base image and move the alphas into a
+    // DeviceGray /SMask, so the row colour pins the base plane and the alpha
+    // strip pins the mask plane independently.
     #[cfg(feature = "image-png")]
-    const PNG_RGBA_2X2: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAG0lEQVR42mNgYGj4/5+h4T4Dw/+G+///N+wHAEe5CXmktZW2AAAAAElFTkSuQmCC";
+    const PNG_RGBA_4X4: &str = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAJElEQVR4nDWKAQoAAAwBPd3PTVi6XAIBMDRStAtNs4U76ItRc3Y9HeXd+98QAAAAAElFTkSuQmCC";
+
+    // A 2x2 8-bit GrayAlpha PNG: gray 10/20/30/40 with alpha 0/128/255/255.
+    #[cfg(feature = "image-png")]
+    const PNG_GRAY_ALPHA_2X2: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAQAAADYv8WvAAAAEklEQVR4nGPgYhBpYJD7r/EfAAi0AuORxHehAAAAAElFTkSuQmCC";
+
+    // A fully opaque 2x2 RGBA PNG: no /SMask should be written.
+    #[cfg(feature = "image-png")]
+    const PNG_RGBA_OPAQUE_2X2: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAGklEQVR4nGNgZGL+z8LK9p+BnYPzPxc3z38AIAsES1rHcHcAAAAASUVORK5CYII=";
 
     #[cfg(feature = "image-png")]
     const PNG_INDEXED_2X2: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAMAAABFaP0WAAAABlBMVEX/AAAA/wDSh+9xAAAADElEQVR42mNgYARCAAAMAAMVnhj8AAAAAElFTkSuQmCC";
 
     #[cfg(feature = "image-png")]
+    fn image_smask<'a>(document: &'a Document, image: &Stream) -> &'a Stream {
+        let id = image
+            .dict
+            .get(b"SMask")
+            .and_then(Object::as_reference)
+            .expect("image /SMask reference");
+        document
+            .get_object(id)
+            .and_then(Object::as_stream)
+            .expect("SMask stream")
+    }
+
+    #[cfg(feature = "image-png")]
     #[test]
-    fn alpha_and_indexed_png_warn_and_skip() {
-        for (content_type, base64, needle) in [
-            ("image/png", PNG_RGBA_2X2, "alpha channel"),
-            ("image/png", PNG_INDEXED_2X2, "indexed"),
-        ] {
-            let input = build(&png_template(content_type, base64), 1, 0);
-            let (output, report) = write(&input, XfaWriteOptions::default());
-            assert!(
-                report
-                    .warnings
-                    .iter()
-                    .any(|warning| warning.contains("ImageField") && warning.contains(needle)),
-                "expected a {needle:?} skip warning: {:?}",
-                report.warnings
-            );
-            let document = output.document().expect("parse output");
-            assert!(
-                page_xobjects(&document).is_empty(),
-                "{needle:?} PNG must not add an image XObject"
-            );
+    fn indexed_png_warns_and_skips() {
+        let input = build(&png_template("image/png", PNG_INDEXED_2X2), 1, 0);
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("ImageField") && warning.contains("indexed")),
+            "expected an indexed skip warning: {:?}",
+            report.warnings
+        );
+        let document = output.document().expect("parse output");
+        assert!(
+            page_xobjects(&document).is_empty(),
+            "indexed PNG must not add an image XObject"
+        );
+    }
+
+    #[cfg(feature = "image-png")]
+    #[test]
+    fn rgba_png_becomes_rgb_image_with_flate_smask() {
+        let input = build(&png_template("image/png", PNG_RGBA_4X4), 1, 0);
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("ImageField")),
+            "unexpected image warning: {:?}",
+            report.warnings
+        );
+
+        let document = output.document().expect("parse output");
+        let (_name, image) = only_image(&document);
+        let dict = &image.dict;
+        assert_eq!(
+            dict.get(b"Width").and_then(Object::as_i64).expect("width"),
+            4
+        );
+        assert_eq!(
+            dict.get(b"Height")
+                .and_then(Object::as_i64)
+                .expect("height"),
+            4
+        );
+        assert_eq!(
+            dict.get(b"ColorSpace")
+                .and_then(Object::as_name)
+                .expect("colorspace"),
+            b"DeviceRGB"
+        );
+        assert_eq!(
+            dict.get(b"Filter").and_then(Object::as_name).ok(),
+            Some(&b"FlateDecode"[..]),
+            "base image dictionary: {dict:?}"
+        );
+
+        // Base plane: each row repeats its own RGB colour four times; the
+        // alpha samples must not leak into the colour stream.
+        let mut expected = Vec::new();
+        for rgb in [[255u8, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 0]] {
+            for _ in 0..4 {
+                expected.extend_from_slice(&rgb);
+            }
         }
+        assert_eq!(
+            image.decompressed_content().expect("inflate base stream"),
+            expected,
+            "base RGB differ from the encoded 4x4 RGBA image"
+        );
+
+        let smask = image_smask(&document, image);
+        let mask_dict = &smask.dict;
+        assert_eq!(
+            mask_dict.get(b"Width").and_then(Object::as_i64).ok(),
+            Some(4)
+        );
+        assert_eq!(
+            mask_dict.get(b"Height").and_then(Object::as_i64).ok(),
+            Some(4)
+        );
+        assert_eq!(
+            mask_dict.get(b"ColorSpace").and_then(Object::as_name).ok(),
+            Some(&b"DeviceGray"[..])
+        );
+        assert_eq!(
+            mask_dict
+                .get(b"BitsPerComponent")
+                .and_then(Object::as_i64)
+                .ok(),
+            Some(8)
+        );
+        assert_eq!(
+            mask_dict.get(b"Filter").and_then(Object::as_name).ok(),
+            Some(&b"FlateDecode"[..]),
+            "SMask dictionary: {mask_dict:?}"
+        );
+        let mut mask = Vec::new();
+        for _ in 0..4u32 {
+            mask.extend_from_slice(&[0u8, 128, 255, 255]);
+        }
+        assert_eq!(
+            smask.decompressed_content().expect("inflate SMask stream"),
+            mask,
+            "SMask samples differ from the encoded alpha strip"
+        );
+    }
+
+    #[cfg(feature = "image-png")]
+    #[test]
+    fn gray_alpha_png_keeps_gray_base_and_gray_smask() {
+        let input = build(&png_template("image/png", PNG_GRAY_ALPHA_2X2), 1, 0);
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("ImageField")),
+            "unexpected image warning: {:?}",
+            report.warnings
+        );
+
+        let document = output.document().expect("parse output");
+        let (_name, image) = only_image(&document);
+        assert_eq!(
+            image.dict.get(b"ColorSpace").and_then(Object::as_name).ok(),
+            Some(&b"DeviceGray"[..])
+        );
+        assert_eq!(
+            image.decompressed_content().expect("inflate gray stream"),
+            vec![10u8, 20, 30, 40]
+        );
+
+        let smask = image_smask(&document, image);
+        assert_eq!(
+            smask.dict.get(b"ColorSpace").and_then(Object::as_name).ok(),
+            Some(&b"DeviceGray"[..])
+        );
+        assert_eq!(
+            smask.decompressed_content().expect("inflate SMask stream"),
+            vec![0u8, 128, 255, 255]
+        );
+    }
+
+    #[cfg(feature = "image-png")]
+    #[test]
+    fn fully_opaque_rgba_png_omits_the_smask() {
+        let input = build(&png_template("image/png", PNG_RGBA_OPAQUE_2X2), 1, 0);
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("ImageField")),
+            "unexpected image warning: {:?}",
+            report.warnings
+        );
+
+        let document = output.document().expect("parse output");
+        let (_name, image) = only_image(&document);
+        assert!(
+            image.dict.get(b"SMask").is_err(),
+            "an all-opaque PNG must not carry an /SMask: {:?}",
+            image.dict
+        );
+        assert_eq!(
+            image.decompressed_content().expect("inflate base stream"),
+            vec![1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        );
     }
 
     /// The fixture's XFA template XML (the inline 120x120 JPEG lives there).
