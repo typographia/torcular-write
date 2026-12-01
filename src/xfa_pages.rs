@@ -2721,4 +2721,142 @@ mod tests {
         );
         assert!(content.contains("/XFI0 Do"), "{content}");
     }
+
+    // A 2x2 red JPEG (template placeholder) and a 4x4 blue JPEG (form
+    // packet).  Both are 634 bytes; the XObject's Width/Height tells them
+    // apart, and `image.content` is compared byte for byte with the form one.
+    const PLACEHOLDER_JPEG_B64: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAACAAIDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD50ooor8MP9Uz/2Q==";
+    const FORM_JPEG_B64: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAAEAAQDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD896KKK/1TPhz/2Q==";
+
+    fn decode_b64(text: &str) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut acc = 0u32;
+        let mut bits = 0;
+        for ch in text.bytes() {
+            let value = match ch {
+                b'A'..=b'Z' => ch - b'A',
+                b'a'..=b'z' => ch - b'a' + 26,
+                b'0'..=b'9' => ch - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                b'=' => break,
+                _ => continue,
+            } as u32;
+            acc = (acc << 6) | value;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((acc >> bits) as u8);
+                acc &= (1u32 << bits) - 1;
+            }
+        }
+        out
+    }
+
+    fn form_image_template() -> String {
+        format!(
+            r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
+    <subform name="form1" layout="tb">
+      <pageSet><pageArea name="Page1"><contentArea x="18pt" y="18pt" w="576pt" h="756pt"/><medium short="612pt" long="792pt"/></pageArea></pageSet>
+      <subform w="576pt" h="756pt">
+        <field name="Photo" x="0pt" y="0pt" w="100pt" h="100pt">
+          <ui><imageEdit data="embed"/></ui>
+          <value><image contentType="image/jpeg" aspect="fit">{placeholder}</image></value>
+        </field>
+      </subform>
+    </subform>
+  </template>"#,
+            placeholder = PLACEHOLDER_JPEG_B64,
+        )
+    }
+
+    fn form_image_packet() -> String {
+        format!(
+            r#"<form xmlns="http://www.xfa.org/schema/xfa-form/2.6/">
+    <form1><Photo><value><image contentType="image/jpeg" transferEncoding="base64">{form}</image></value></Photo></form1>
+  </form>"#,
+            form = FORM_JPEG_B64,
+        )
+    }
+
+    /// Like [build] but with a separate `form` packet in the /XFA array.
+    fn build_with_form_packet(template: &str, form_xml: &str) -> PdfFile {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 24 Tf 72 720 Td (Please wait...) Tj ET".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => Object::Reference(content_id),
+            "Resources" => dictionary! {},
+            "Rotate" => 0,
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let template_id =
+            document.add_object(Stream::new(dictionary! {}, template.as_bytes().to_vec()));
+        let form_id =
+            document.add_object(Stream::new(dictionary! {}, form_xml.as_bytes().to_vec()));
+        let acroform_id = document.add_object(dictionary! {
+            "Fields" => Vec::<Object>::new(),
+            "XFA" => Object::Array(vec![
+                Object::string_literal(b"template".to_vec()),
+                Object::Reference(template_id),
+                Object::string_literal(b"form".to_vec()),
+                Object::Reference(form_id),
+            ]),
+        });
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+            "NeedsRendering" => true,
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("save fixture");
+        PdfFile::from_bytes(bytes)
+    }
+
+    #[test]
+    fn form_packet_image_overrides_the_template_in_the_written_page() {
+        let input = build_with_form_packet(&form_image_template(), &form_image_packet());
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(
+            !report.warnings.iter().any(|warning| warning.contains("image")),
+            "{:?}",
+            report.warnings
+        );
+        let document = output.document().expect("parse output");
+        let xobjects = page_xobjects(&document);
+        assert_eq!(xobjects.len(), 1, "exactly one image XObject: {xobjects:?}");
+        let image = xobjects
+            .iter()
+            .next()
+            .and_then(|(_, object)| object.as_reference().ok())
+            .and_then(|id| document.get_object(id).ok())
+            .and_then(|object| object.as_stream().ok())
+            .expect("image stream");
+        // The form packet's 4x4 JPEG wins over the template's 2x2 placeholder.
+        assert_eq!(image.dict.get(b"Width").unwrap().as_i64().unwrap(), 4);
+        assert_eq!(image.dict.get(b"Height").unwrap().as_i64().unwrap(), 4);
+        assert_eq!(
+            image.dict.get(b"Filter").unwrap().as_name().unwrap(),
+            b"DCTDecode"
+        );
+        let expected = decode_b64(FORM_JPEG_B64);
+        assert_eq!(expected.len(), 634);
+        assert_ne!(expected, decode_b64(PLACEHOLDER_JPEG_B64));
+        assert_eq!(image.content, expected, "stream is the form JPEG bytes");
+    }
 }
