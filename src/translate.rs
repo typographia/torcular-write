@@ -15,7 +15,9 @@
 //! [`torcular_content::scan_text_spans`].
 
 use torcular_content::substitute::FontSearch;
-use torcular_content::{page_fonts, scan_text_spans, Font, TextPiece, TextSpans};
+use torcular_content::{
+    page_fonts, scan_marked_content_spans, scan_text_spans, Font, TextPiece, TextSpans,
+};
 use torcular_layout::Rect;
 use unicode_normalization::UnicodeNormalization;
 use torcular_syntax::lopdf::content::{Content, Operation};
@@ -123,12 +125,68 @@ pub fn clone_page_without_text(
     page_dict.set("Resources", Object::Reference(resources_id));
 
     // Content streams: shared when text-free, spliced when they carry text.
-    let contents = spliced_contents(document, source_page, &mut stats, false, None)?;
+    let contents = spliced_contents(
+        document,
+        source_page,
+        &mut stats,
+        false,
+        None,
+        &Default::default(),
+    )?;
     page_dict.set("Contents", contents);
 
     let page_id = document.add_object(Object::Dictionary(page_dict));
     insert_page_after(document, source_page, page_id)?;
     Ok(ClonedPage { page_id, stats })
+}
+
+/// Byte ranges of the emptied BDC/EMC pairs whose MCID the overlay re-emits.
+///
+/// ISO 32000-1 §14.8.4.4 requires an MCID to identify one content sequence
+/// in the page's concatenated streams.  Keeping the source pair next to the
+/// overlay's new pair would duplicate it, so the source pair is spliced out.
+/// A pair is only unmarked when every show operator it held is also being
+/// removed and no still-tagged sequence nested inside it would be orphaned;
+/// anything ambiguous stays untouched rather than breaking its tag.
+fn unmarked_mc_ranges(
+    data: &[u8],
+    spans: &TextSpans,
+    unmark_mcids: &std::collections::BTreeSet<u32>,
+    removed: &[std::ops::Range<usize>],
+) -> Vec<std::ops::Range<usize>> {
+    if unmark_mcids.is_empty() {
+        return Vec::new();
+    }
+    let marked = scan_marked_content_spans(data);
+    let shows: Vec<&std::ops::Range<usize>> = spans
+        .op_spans
+        .iter()
+        .chain(spans.stray_show_ops.iter())
+        .chain(spans.inline_object_show_ops.iter())
+        .filter(|range| span_is_show_operator(&data[range.start..range.end]))
+        .collect();
+    let covered = |outer: &std::ops::Range<usize>, inner: &std::ops::Range<usize>| {
+        outer.start <= inner.start && inner.end <= outer.end
+    };
+    marked
+        .iter()
+        .filter(|mark| unmark_mcids.contains(&mark.mcid))
+        .filter(|mark| {
+            let sequence = mark.begin.start..mark.end.end;
+            shows.iter().all(|show| {
+                !covered(&sequence, show) || removed.iter().any(|range| covered(range, show))
+            })
+        })
+        .filter(|mark| {
+            let sequence = mark.begin.start..mark.end.end;
+            !marked.iter().any(|inner| {
+                inner.mcid != mark.mcid
+                    && !unmark_mcids.contains(&inner.mcid)
+                    && covered(&sequence, &(inner.begin.start..inner.end.end))
+            })
+        })
+        .flat_map(|mark| [mark.begin.clone(), mark.end.clone()])
+        .collect()
 }
 
 /// Builds the /Contents value for a text-free version of page_id.
@@ -145,6 +203,7 @@ fn spliced_contents(
     stats: &mut ClonePageStats,
     keep_clip_text: bool,
     selection: Option<&ShowSelection>,
+    unmark_mcids: &std::collections::BTreeSet<u32>,
 ) -> Result<Object, WriteError> {
     let content_ids = document.get_page_contents(page_id);
     let q_id = document.add_object(Stream::new(Dictionary::new(), b"q\n".to_vec()));
@@ -186,7 +245,9 @@ fn spliced_contents(
                 })
                 .count();
             stats.removed_bytes += selected.iter().map(|range| range.len()).sum::<usize>();
-            let kept = splice_ranges(&data, 0, selected);
+            let mut ranges = selected.clone();
+            ranges.extend(unmarked_mc_ranges(&data, &spans, unmark_mcids, &selected));
+            let kept = splice_ranges(&data, 0, ranges);
             let new_id = document.add_object(Stream::new(stream_dict(&stream.dict), kept));
             contents.push(Object::Reference(new_id));
             continue;
@@ -253,6 +314,7 @@ fn spliced_contents(
         let mut ranges: Vec<std::ops::Range<usize>> = op_spans;
         ranges.extend(spans.stray_show_ops.iter().cloned());
         ranges.extend(spans.inline_object_show_ops.iter().cloned());
+        ranges.extend(unmarked_mc_ranges(&data, &spans, unmark_mcids, &ranges));
         let kept = splice_ranges(&data, 0, ranges);
         let new_id = document.add_object(Stream::new(stream_dict(&stream.dict), kept));
         contents.push(Object::Reference(new_id));
@@ -278,7 +340,17 @@ pub fn strip_text_in_place(
     document: &mut Document,
     page_id: ObjectId,
 ) -> Result<ClonePageStats, WriteError> {
-    strip_with_selection(document, page_id, None)
+    strip_with_selection(document, page_id, None, &Default::default())
+}
+
+/// [`strip_text_in_place`] with the MCIDs whose emptied BDC/EMC pairs are
+/// removed from the content stream because the overlay re-emits them.
+pub fn strip_text_in_place_unmark(
+    document: &mut Document,
+    page_id: ObjectId,
+    unmark_mcids: &std::collections::BTreeSet<u32>,
+) -> Result<ClonePageStats, WriteError> {
+    strip_with_selection(document, page_id, None, unmark_mcids)
 }
 
 /// Removes only the text-showing operators whose page-space box intersects
@@ -298,6 +370,18 @@ pub fn strip_text_spans_in_place(
     selection: &[Rect],
     search: &FontSearch,
 ) -> Result<ClonePageStats, WriteError> {
+    strip_text_spans_in_place_unmark(document, page_id, selection, search, &Default::default())
+}
+
+/// [`strip_text_spans_in_place`] with the MCIDs whose emptied BDC/EMC pairs
+/// are removed because the overlay re-emits them.
+pub fn strip_text_spans_in_place_unmark(
+    document: &mut Document,
+    page_id: ObjectId,
+    selection: &[Rect],
+    search: &FontSearch,
+    unmark_mcids: &std::collections::BTreeSet<u32>,
+) -> Result<ClonePageStats, WriteError> {
     if selection.is_empty() {
         return Ok(ClonePageStats::default());
     }
@@ -306,7 +390,7 @@ pub fn strip_text_spans_in_place(
         // Nothing intersected: leave the page object byte-for-byte alone.
         ClonePageStats::default()
     } else {
-        strip_with_selection(document, page_id, Some(&plan))?
+        strip_with_selection(document, page_id, Some(&plan), unmark_mcids)?
     };
     stats.selected_show_ops = plan.selected_ops;
     stats.kept_show_ops = plan.kept_ops;
@@ -320,6 +404,7 @@ fn strip_with_selection(
     document: &mut Document,
     page_id: ObjectId,
     selection: Option<&ShowSelection>,
+    unmark_mcids: &std::collections::BTreeSet<u32>,
 ) -> Result<ClonePageStats, WriteError> {
     let mut stats = ClonePageStats::default();
     let page_dict = document
@@ -342,7 +427,7 @@ fn strip_with_selection(
         None => None,
     };
 
-    let contents = spliced_contents(document, page_id, &mut stats, true, selection)?;
+    let contents = spliced_contents(document, page_id, &mut stats, true, selection, unmark_mcids)?;
     let page = document
         .get_dictionary_mut(page_id)
         .map_err(|error| WriteError::Edit(error.to_string()))?;
@@ -3869,6 +3954,12 @@ pub struct DualTranslateReport {
     /// cross_page tracker).
     #[serde(default)]
     pub cross_page_units: usize,
+    /// Cloned translation pages carry no tags: `clone_page_without_text`
+    /// deliberately drops `/StructParents`, and the mono conversion removes
+    /// the source pages that owned the structure tree.  Reported explicitly
+    /// so a consumer never assumes the translated pages are tagged.
+    #[serde(default)]
+    pub translation_pages_tagged: bool,
 }
 
 /// One paragraph's readback expectation: a translation line sample that
@@ -3938,6 +4029,25 @@ pub fn translate_dual_mono(
     Ok((mono, report))
 }
 
+/// A dual clone drops `/StructParents`, so the translation pages are untagged
+/// by construction.  Once the original pages are gone the catalog's
+/// `/StructTreeRoot` would point at `/Pg` references that no longer resolve;
+/// drop the root and the `/MarkInfo` that advertises tagging.  This is an
+/// explicit downgrade to an untagged document, never a silent dangling tree.
+fn remove_dangling_structure_tree(document: &mut Document) {
+    let Ok(Object::Reference(root_id)) = document.trailer.get(b"Root") else {
+        return;
+    };
+    let Ok(catalog) = document.get_object_mut(*root_id) else {
+        return;
+    };
+    let Ok(dict) = catalog.as_dict_mut() else {
+        return;
+    };
+    dict.remove(b"StructTreeRoot");
+    dict.remove(b"MarkInfo");
+}
+
 /// Strips the source (odd 1-based) pages from a dual PDF, keeping only
 /// the translated clones plus any padding pages.
 pub fn strip_source_pages(dual_bytes: &[u8]) -> Result<Vec<u8>, WriteError> {
@@ -3983,6 +4093,7 @@ pub fn strip_source_pages(dual_bytes: &[u8]) -> Result<Vec<u8>, WriteError> {
             }
         }
     }
+    remove_dangling_structure_tree(&mut document);
     let mut output = Vec::new();
     document
         .save_to(&mut output)
@@ -4741,6 +4852,7 @@ fn translate_dual_core(
     let mut report = DualTranslateReport {
         warnings: precheck_warnings,
         cross_page_units,
+        translation_pages_tagged: false,
         ..DualTranslateReport::default()
     };
     let mut checks: Vec<OutputCheck> = Vec::new();
@@ -5903,6 +6015,9 @@ pub fn convert_dual_to_mono(dual_bytes: &[u8]) -> Result<Vec<u8>, WriteError> {
     for page_id in originals {
         document.objects.remove(&page_id);
     }
+    // The clones have no /StructParents, so the tree rooted in the catalog
+    // now names pages that no longer exist.  Remove it explicitly.
+    remove_dangling_structure_tree(&mut document);
 
     let mut output = Vec::new();
     document
@@ -6932,6 +7047,80 @@ mod tests {
             .and_then(Object::as_i64)
             .expect("count");
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn dual_to_mono_drops_dangling_structure_tree() {
+        let font_data =
+            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+        let mut document = Document::new();
+        let font_ref = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Font".into()),
+            "Subtype" => Object::Name("Type1".into()),
+            "BaseFont" => Object::Name("Helvetica".into()),
+        }));
+        let content_id = document.add_object(Stream::new(
+            Dictionary::new(),
+            b"BT /F1 12 Tf 72 400 Td (Hello World, this is a paragraph to translate.) Tj ET"
+                .to_vec(),
+        ));
+        let page_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Page".into()),
+            "MediaBox" => Object::Array(vec![Object::Integer(0), Object::Integer(0), Object::Integer(612), Object::Integer(792)]),
+            "Resources" => Object::Dictionary(dictionary! { "Font" => Object::Dictionary(dictionary! { "F1" => Object::Reference(font_ref) }) }),
+            "Contents" => Object::Reference(content_id),
+            // A tagged source carries /StructParents; the clones do not.
+            "StructParents" => Object::Integer(0),
+        }));
+        let kids_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Pages".into()),
+            "Kids" => Object::Array(vec![Object::Reference(page_id)]),
+            "Count" => Object::Integer(1),
+        }));
+        document
+            .get_dictionary_mut(page_id)
+            .expect("page dict")
+            .set("Parent", Object::Reference(kids_id));
+        let struct_root_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("StructTreeRoot".into()),
+            "K" => Object::Array(vec![]),
+        }));
+        let catalog_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Catalog".into()),
+            "Pages" => Object::Reference(kids_id),
+            "StructTreeRoot" => Object::Reference(struct_root_id),
+            "MarkInfo" => Object::Dictionary(dictionary! { "Marked" => true }),
+        }));
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("save");
+
+        let input = PdfFile::from_bytes(bytes);
+        let (dual, report) = translate_dual(
+            &input,
+            font_data,
+            &TypesetOptions::default(),
+            7,
+            TranslateMock::Perturb,
+        )
+        .expect("dual");
+        assert!(
+            !report.translation_pages_tagged,
+            "dual clone pages must be reported untagged"
+        );
+
+        let mono = convert_dual_to_mono(&dual).expect("mono");
+        let mono_file = PdfFile::from_bytes(mono);
+        let mono_document = mono_file.document().expect("parse mono");
+        let catalog = mono_document.catalog().expect("mono catalog");
+        assert!(
+            catalog.get(b"StructTreeRoot").is_err(),
+            "dangling /StructTreeRoot survived dual→mono"
+        );
+        assert!(
+            catalog.get(b"MarkInfo").is_err(),
+            "/MarkInfo advertising tagging survived dual→mono"
+        );
     }
 
     #[test]
