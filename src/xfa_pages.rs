@@ -18,7 +18,7 @@ use torcular_content::xfa_marks::{barcode_ops, border_ops, special_ui_ops, text_
 use torcular_content::{xfa_substitute_face, FontSearch, SubstituteFont};
 use torcular_syntax::lopdf::{dictionary, Dictionary, ObjectId, Stream};
 use torcular_syntax::{Document, Object, PdfFile};
-use torcular_xfa::image::{image_placement, jpeg_dpi};
+use torcular_xfa::image::{image_placement, jpeg_dpi, png_dpi};
 use torcular_xfa::layout::{
     XfaBox, XfaHAlign, XfaImageAspect, XfaImageFormat, XfaImageSource, XfaItem, XfaItemKind,
     XfaTextRun, XfaVAlign, ASCENT_FACTOR,
@@ -504,10 +504,11 @@ fn plan_image(
             image.content_type
         ));
     }
-    // `aspect="actual"` uses the stream's JFIF density when it declares one.
-    // PNG has no equivalent here yet, so it keeps the 96 dpi default.
+    // `aspect="actual"` uses the stream's declared density (JFIF APP0 for
+    // JPEG, pHYs for PNG) when there is one.
     let dpi = match format {
         XfaImageFormat::Jpeg => jpeg_dpi(&data).unwrap_or(96.0),
+        XfaImageFormat::Png => png_dpi(&data).unwrap_or(96.0),
         _ => 96.0,
     };
     Ok(ImagePlan {
@@ -628,11 +629,12 @@ fn flate_stream(stream: &mut Stream) -> Result<(), String> {
     Ok(())
 }
 
-/// Decodes a PNG to 8-bit RGB/Gray and embeds it Flate-compressed.  An alpha
-/// channel (RGBA, GrayAlpha, or a tRNS colour key expanded to alpha) becomes
-/// a separate 8-bit DeviceGray /SMask stream, also Flate-compressed; a fully
-/// opaque image omits the /SMask.  Indexed PNGs still need a palette path, so
-/// they warn and skip.
+/// Decodes a PNG to 8-bit RGB/Gray and embeds it Flate-compressed.  Palettes
+/// expand to RGB (a palette tRNS chunk becomes alpha), sub-8-bit samples
+/// expand, and 16-bit samples drop to their high byte.  An alpha channel
+/// (RGBA, GrayAlpha, or a tRNS colour key expanded to alpha) becomes a
+/// separate 8-bit DeviceGray /SMask stream, also Flate-compressed; a fully
+/// opaque image omits the /SMask.
 #[cfg(feature = "image-png")]
 fn embed_png(
     document: &mut Document,
@@ -640,21 +642,10 @@ fn embed_png(
     plan: &ImagePlan,
 ) -> Result<(u32, u32, String), String> {
     let mut decoder = png::Decoder::new(std::io::Cursor::new(plan.data.as_slice()));
-    decoder.set_transformations(png::Transformations::EXPAND);
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
     let mut reader = decoder
         .read_info()
         .map_err(|error| format!("PNG header parse failed: {error}; image skipped"))?;
-    if reader.info().bit_depth != png::BitDepth::Eight {
-        return Err("PNG is not 8 bits per channel; image skipped".to_string());
-    }
-    // Check the source color type, not the decoder's output type: EXPAND
-    // turns an 8-bit palette image into RGB, so the post-decode match below
-    // would embed it instead of skipping.
-    if reader.info().color_type == png::ColorType::Indexed {
-        return Err(
-            "PNG is indexed; palette expansion is not supported; image skipped".to_string(),
-        );
-    }
     let size = reader
         .output_buffer_size()
         .ok_or_else(|| "PNG output buffer is too large; image skipped".to_string())?;
@@ -688,10 +679,10 @@ fn embed_png(
             }
             ("DeviceGray", gray, Some(mask))
         }
+        // `normalize_to_color8` expands a palette to RGB/RGBA, so this is
+        // unreachable unless the decoder changes that contract.
         png::ColorType::Indexed => {
-            return Err(
-                "PNG is indexed; palette expansion is not supported; image skipped".to_string(),
-            )
+            return Err("PNG palette expansion failed; image skipped".to_string())
         }
     };
     // A fully opaque mask carries no information; drop it so a plain RGB
@@ -2239,6 +2230,10 @@ mod tests {
     /// base64 image.  `build` adds the placeholder page the writer's global
     /// fallback guard expects, so this does not relax `page_is_xfa_fallback`.
     fn png_template(content_type: &str, base64: &str) -> String {
+        png_template_aspect(content_type, "fit", base64)
+    }
+
+    fn png_template_aspect(content_type: &str, aspect: &str, base64: &str) -> String {
         format!(
             r#"<template xmlns="http://www.xfa.org/schema/xfa-template/3.3/">
       <subform name="form1" layout="tb">
@@ -2251,7 +2246,7 @@ mod tests {
         <subform w="576pt" h="756pt">
           <field name="ImageField" x="18pt" y="18pt" w="80pt" h="80pt">
             <ui><imageEdit data="embed"/></ui>
-            <value><image contentType="{content_type}" aspect="fit" transferEncoding="base64">{base64}</image></value>
+            <value><image contentType="{content_type}" aspect="{aspect}" transferEncoding="base64">{base64}</image></value>
           </field>
         </subform>
       </subform>
@@ -2418,23 +2413,115 @@ mod tests {
             .expect("SMask stream")
     }
 
+    // A 2x2 16-bit RGB PNG: red, green / blue, mid-grey at 16 bits per
+    // channel.  The writer must keep the high byte of every sample.
+    #[cfg(feature = "image-png")]
+    const PNG_RGB16_2X2: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACEAIAAACtREYwAAAAE0lEQVR4nGP4/58BDGA0kNEABgBrOQj7AgjO4AAAAABJRU5ErkJggg==";
+
     #[cfg(feature = "image-png")]
     #[test]
-    fn indexed_png_warns_and_skips() {
+    fn indexed_png_expands_its_palette_to_rgb() {
         let input = build(&png_template("image/png", PNG_INDEXED_2X2), 1, 0);
         let (output, report) = write(&input, XfaWriteOptions::default());
         assert!(
-            report
+            !report
                 .warnings
                 .iter()
-                .any(|warning| warning.contains("ImageField") && warning.contains("indexed")),
-            "expected an indexed skip warning: {:?}",
+                .any(|warning| warning.contains("ImageField")),
+            "unexpected image warning: {:?}",
             report.warnings
         );
         let document = output.document().expect("parse output");
+        let (name, image) = only_image(&document);
+        assert_eq!(name.as_slice(), b"XFI0");
+        let dict = &image.dict;
+        assert_eq!(
+            dict.get(b"ColorSpace")
+                .and_then(Object::as_name)
+                .expect("colorspace"),
+            b"DeviceRGB"
+        );
+        assert_eq!(
+            dict.get(b"BitsPerComponent")
+                .and_then(Object::as_i64)
+                .expect("bits"),
+            8
+        );
+        // Palette entries red and green, indices 0,1 / 1,0, no tRNS.
+        let expected: Vec<u8> = [255, 0, 0, 0, 255, 0, 0, 255, 0, 255, 0, 0].to_vec();
+        assert_eq!(
+            image.decompressed_content().expect("inflate image stream"),
+            expected
+        );
         assert!(
-            page_xobjects(&document).is_empty(),
-            "indexed PNG must not add an image XObject"
+            dict.get(b"SMask").is_err(),
+            "a palette without tRNS must not add an /SMask"
+        );
+    }
+
+    // The 4x4 RGB PNG above with a pHYs chunk declaring 3937 px/m, i.e.
+    // 99.9998 dpi: `aspect="actual"` must scale 4 px to 4 * 72 / 100 pt.
+    #[cfg(feature = "image-png")]
+    const PNG_RGB_4X4_PHYS: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAIAAAAmkwkpAAAACXBIWXMAAA9hAAAPYQGoP6dpAAAAFElEQVR42mP4z8AARwwoHDQuggMAnqMP8QyY6uUAAAAASUVORK5CYII=";
+
+    #[cfg(feature = "image-png")]
+    #[test]
+    fn png_phys_density_drives_the_actual_size() {
+        let input = build(
+            &png_template_aspect("image/png", "actual", PNG_RGB_4X4_PHYS),
+            1,
+            0,
+        );
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("ImageField")),
+            "unexpected image warning: {:?}",
+            report.warnings
+        );
+        let document = output.document().expect("parse output");
+        let page_id = *document.get_pages().values().next().expect("page");
+        let content = String::from_utf8_lossy(&document.get_page_content(page_id)).into_owned();
+        // 4 px at 100 dpi is 2.88 pt instead of the 4 pt a 72 dpi or the
+        // 3 pt a 96 dpi default would give; the writer's PDF y axis puts the
+        // top-aligned image at 753.12.
+        assert!(
+            content.contains("2.88 0 0 2.88 36 753.12 cm"),
+            "actual-size matrix missing: {content}"
+        );
+    }
+
+    #[cfg(feature = "image-png")]
+    #[test]
+    fn sixteen_bit_png_keeps_the_high_byte_of_each_sample() {
+        let input = build(&png_template("image/png", PNG_RGB16_2X2), 1, 0);
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("ImageField")),
+            "unexpected image warning: {:?}",
+            report.warnings
+        );
+        let document = output.document().expect("parse output");
+        let (_, image) = only_image(&document);
+        assert_eq!(
+            image
+                .dict
+                .get(b"BitsPerComponent")
+                .and_then(Object::as_i64)
+                .expect("bits"),
+            8
+        );
+        let expected: Vec<u8> = [255, 0, 0, 0, 255, 0, 0, 0, 255, 128, 128, 128].to_vec();
+        assert_eq!(
+            image.decompressed_content().expect("inflate image stream"),
+            expected
         );
     }
 
