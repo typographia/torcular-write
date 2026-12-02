@@ -1973,6 +1973,46 @@ mod tests {
         assert!(dark_in(&written, x0, x1, bars_top + 5, strip_top - 5) > 500);
     }
 
+    fn code39_checksum_field() -> String {
+        r#"<field name="Code39C" x="100pt" y="100pt" w="200pt" h="40pt" access="readOnly">
+            <ui><barcode type="code3Of9" checksum="auto" wideNarrowRatio="2"
+                        moduleWidth="0.0167in" moduleHeight="0.0167in"/></ui>
+            <value><text>abc-123</text></value>
+          </field>"#
+            .to_string()
+    }
+
+    #[test]
+    fn code39_checksum_bars_match_the_painter() {
+        let input = build(&widget_template(&code39_checksum_field()), 1, 0);
+        let search = FontSearch::bundled();
+        let expected = sorted(painter_paths(&input, &search));
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert_eq!(report.pages, 1);
+        let document = output.document().expect("parse output");
+
+        let actual = sorted(path_ops(&document, 1, &search));
+        let symbol = torcular_content::xfa_code39::encode_with_options("abc-123", 2, true)
+            .expect("encode");
+        let bars = bar_paths(&actual);
+        assert_eq!(
+            bars.len(),
+            (0..symbol.width())
+                .filter(|index| symbol.is_dark(*index))
+                .count(),
+            "one bar path per dark module"
+        );
+        assert_eq!(bars, bar_paths(&expected), "writer and painter bars differ");
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("barcode")),
+            "warnings: {:?}",
+            report.warnings
+        );
+    }
+
     fn ean13_field() -> String {
         r#"<field name="EAN13" x="100pt" y="100pt" w="200pt" h="40pt" access="readOnly">
             <ui><barcode type="ean13" moduleWidth="0.0167in"
