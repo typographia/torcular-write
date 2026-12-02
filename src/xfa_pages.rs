@@ -1833,7 +1833,7 @@ mod tests {
         let document = output.document().expect("parse output");
 
         let actual = sorted(path_ops(&document, 1, &search));
-        let symbol = torcular_content::xfa_ean13::encode("1234567890128").expect("encode");
+        let symbol = torcular_content::xfa_ean::encode("1234567890128").expect("encode");
         assert_eq!(
             actual.len(),
             (0..symbol.width())
