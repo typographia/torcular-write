@@ -243,6 +243,8 @@ enum ItemPlan {
     Border,
     /// Operators shared with the painter (barcode grid, special UI mark).
     Ops(String),
+    /// A barcode symbol plus its optional human-readable label.
+    Barcode { ops: String, text: Option<TextPlan> },
     Text(TextPlan),
     Image(ImagePlan),
     Skip,
@@ -320,7 +322,28 @@ fn write_page(
                 if ops.is_empty() {
                     plans.push(ItemPlan::Skip);
                 } else {
-                    plans.push(ItemPlan::Ops(ops));
+                    // The label shares the text subset pipeline; a glyph
+                    // the face cannot provide only drops the label.
+                    let text = match &item.text {
+                        Some(run) => match plan_text(search, run) {
+                            Ok(plan) => {
+                                faces
+                                    .entry(plan.font_key.clone())
+                                    .or_insert_with(|| Arc::clone(&plan.face));
+                                texts
+                                    .entry(plan.font_key.clone())
+                                    .or_default()
+                                    .push(plan.segments.iter().map(|s| s.text.as_str()).collect());
+                                Some(plan)
+                            }
+                            Err(message) => {
+                                warnings.push(format!("{}: {message}", item.name));
+                                None
+                            }
+                        },
+                        None => None,
+                    };
+                    plans.push(ItemPlan::Barcode { ops, text });
                 }
             }
             XfaItemKind::Image => match plan_image(item, image_index, provider) {
@@ -369,72 +392,11 @@ fn write_page(
                 }
             }
             ItemPlan::Ops(planned) => ops.push_str(planned),
-            ItemPlan::Text(plan) => {
-                let Some(font) = fonts.get(&plan.font_key) else {
-                    continue;
-                };
-                // Each tab-separated segment is shown separately, positioned
-                // with its own Tm so a tab lands exactly on the layout's stop.
-                let mut shows: Vec<(f64, String)> = Vec::with_capacity(plan.segments.len());
-                let mut covered = true;
-                for segment in &plan.segments {
-                    let mut gids = Vec::with_capacity(segment.old_gids.len());
-                    for old_gid in &segment.old_gids {
-                        match font.remapper.get(*old_gid) {
-                            Some(gid) => gids.push(gid),
-                            None => {
-                                covered = false;
-                                break;
-                            }
-                        }
-                    }
-                    if !covered {
-                        break;
-                    }
-                    shows.push((
-                        segment.dx,
-                        show_text(&segment.text, &gids, plan.word_spacing, plan.size),
-                    ));
-                }
-                if !covered {
-                    warnings.push(format!(
-                        "{}: a glyph is missing from the subset; run skipped",
-                        item.name
-                    ));
-                    continue;
-                }
-                // A run of only tabs has no visible segment (nothing to show).
-                if shows.is_empty() {
-                    continue;
-                }
-                let color = format!(
-                    "{:.4} {:.4} {:.4} rg",
-                    f64::from(plan.color[0]) / 255.0,
-                    f64::from(plan.color[1]) / 255.0,
-                    f64::from(plan.color[2]) / 255.0
-                );
-                // A clipped run opens its clip in the same q/Q as the colour:
-                // with no clip this string is empty, so fitted runs keep the
-                // original single-show byte layout.
-                let clip = &plan.clip_ops;
-                if shows.len() == 1 && shows[0].0 == 0.0 {
-                    ops.push_str(&format!(
-                        "q {clip}{color} BT /{} {:.4} Tf 1 0 0 1 {:.4} {:.4} Tm {} ET Q\n",
-                        font.resource, plan.size, plan.x, plan.baseline, shows[0].1
-                    ));
-                } else {
-                    ops.push_str(&format!(
-                        "q {clip}{color} BT /{} {:.4} Tf ",
-                        font.resource, plan.size
-                    ));
-                    for (dx, show) in &shows {
-                        ops.push_str(&format!(
-                            "1 0 0 1 {:.4} {:.4} Tm {show} ",
-                            plan.x + dx,
-                            plan.baseline
-                        ));
-                    }
-                    ops.push_str("ET Q\n");
+            ItemPlan::Text(plan) => emit_text(&mut ops, &item.name, plan, &fonts, warnings),
+            ItemPlan::Barcode { ops: planned, text } => {
+                ops.push_str(planned);
+                if let Some(plan) = text {
+                    emit_text(&mut ops, &item.name, plan, &fonts, warnings);
                 }
             }
             ItemPlan::Image(plan) => match embed_image(document, page_id, plan) {
@@ -447,6 +409,79 @@ fn write_page(
         }
     }
     Ok(ops.into_bytes())
+}
+
+/// Appends one text plan.  Text items and barcode labels share it, so both
+/// reduce glyph ids through the same subset remapper and emit the same Tm
+/// sequence.
+fn emit_text(
+    ops: &mut String,
+    name: &str,
+    plan: &TextPlan,
+    fonts: &BTreeMap<(String, bool, bool), PageFont>,
+    warnings: &mut Vec<String>,
+) {
+    let Some(font) = fonts.get(&plan.font_key) else {
+        return;
+    };
+    // Each tab-separated segment is shown separately, positioned with its
+    // own Tm so a tab lands exactly on the layout stop.
+    let mut shows: Vec<(f64, String)> = Vec::with_capacity(plan.segments.len());
+    let mut covered = true;
+    for segment in &plan.segments {
+        let mut gids = Vec::with_capacity(segment.old_gids.len());
+        for old_gid in &segment.old_gids {
+            match font.remapper.get(*old_gid) {
+                Some(gid) => gids.push(gid),
+                None => {
+                    covered = false;
+                    break;
+                }
+            }
+        }
+        if !covered {
+            break;
+        }
+        shows.push((
+            segment.dx,
+            show_text(&segment.text, &gids, plan.word_spacing, plan.size),
+        ));
+    }
+    if !covered {
+        warnings.push(format!("{name}: a glyph is missing from the subset; run skipped"));
+        return;
+    }
+    if shows.is_empty() {
+        return;
+    }
+    let color = format!(
+        "{:.4} {:.4} {:.4} rg",
+        f64::from(plan.color[0]) / 255.0,
+        f64::from(plan.color[1]) / 255.0,
+        f64::from(plan.color[2]) / 255.0
+    );
+    // A clipped run opens its clip in the same q/Q as the colour: with no
+    // clip this string is empty, so fitted runs keep the original bytes.
+    let clip = &plan.clip_ops;
+    if shows.len() == 1 && shows[0].0 == 0.0 {
+        ops.push_str(&format!(
+            "q {clip}{color} BT /{} {:.4} Tf 1 0 0 1 {:.4} {:.4} Tm {} ET Q\n",
+            font.resource, plan.size, plan.x, plan.baseline, shows[0].1
+        ));
+    } else {
+        ops.push_str(&format!(
+            "q {clip}{color} BT /{} {:.4} Tf ",
+            font.resource, plan.size
+        ));
+        for (dx, show) in &shows {
+            ops.push_str(&format!(
+                "1 0 0 1 {:.4} {:.4} Tm {show} ",
+                plan.x + dx,
+                plan.baseline
+            ));
+        }
+        ops.push_str("ET Q\n");
+    }
 }
 
 /// The show operator for one run.  A justified line keeps the ordinary
@@ -855,7 +890,11 @@ fn plan_text(search: &FontSearch, run: &XfaTextRun) -> Result<TextPlan, String> 
         segments,
         size: run.font.size,
         x: run.origin_x,
-        baseline: run.rect.top - ascent * run.font.size,
+        baseline: if run.role == "barcode" {
+            run.baseline
+        } else {
+            run.rect.top - ascent * run.font.size
+        },
         color: run.font.color,
         word_spacing: run.word_spacing,
         clip_ops: if run.clip {
@@ -1586,6 +1625,17 @@ mod tests {
         rgba.chunks(4).filter(|pixel| pixel[0] < 128).count()
     }
 
+    /// Bar paths only: the human-readable label adds a white strip and glyph
+    /// paths whose device-hinted outlines differ slightly between the painter
+    /// and the embedded subset.
+    fn bar_paths(paths: &[(i64, i64, i64, i64)]) -> Vec<(i64, i64, i64, i64)> {
+        paths
+            .iter()
+            .copied()
+            .filter(|(_, bottom, _, top)| top - bottom == 40_000_000)
+            .collect()
+    }
+
     fn collect_paths(list: &torcular_render::DisplayList) -> Vec<(i64, i64, i64, i64)> {
         list.ops
             .iter()
@@ -1768,12 +1818,15 @@ mod tests {
 
         let actual = sorted(path_ops(&document, 1, &search));
         let symbol = torcular_content::xfa_code128::encode_c("123456").expect("encode");
+        let bars = bar_paths(&actual);
         assert_eq!(
-            actual.len(),
-            symbol.dark_modules(),
+            bars.len(),
+            (0..symbol.width())
+                .filter(|index| symbol.is_dark(*index))
+                .count(),
             "one bar path per dark module"
         );
-        assert_eq!(actual, expected, "writer and painter bars differ");
+        assert_eq!(bars, bar_paths(&expected), "writer and painter bars differ");
         assert!(
             !report
                 .warnings
@@ -1795,12 +1848,15 @@ mod tests {
 
         let actual = sorted(path_ops(&document, 1, &search));
         let symbol = torcular_content::xfa_code128::encode("123456").expect("encode");
+        let bars = bar_paths(&actual);
         assert_eq!(
-            actual.len(),
-            symbol.dark_modules(),
+            bars.len(),
+            (0..symbol.width())
+                .filter(|index| symbol.is_dark(*index))
+                .count(),
             "one bar path per dark module"
         );
-        assert_eq!(actual, expected, "writer and painter bars differ");
+        assert_eq!(bars, bar_paths(&expected), "writer and painter bars differ");
         assert!(
             !report
                 .warnings
@@ -1832,14 +1888,15 @@ mod tests {
         let actual = sorted(path_ops(&document, 1, &search));
         let symbol = torcular_content::xfa_code39::encode_with_ratio("ABC-123", 2)
             .expect("encode");
+        let bars = bar_paths(&actual);
         assert_eq!(
-            actual.len(),
+            bars.len(),
             (0..symbol.width())
                 .filter(|index| symbol.is_dark(*index))
                 .count(),
             "one bar path per dark module"
         );
-        assert_eq!(actual, expected, "writer and painter bars differ");
+        assert_eq!(bars, bar_paths(&expected), "writer and painter bars differ");
         assert!(
             !report
                 .warnings
@@ -1848,6 +1905,72 @@ mod tests {
             "warnings: {:?}",
             report.warnings
         );
+    }
+
+    #[test]
+    fn barcode_label_rasterises_in_both_outputs() {
+        let input = build(&widget_template(&code128_field()), 1, 0);
+        let search = FontSearch::bundled();
+        let painter = raster(&painter_display_list(&input, &search));
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert_eq!(report.pages, 1);
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("barcode")),
+            "warnings: {:?}",
+            report.warnings
+        );
+        let document = output.document().expect("parse output");
+        let written = raster(&written_display_list(&document, 1, &search));
+
+        // Locate the widget through the same layout the writer uses; the
+        // output page is no longer the XFA placeholder, so read the input.
+        let source = input.document().expect("parse input");
+        let page_id = *source.get_pages().values().next().expect("one page");
+        let layout = torcular_content::layout_xfa_pages(
+            &source, page_id, &search, false, false, false,
+        )
+        .expect("xfa pages");
+        let field = layout[0]
+            .items
+            .iter()
+            .find(|item| item.kind == torcular_xfa::layout::XfaItemKind::Barcode)
+            .expect("barcode item")
+            .rect;
+        let width = 612usize;
+        let height = 792usize;
+        assert_eq!(painter.len(), width * height * 4);
+        let dark_in = |rgba: &[u8], x0: usize, x1: usize, y0: usize, y1: usize| {
+            let mut dark = 0;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    if rgba[(y * width + x) * 4] < 128 {
+                        dark += 1;
+                    }
+                }
+            }
+            dark
+        };
+        // PDF y grows up, raster rows grow down; the label strip is the
+        // bottom font_size+1 points of the widget.
+        let strip_top = (f64::from(height as u32) - field.bottom - 11.0).floor() as usize;
+        let strip_bottom = (f64::from(height as u32) - field.bottom).floor() as usize;
+        let x0 = field.left.floor() as usize;
+        let x1 = field.right.ceil() as usize;
+        let painted_label = dark_in(&painter, x0, x1, strip_top, strip_bottom);
+        let written_label = dark_in(&written, x0, x1, strip_top, strip_bottom);
+        assert!(painted_label > 5, "no painter label text: {painted_label}");
+        assert!(written_label > 5, "no written label text: {written_label}");
+        // The white strip replaces the bars, so only the glyphs stay dark;
+        // a full 11 pt bar block would be roughly (x1 - x0) * 11 pixels.
+        assert!(painted_label < 1500, "painter strip not cleared: {painted_label}");
+        assert!(written_label < 1500, "writer strip not cleared: {written_label}");
+        // Bars above the strip are untouched in both outputs.
+        let bars_top = (f64::from(height as u32) - field.top).floor() as usize;
+        assert!(dark_in(&painter, x0, x1, bars_top + 5, strip_top - 5) > 500);
+        assert!(dark_in(&written, x0, x1, bars_top + 5, strip_top - 5) > 500);
     }
 
     fn ean13_field() -> String {
@@ -1870,14 +1993,15 @@ mod tests {
 
         let actual = sorted(path_ops(&document, 1, &search));
         let symbol = torcular_content::xfa_ean::encode("1234567890128").expect("encode");
+        let bars = bar_paths(&actual);
         assert_eq!(
-            actual.len(),
+            bars.len(),
             (0..symbol.width())
                 .filter(|index| symbol.is_dark(*index))
                 .count(),
             "one bar path per dark module"
         );
-        assert_eq!(actual, expected, "writer and painter bars differ");
+        assert_eq!(bars, bar_paths(&expected), "writer and painter bars differ");
         assert!(
             !report
                 .warnings
@@ -1909,14 +2033,15 @@ mod tests {
         let actual = sorted(path_ops(&document, 1, &search));
         let symbol = torcular_content::xfa_codabar::encode_with("987", 'B', 'C', 2)
             .expect("encode");
+        let bars = bar_paths(&actual);
         assert_eq!(
-            actual.len(),
+            bars.len(),
             (0..symbol.width())
                 .filter(|index| symbol.is_dark(*index))
                 .count(),
             "one bar path per dark module"
         );
-        assert_eq!(actual, expected, "writer and painter bars differ");
+        assert_eq!(bars, bar_paths(&expected), "writer and painter bars differ");
         assert!(
             !report
                 .warnings
