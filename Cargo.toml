@@ -40,6 +40,11 @@ default = []
 # /SMask (indexed PNGs still warn and skip).
 # Off by default so no PNG code or dependency is built.
 image-png = ["dep:png", "dep:flate2"]
+# BMP / GIF / TIFF template images share the painter's decoder through
+# torcular-content; these forward the content features for writer tests.
+image-bmp = ["torcular-content/image-bmp", "dep:flate2"]
+image-gif = ["torcular-content/image-gif", "dep:flate2"]
+image-tiff = ["torcular-content/image-tiff", "dep:flate2"]
 # Opt-in native HTTP ImageProvider (crate::xfa_image::ReqwestImageProvider).
 # Off by default: the core writer only ships the trait, an inline provider and
 # a host callback, so no network client is compiled or linked.

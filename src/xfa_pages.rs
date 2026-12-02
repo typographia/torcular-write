@@ -263,9 +263,12 @@ struct ImagePlan {
     aspect: XfaImageAspect,
     h_align: XfaHAlign,
     v_align: XfaVAlign,
-    /// Physical resolution for `aspect="actual"`: the JPEG JFIF density
+    /// Physical resolution for `aspect="actual"`: the container density
     /// when declared, 96 dpi otherwise.
     dpi: f64,
+    /// Decoded BMP/GIF/TIFF samples, shared with the painter's decoder and
+    /// reused by embed_raster so the writer decodes once.
+    raster: Option<Arc<torcular_content::xfa_image_decode::DecodedImage>>,
 }
 
 struct PageFont {
@@ -535,16 +538,25 @@ fn plan_image(
     };
     if format == XfaImageFormat::Unknown {
         return Err(format!(
-            "image contentType {:?} is not a supported JPEG/PNG stream; image skipped",
+            "image contentType {:?} is not a supported JPEG/PNG/BMP/GIF/TIFF stream; image skipped",
             image.content_type
         ));
     }
+    let raster = match format {
+        XfaImageFormat::Bmp | XfaImageFormat::Gif | XfaImageFormat::Tiff => Some(Arc::new(
+            torcular_content::xfa_image_decode::decode_image(format, &data)?,
+        )),
+        _ => None,
+    };
     // `aspect="actual"` uses the stream's declared density (JFIF APP0 for
-    // JPEG, pHYs for PNG) when there is one.
-    let dpi = match format {
-        XfaImageFormat::Jpeg => jpeg_dpi(&data).unwrap_or(96.0),
-        XfaImageFormat::Png => png_dpi(&data).unwrap_or(96.0),
-        _ => 96.0,
+    // JPEG, pHYs for PNG, the header for BMP/TIFF) when there is one.
+    let dpi = match &raster {
+        Some(raster) => raster.dpi,
+        None => match format {
+            XfaImageFormat::Jpeg => jpeg_dpi(&data).unwrap_or(96.0),
+            XfaImageFormat::Png => png_dpi(&data).unwrap_or(96.0),
+            _ => 96.0,
+        },
     };
     Ok(ImagePlan {
         index,
@@ -555,6 +567,7 @@ fn plan_image(
         h_align: image.h_align,
         v_align: image.v_align,
         dpi,
+        raster,
     })
 }
 
@@ -649,7 +662,12 @@ fn embed_jpeg(
 /// [Stream::compress] only applies Flate when it saves at least 19 bytes, so
 /// a tiny alpha mask would otherwise stay raw.  Both the PNG base image and
 /// its /SMask must be Flate streams, so this path compresses deterministically.
-#[cfg(feature = "image-png")]
+#[cfg(any(
+    feature = "image-png",
+    feature = "image-bmp",
+    feature = "image-gif",
+    feature = "image-tiff"
+))]
 fn flate_stream(stream: &mut Stream) -> Result<(), String> {
     use std::io::Write;
     let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
@@ -720,6 +738,37 @@ fn embed_png(
             return Err("PNG palette expansion failed; image skipped".to_string())
         }
     };
+    embed_raw_image(
+        document,
+        page_id,
+        plan,
+        output.width,
+        output.height,
+        color_space,
+        base,
+        alpha,
+    )
+}
+
+/// Embeds 8-bit RGB/Gray samples as a Flate image, with an optional Gray
+/// /SMask for alpha.  PNG, BMP, GIF and TIFF share it so their written
+/// pixels and masks are identical.
+#[cfg(any(
+    feature = "image-png",
+    feature = "image-bmp",
+    feature = "image-gif",
+    feature = "image-tiff"
+))]
+fn embed_raw_image(
+    document: &mut Document,
+    page_id: ObjectId,
+    plan: &ImagePlan,
+    width: u32,
+    height: u32,
+    color_space: &str,
+    base: Vec<u8>,
+    alpha: Option<Vec<u8>>,
+) -> Result<(u32, u32, String), String> {
     // A fully opaque mask carries no information; drop it so a plain RGB
     // source and an RGBA source that never uses transparency embed alike.
     let alpha = alpha.filter(|mask| mask.iter().any(|sample| *sample != 255));
@@ -729,8 +778,8 @@ fn embed_png(
                 dictionary! {
                     "Type" => "XObject",
                     "Subtype" => "Image",
-                    "Width" => i64::from(output.width),
-                    "Height" => i64::from(output.height),
+                    "Width" => i64::from(width),
+                    "Height" => i64::from(height),
                     "ColorSpace" => "DeviceGray",
                     "BitsPerComponent" => 8,
                 },
@@ -745,8 +794,8 @@ fn embed_png(
     let mut dict = dictionary! {
         "Type" => "XObject",
         "Subtype" => "Image",
-        "Width" => i64::from(output.width),
-        "Height" => i64::from(output.height),
+        "Width" => i64::from(width),
+        "Height" => i64::from(height),
         "ColorSpace" => color_space,
         "BitsPerComponent" => 8,
     };
@@ -758,7 +807,44 @@ fn embed_png(
     let id = document.add_object(stream);
     add_named_page_resource(document, page_id, b"XObject", name.as_bytes(), id)
         .map_err(|error| format!("image resource: {error}; image skipped"))?;
-    Ok((output.width, output.height, name))
+    Ok((width, height, name))
+}
+
+/// Embeds a decoded BMP/GIF/TIFF raster.
+#[cfg(any(feature = "image-bmp", feature = "image-gif", feature = "image-tiff"))]
+fn embed_raster(
+    document: &mut Document,
+    page_id: ObjectId,
+    plan: &ImagePlan,
+) -> Result<(u32, u32, String), String> {
+    let raster = plan
+        .raster
+        .as_ref()
+        .ok_or_else(|| "image was not decoded; image skipped".to_string())?;
+    let color_space = if raster.gray {
+        "DeviceGray"
+    } else {
+        "DeviceRGB"
+    };
+    embed_raw_image(
+        document,
+        page_id,
+        plan,
+        raster.width,
+        raster.height,
+        color_space,
+        raster.samples.clone(),
+        raster.alpha.clone(),
+    )
+}
+
+#[cfg(not(any(feature = "image-bmp", feature = "image-gif", feature = "image-tiff")))]
+fn embed_raster(
+    _document: &mut Document,
+    _page_id: ObjectId,
+    _plan: &ImagePlan,
+) -> Result<(u32, u32, String), String> {
+    Err("BMP/GIF/TIFF decoding is not enabled; image skipped".to_string())
 }
 
 #[cfg(not(feature = "image-png"))]
@@ -778,6 +864,9 @@ fn embed_image(
     match plan.format {
         XfaImageFormat::Jpeg => embed_jpeg(document, page_id, plan),
         XfaImageFormat::Png => embed_png(document, page_id, plan),
+        XfaImageFormat::Bmp | XfaImageFormat::Gif | XfaImageFormat::Tiff => {
+            embed_raster(document, page_id, plan)
+        }
         XfaImageFormat::Unknown => Err("image format is not supported; image skipped".to_string()),
     }
 }
@@ -2629,7 +2718,12 @@ mod tests {
     }
 
     /// The only image XObject, asserting there is exactly one.
-    #[cfg(feature = "image-png")]
+    #[cfg(any(
+        feature = "image-png",
+        feature = "image-bmp",
+        feature = "image-gif",
+        feature = "image-tiff"
+    ))]
     fn only_image(document: &Document) -> (Vec<u8>, &Stream) {
         let xobjects = page_xobjects(document);
         assert_eq!(xobjects.len(), 1, "exactly one image XObject: {xobjects:?}");
@@ -2737,6 +2831,121 @@ mod tests {
         assert!(content.contains("/XFI0 Do"), "image Do missing: {content}");
     }
 
+    /// Base64 encoder for the inline-image fixtures; the template path only
+    /// accepts `transferEncoding="base64"`.
+    #[cfg(any(feature = "image-bmp", feature = "image-gif", feature = "image-tiff"))]
+    fn base64(data: &[u8]) -> String {
+        const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+        for chunk in data.chunks(3) {
+            let b = [
+                chunk[0],
+                *chunk.get(1).unwrap_or(&0),
+                *chunk.get(2).unwrap_or(&0),
+            ];
+            let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+            out.push(TABLE[(n >> 18) as usize & 63] as char);
+            out.push(TABLE[(n >> 12) as usize & 63] as char);
+            out.push(if chunk.len() > 1 {
+                TABLE[(n >> 6) as usize & 63] as char
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                TABLE[n as usize & 63] as char
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    /// The 4x4 RGB sample order shared by the BMP, GIF and palette TIFF
+    /// fixtures; the writer must embed exactly these bytes.
+    #[cfg(any(feature = "image-bmp", feature = "image-gif", feature = "image-tiff"))]
+    const RGB_4X4_SAMPLES: [u8; 48] = [
+        255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0, 255, 0, 255, 0, 255, 255, 128, 128, 128, 255,
+        255, 255, 0, 0, 0, 64, 32, 16, 16, 32, 64, 200, 100, 50, 10, 20, 30, 40, 50, 60, 70, 80,
+        90, 100, 110, 120,
+    ];
+
+    #[cfg(feature = "image-bmp")]
+    #[test]
+    fn inline_bmp_becomes_a_flate_image_xobject() {
+        let data = include_bytes!("../../torcular-content/tests/fixtures/xfa_image/rgb24.bmp");
+        let input = build(&png_template("image/bmp", &base64(data)), 1, 0);
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("ImageField")),
+            "unexpected image warning: {:?}",
+            report.warnings
+        );
+        let document = output.document().expect("parse output");
+        let (_, image) = only_image(&document);
+        assert_eq!(
+            image
+                .dict
+                .get(b"ColorSpace")
+                .and_then(Object::as_name)
+                .expect("colorspace"),
+            b"DeviceRGB"
+        );
+        assert_eq!(
+            image.decompressed_content().expect("inflate image stream"),
+            RGB_4X4_SAMPLES.to_vec()
+        );
+    }
+
+    #[cfg(feature = "image-gif")]
+    #[test]
+    fn inline_gif_moves_transparency_into_an_smask() {
+        let data = include_bytes!("../../torcular-content/tests/fixtures/xfa_image/rgb.gif");
+        let input = build(&png_template("image/gif", &base64(data)), 1, 0);
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("ImageField")),
+            "unexpected image warning: {:?}",
+            report.warnings
+        );
+        let document = output.document().expect("parse output");
+        let (_, image) = only_image(&document);
+        let mask = image_smask(&document, image);
+        assert_eq!(
+            mask.decompressed_content().expect("inflate smask"),
+            vec![
+                255u8, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255
+            ]
+        );
+    }
+
+    #[cfg(feature = "image-tiff")]
+    #[test]
+    fn inline_palette_tiff_expands_to_rgb() {
+        let data = include_bytes!("../../torcular-content/tests/fixtures/xfa_image/palette.tif");
+        let input = build(&png_template("image/tiff", &base64(data)), 1, 0);
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("ImageField")),
+            "unexpected image warning: {:?}",
+            report.warnings
+        );
+        let document = output.document().expect("parse output");
+        let (_, image) = only_image(&document);
+        assert_eq!(
+            image.decompressed_content().expect("inflate image stream"),
+            RGB_4X4_SAMPLES.to_vec()
+        );
+    }
+
     // A 4x4 8-bit RGBA PNG (filter 0 on every scanline).  Each row has its
     // own colour and the same alpha strip: 0, 128, 255, 255.  The writer must
     // keep the colour samples in the base image and move the alphas into a
@@ -2756,7 +2965,12 @@ mod tests {
     #[cfg(feature = "image-png")]
     const PNG_INDEXED_2X2: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAMAAABFaP0WAAAABlBMVEX/AAAA/wDSh+9xAAAADElEQVR42mNgYARCAAAMAAMVnhj8AAAAAElFTkSuQmCC";
 
-    #[cfg(feature = "image-png")]
+    #[cfg(any(
+        feature = "image-png",
+        feature = "image-bmp",
+        feature = "image-gif",
+        feature = "image-tiff"
+    ))]
     fn image_smask<'a>(document: &'a Document, image: &Stream) -> &'a Stream {
         let id = image
             .dict
@@ -3064,6 +3278,7 @@ mod tests {
             h_align: h,
             v_align: v,
             dpi,
+            raster: None,
         }
     }
 
