@@ -1852,6 +1852,45 @@ mod tests {
         );
     }
 
+    fn codabar_field() -> String {
+        r#"<field name="Codabar" x="100pt" y="100pt" w="200pt" h="40pt" access="readOnly">
+            <ui><barcode type="codabar" startChar="N" endChar="*" moduleWidth="0.0167in"
+                        moduleHeight="0.0167in"/></ui>
+            <value><text>987</text></value>
+          </field>"#
+            .to_string()
+    }
+
+    #[test]
+    fn codabar_bars_match_the_painter() {
+        let input = build(&widget_template(&codabar_field()), 1, 0);
+        let search = FontSearch::bundled();
+        let expected = sorted(painter_paths(&input, &search));
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert_eq!(report.pages, 1);
+        let document = output.document().expect("parse output");
+
+        let actual = sorted(path_ops(&document, 1, &search));
+        let symbol = torcular_content::xfa_codabar::encode_with("987", 'B', 'C', 2)
+            .expect("encode");
+        assert_eq!(
+            actual.len(),
+            (0..symbol.width())
+                .filter(|index| symbol.is_dark(*index))
+                .count(),
+            "one bar path per dark module"
+        );
+        assert_eq!(actual, expected, "writer and painter bars differ");
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("barcode")),
+            "warnings: {:?}",
+            report.warnings
+        );
+    }
+
     fn checked_check_box(mark: &str) -> String {
         format!(
             r#"<field name="Check1" x="20pt" y="120pt" w="20pt" h="20pt" access="readOnly">
