@@ -123,7 +123,7 @@ pub fn parse(xml: &str) -> Result<Vec<FieldValue>, String> {
                 "value" => in_value = false,
                 "field" => {
                     if let (Some(name), Some(text)) = (field_name.take(), value.take()) {
-                        if !name.is_empty() && !text.is_empty() {
+                        if !name.is_empty() {
                             values.push(FieldValue { name, value: text });
                         }
                     }
@@ -275,7 +275,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_ignores_empty_values_and_reads_entities() {
+    fn parse_reads_empty_values_as_clears_and_reads_entities() {
         let xml = r#"<?xml version="1.0"?>
             <xfdf xmlns="http://ns.adobe.com/xfdf/">
               <fields>
@@ -288,6 +288,10 @@ mod tests {
         assert_eq!(
             parsed,
             vec![
+                FieldValue {
+                    name: "empty".to_string(),
+                    value: String::new()
+                },
                 FieldValue {
                     name: "a".to_string(),
                     value: "x & y".to_string()

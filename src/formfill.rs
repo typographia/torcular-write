@@ -341,7 +341,7 @@ pub fn fill_text_field(
     value: &str,
 ) -> Result<ObjectId, String> {
     if value.is_empty() {
-        return Err("empty field values are not supported yet".to_string());
+        return clear_text_field(document, name);
     }
     let (field_id, widget_ids) = find_fillable_field(document, name)?;
     if inherited_read_only(document, field_id) {
@@ -360,6 +360,44 @@ pub fn fill_text_field(
         return fill_button_field(document, field_id, widget_ids, value);
     }
     write_text_value(document, field_id, &widget_ids, value)?;
+    Ok(field_id)
+}
+
+/// Removes /V (and a stale /RV) from a text field and regenerates empty
+/// widget appearances, which is how a reader clears a filled field.
+pub fn clear_text_field(document: &mut Document, name: &str) -> Result<ObjectId, String> {
+    let (field_id, widget_ids) = find_fillable_field(document, name)?;
+    if inherited_read_only(document, field_id) {
+        return Err(format!("field {name:?} is read-only"));
+    }
+    let field_type = document
+        .get_dictionary(field_id)
+        .ok()
+        .and_then(|dict| dict.get(b"FT").ok())
+        .and_then(|value| value.as_name().ok())
+        .map(|name| name.to_vec());
+    if field_type.as_deref() != Some(b"Tx") {
+        return Err(format!("field {name:?} is not a text field"));
+    }
+    {
+        let field = document
+            .get_dictionary_mut(field_id)
+            .map_err(|error| format!("field object: {error}"))?;
+        field.remove(b"V");
+        field.remove(b"RV");
+    }
+    let da = field_default_appearance(document, field_id, &widget_ids);
+    for widget_id in &widget_ids {
+        generate_widget_appearance(
+            document,
+            field_id,
+            *widget_id,
+            &widget_ids,
+            "",
+            da.as_deref(),
+            None,
+        )?;
+    }
     Ok(field_id)
 }
 
@@ -2545,6 +2583,37 @@ mod tests {
         let content = String::from_utf8_lossy(&stream.get_plain_content().unwrap()).into_owned();
         assert!(content.contains("filled value"), "{content}");
         assert!(content.contains("/Helv 10.00 Tf"), "{content}");
+    }
+
+    #[test]
+    fn clearing_a_text_field_drops_the_value_and_the_drawn_text() {
+        let input = acroform_pdf();
+        let mut document = input.document().unwrap();
+        fill_text_field(&mut document, "name", "filled value").unwrap();
+        assert!(appearance_content(&document, "name").contains("filled value"));
+
+        clear_text_field(&mut document, "name").unwrap();
+        let field = torcular_content::document_form_fields(&document)
+            .into_iter()
+            .find(|field| field.name == "name")
+            .expect("field");
+        let field_id = field.object_id.expect("indirect field");
+        assert!(
+            document
+                .get_dictionary(field_id)
+                .unwrap()
+                .get(b"V")
+                .is_err()
+        );
+        let content = appearance_content(&document, "name");
+        assert!(!content.contains("filled value"), "{content}");
+
+        // An empty value is the same request as clearing the field.
+        fill_text_field(&mut document, "name", "again").unwrap();
+        assert!(appearance_content(&document, "name").contains("again"));
+        fill_text_field(&mut document, "name", "").unwrap();
+        let content = appearance_content(&document, "name");
+        assert!(!content.contains("again"), "{content}");
     }
 
     #[test]
