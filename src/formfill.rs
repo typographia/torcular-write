@@ -784,6 +784,13 @@ pub fn calculate_form_fields(
             .map_err(|error| format!("validate {}: {error}", field.name))?;
             if !outcome.accepted {
                 validate_rejected = true;
+            } else if let Some(result) = outcome.value_string() {
+                // A validate script may rewrite the value (Acrobat commits the
+                // modified event.value when it does not reject).
+                if result != value {
+                    value = result;
+                    write_calculated_value(document, field, field_id, &widget_ids, &value)?;
+                }
             }
         }
         if validate_rejected {
@@ -3074,6 +3081,13 @@ mod tests {
 
     /// A document with a text field `/CO` chain, a list box and a push button.
     fn calculation_pdf(calculation_order: &[&str]) -> PdfFile {
+        calculation_pdf_with_validate(calculation_order, b"event.rc = false;")
+    }
+
+    fn calculation_pdf_with_validate(
+        calculation_order: &[&str],
+        validate_script: &[u8],
+    ) -> PdfFile {
         let mut doc = Document::new();
         let pages_id = doc.new_object_id();
         let page_id = doc.new_object_id();
@@ -3144,7 +3158,10 @@ mod tests {
                 if name == "b" {
                     let validate = doc.add_object(dictionary! {
                         "S" => "JavaScript",
-                        "JS" => Object::String(b"event.rc = false;".to_vec().into(), StringFormat::Literal),
+                        "JS" => Object::String(
+                            validate_script.to_vec().into(),
+                            StringFormat::Literal,
+                        ),
                     });
                     actions.set("V", Object::Reference(validate));
                 }
@@ -3193,6 +3210,29 @@ mod tests {
     }
 
     #[test]
+    fn accepted_validate_rewrites_the_value_and_appearance() {
+        use torcular_js::{ActionKind, CallbackProvider, JsRequest, JsValue};
+
+        let input = calculation_pdf_with_validate(&["b"], b"event.value = event.value + '!';");
+        let mut document = input.document().unwrap();
+        let mut provider = CallbackProvider::new(|request: &JsRequest<'_>| {
+            match (request.action, request.field_name) {
+                (ActionKind::Calculate, "b") => Ok(JsValue::String("2".to_string())),
+                (ActionKind::Validate, "b") => {
+                    Ok(JsValue::String("[true,\"2!\"]".to_string()))
+                }
+                _ => Ok(JsValue::Undefined),
+            }
+        });
+        let report = calculate_form_fields(&mut document, &mut provider, "a", false).unwrap();
+        assert!(report.rejected.is_empty());
+        let fields = torcular_content::document_form_fields(&document);
+        let b = fields.iter().find(|field| field.name == "b").unwrap();
+        assert_eq!(b.value.as_deref(), Some("2!"));
+        assert!(appearance_content(&document, "b").contains("(2!) Tj"));
+    }
+
+    #[test]
     fn calculation_runs_co_then_validate_then_format() {
         use torcular_js::{ActionKind, CallbackProvider, JsRequest, JsValue};
 
@@ -3205,7 +3245,7 @@ mod tests {
                 (ActionKind::Calculate, "a") => Ok(JsValue::Number(10.0)),
                 (ActionKind::Format, "a") => Ok(JsValue::String("formatted 10".to_string())),
                 (ActionKind::Calculate, "b") => Ok(JsValue::Number(20.0)),
-                (ActionKind::Validate, "b") => Ok(JsValue::Bool(false)),
+                (ActionKind::Validate, "b") => Ok(JsValue::String("[false,null]".to_string())),
                 _ => Ok(JsValue::Undefined),
             }
         });
