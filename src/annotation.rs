@@ -741,6 +741,147 @@ fn escape_literal(text: &str) -> String {
         .replace(')', "\\)")
 }
 
+/// Regenerates /AP appearances for widgets that carry a rich-text /RV value.
+///
+/// Acrobat writes /RV for styled text fields and regenerates the appearance
+/// when it opens the document.  This is the writer-side equivalent: the
+/// standard Helvetica family is referenced (never embedded) and the field's
+/// inherited /DA size and /Q alignment select the base style.
+pub fn refresh_rich_text_appearances(document: &mut Document) -> Result<usize, String> {
+    let pages: Vec<ObjectId> = document.get_pages().values().copied().collect();
+    let mut refreshed = 0;
+    for page_id in pages {
+        let annots = match document.get_dictionary(page_id) {
+            Ok(page) => match page.get(b"Annots") {
+                Ok(Object::Array(array)) => array.clone(),
+                Ok(Object::Reference(id)) => match document.get_object(*id) {
+                    Ok(Object::Array(array)) => array.clone(),
+                    _ => continue,
+                },
+                _ => continue,
+            },
+            _ => continue,
+        };
+        for annot in annots {
+            let Object::Reference(annot_id) = annot else {
+                continue;
+            };
+            let Some(rect) = annotation_rect(document, annot_id) else {
+                continue;
+            };
+            let (width, height) = (rect[2] - rect[0], rect[3] - rect[1]);
+            if width <= 1.0 || height <= 1.0 {
+                continue;
+            }
+            let (rv, size, align) = match inherited_rich_text(document, annot_id) {
+                Some(values) => values,
+                None => continue,
+            };
+            let runs = torcular_content::rich_text::parse_rich_text(&rv, size, [0.0, 0.0, 0.0]);
+            if runs.is_empty() {
+                continue;
+            }
+            let content = torcular_content::rich_text::generate_content(&runs, width, height, align);
+            let resources = rich_text_resources(document);
+            let appearance = document.add_object(Stream::new(
+                appearance_dictionary(width, height, resources),
+                content,
+            ));
+            let Some(dict) = document.get_dictionary_mut(annot_id).ok() else {
+                continue;
+            };
+            dict.set(
+                "AP",
+                Object::Dictionary(dictionary! { "N" => Object::Reference(appearance) }),
+            );
+            refreshed += 1;
+        }
+    }
+    Ok(refreshed)
+}
+
+fn annotation_rect(document: &Document, annot_id: ObjectId) -> Option<[f32; 4]> {
+    let dict = document.get_dictionary(annot_id).ok()?;
+    let array = dict.get(b"Rect").ok()?.as_array().ok()?;
+    if array.len() != 4 {
+        return None;
+    }
+    let mut rect = [0.0f32; 4];
+    for (slot, value) in rect.iter_mut().zip(array) {
+        *slot = value.as_float().ok()?;
+    }
+    Some(rect)
+}
+
+/// Walks /Parent for /RV, /DA and /Q; returns the markup, base size and align.
+fn inherited_rich_text(document: &Document, annot_id: ObjectId) -> Option<(String, f32, u8)> {
+    let mut current = document.get_dictionary(annot_id).ok();
+    let mut rv = None;
+    let mut size = None;
+    let mut align = 0u8;
+    let mut depth = 0;
+    while let Some(dict) = current {
+        if depth > 32 {
+            break;
+        }
+        depth += 1;
+        if rv.is_none() {
+            rv = dict
+                .get_deref(b"RV", document)
+                .ok()
+                .and_then(|object| object.as_str().ok())
+                .map(decode_pdf_string);
+        }
+        if size.is_none() {
+            if let Ok(da) = dict.get_deref(b"DA", document) {
+                if let Ok(da) = da.as_str() {
+                    size = da_size(&decode_pdf_string(da));
+                }
+            }
+        }
+        if let Ok(value) = dict.get(b"Q") {
+            if let Ok(value) = value.as_i64() {
+                align = value.clamp(0, 2) as u8;
+            }
+        }
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|object| object.as_reference().ok())
+            .and_then(|id| document.get_dictionary(id).ok());
+    }
+    rv.map(|rv| (rv, size.unwrap_or(12.0), align))
+}
+
+fn da_size(da: &str) -> Option<f32> {
+    let tokens: Vec<&str> = da.split_whitespace().collect();
+    let position = tokens.iter().position(|token| *token == "Tf")?;
+    if position == 0 {
+        return None;
+    }
+    tokens[position - 1].parse::<f32>().ok().filter(|size| *size > 0.0)
+}
+
+fn rich_text_resources(document: &mut Document) -> Dictionary {
+    let mut fonts = Dictionary::new();
+    for (name, base) in [
+        ("F1", "Helvetica"),
+        ("F2", "Helvetica-Bold"),
+        ("F3", "Helvetica-Oblique"),
+        ("F4", "Helvetica-BoldOblique"),
+    ] {
+        let id = document.add_object(dictionary! {
+            "Type" => Object::Name(b"Font".to_vec().into()),
+            "Subtype" => Object::Name(b"Type1".to_vec().into()),
+            "BaseFont" => Object::Name(base.as_bytes().to_vec().into()),
+            "Encoding" => Object::Name(b"WinAnsiEncoding".to_vec().into()),
+        });
+        fonts.set(name, Object::Reference(id));
+    }
+    let mut resources = Dictionary::new();
+    resources.set("Font", Object::Dictionary(fonts));
+    resources
+}
 fn page_object_id(document: &Document, page: u32) -> Result<ObjectId, String> {
     let info =
         torcular_content::document_info(document).map_err(|error| format!("page tree: {error}"))?;
@@ -2808,6 +2949,34 @@ mod tests {
             text: "translated text".to_string(),
             ..FreeTextAnnotation::default()
         }
+    }
+
+    #[test]
+    fn regenerates_rich_text_appearances_from_rv() {
+        let mut document = sample_pdf().document().unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let widget = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "Rect" => Object::Array(vec![10.into(), 10.into(), 210.into(), 80.into()]),
+            "FT" => "Tx",
+            "T" => Object::string_literal("r"),
+            "RV" => Object::string_literal("<body><p><b>Bold</b> plain</p></body>"),
+            "DA" => Object::string_literal("/Helv 14 Tf 0 g"),
+        });
+        attach_to_page(&mut document, page_id, widget).unwrap();
+        assert_eq!(refresh_rich_text_appearances(&mut document).unwrap(), 1);
+        let dict = document.get_dictionary(widget).unwrap();
+        let ap = dict.get(b"AP").unwrap().as_dict().unwrap();
+        let appearance = ap.get(b"N").unwrap().as_reference().unwrap();
+        let stream = document
+            .get_object(appearance)
+            .unwrap()
+            .as_stream()
+            .unwrap();
+        let content = String::from_utf8_lossy(&stream.content);
+        assert!(content.contains("/F2 14.00 Tf"), "{content}");
+        assert!(content.contains("(Bold) Tj"), "{content}");
     }
 
     #[test]
