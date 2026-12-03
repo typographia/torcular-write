@@ -622,6 +622,134 @@ pub fn create_ink_annotation(
     })
 }
 
+/// One Highlight annotation to create.  Each rect is a selected line in
+/// page-space points (x0, y0, x1, y1 with y up); the writer expands it into
+/// the /QuadPoints quad the specification expects.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HighlightAnnotation {
+    pub page: u32,
+    pub rects: Vec<[f32; 4]>,
+    pub color: [f32; 3],
+    pub opacity: f32,
+    pub contents: Option<String>,
+}
+
+impl Default for HighlightAnnotation {
+    fn default() -> Self {
+        Self {
+            page: 1,
+            rects: Vec::new(),
+            color: [1.0, 1.0, 0.0],
+            opacity: 0.4,
+            contents: None,
+        }
+    }
+}
+
+fn highlight_appearance_resources(opacity: f32) -> Dictionary {
+    let mut gs = Dictionary::new();
+    gs.set("Type", Object::Name(b"ExtGState".to_vec().into()));
+    gs.set("CA", Object::Real(opacity));
+    gs.set("ca", Object::Real(opacity));
+    gs.set("BM", Object::Name(b"Multiply".to_vec().into()));
+    let mut ext = Dictionary::new();
+    ext.set("GS", Object::Dictionary(gs));
+    let mut resources = Dictionary::new();
+    resources.set("ExtGState", Object::Dictionary(ext));
+    resources
+}
+
+/// Creates a /Highlight annotation covering the given line rects.  The
+/// appearance fills every rect with the highlight colour using Multiply so the
+/// text underneath stays readable.
+pub fn create_highlight_annotation(
+    document: &mut Document,
+    spec: &HighlightAnnotation,
+) -> Result<CreatedAnnotation, String> {
+    if spec.rects.is_empty() {
+        return Err("highlight needs at least one rect".to_string());
+    }
+    if spec
+        .rects
+        .iter()
+        .any(|rect| rect[0] >= rect[2] || rect[1] >= rect[3])
+    {
+        return Err(format!("invalid highlight rects {:?}", spec.rects));
+    }
+    let page_id = page_object_id(document, spec.page)?;
+    let (mut x0, mut y0, mut x1, mut y1) = (
+        f32::INFINITY,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NEG_INFINITY,
+    );
+    for rect in &spec.rects {
+        x0 = x0.min(rect[0]);
+        y0 = y0.min(rect[1]);
+        x1 = x1.max(rect[2]);
+        y1 = y1.max(rect[3]);
+    }
+    let rect = [x0, y0, x1, y1];
+    let mut content = String::from("/GS gs ");
+    content.push_str(&format!(
+        "{:.4} {:.4} {:.4} rg\n",
+        spec.color[0], spec.color[1], spec.color[2]
+    ));
+    for line in &spec.rects {
+        content.push_str(&format!(
+            "{:.3} {:.3} {:.3} {:.3} re\nf\n",
+            line[0] - x0,
+            line[1] - y0,
+            line[2] - line[0],
+            line[3] - line[1]
+        ));
+    }
+    let width = x1 - x0;
+    let height = y1 - y0;
+    let appearance_id = document.add_object(Stream::new(
+        appearance_dictionary(width, height, highlight_appearance_resources(spec.opacity)),
+        content.into_bytes(),
+    ));
+    let mut quad_points = Vec::new();
+    for line in &spec.rects {
+        quad_points.extend([
+            line[0], line[3], // upper left
+            line[2], line[3], // upper right
+            line[0], line[1], // lower left
+            line[2], line[1], // lower right
+        ]);
+    }
+    let mut annot = dictionary! {
+        "Type" => Object::Name(b"Annot".to_vec().into()),
+        "Subtype" => Object::Name(b"Highlight".to_vec().into()),
+        "Rect" => rect_objects(&rect),
+        "C" => colour_objects(&spec.color),
+        "CA" => Object::Real(spec.opacity),
+        "QuadPoints" => Object::Array(
+            quad_points
+                .into_iter()
+                .map(|value| (value as f64).into())
+                .collect(),
+        ),
+        "F" => Object::Integer(4),
+        "AP" => Object::Dictionary(dictionary! { "N" => Object::Reference(appearance_id) }),
+    };
+    if let Some(contents) = &spec.contents {
+        annot.set(
+            "Contents",
+            Object::String(contents.as_bytes().to_vec().into(), StringFormat::Literal),
+        );
+    }
+    annot.set("P", Object::Reference(page_id));
+    let annotation = document.add_object(Object::Dictionary(annot));
+    attach_to_page(document, page_id, annotation)?;
+    Ok(CreatedAnnotation {
+        annotation,
+        appearance: appearance_id,
+        page: page_id,
+    })
+}
+
 /// Creates a /Caret annotation with pdfium's two-bezier caret appearance.
 pub fn create_caret_annotation(
     document: &mut Document,
