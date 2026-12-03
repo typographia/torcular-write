@@ -960,7 +960,8 @@ fn calculation_event(field: &torcular_content::FormField, value: &str) -> torcul
         field.name.clone(),
         torcular_js::JsValue::String(value.to_string()),
     )
-    .with_target(field.name.clone());
+    .with_target(field.name.clone())
+    .with_page(field.page.map(|page| page.saturating_sub(1)));
     event.field_type = field_type.to_string();
     event
 }
@@ -1001,6 +1002,7 @@ fn calculation_entries(fields: &[torcular_content::FormField]) -> Vec<torcular_j
                 torcular_js::JsValue::String(value.unwrap_or_default()),
             )
             .with_kind(kind)
+            .with_page(field.page.map(|page| page.saturating_sub(1)))
         })
         .collect()
 }
