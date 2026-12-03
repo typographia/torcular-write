@@ -460,6 +460,281 @@ fn wrap_text(text: &str, fits: &mut impl FnMut(&str) -> bool) -> Vec<String> {
     lines
 }
 
+/// One Ink annotation to create.  Stroke points are in page-space points;
+/// the generated appearance translates them into the /BBox.
+#[derive(Clone, Debug, PartialEq)]
+pub struct InkAnnotation {
+    pub page: u32,
+    pub rect: [f32; 4],
+    pub strokes: Vec<Vec<[f32; 2]>>,
+    pub color: [f32; 3],
+    pub border_width: f32,
+    pub opacity: f32,
+}
+
+impl Default for InkAnnotation {
+    fn default() -> Self {
+        Self {
+            page: 1,
+            rect: [72.0, 72.0, 272.0, 172.0],
+            strokes: Vec::new(),
+            color: [0.0, 0.0, 0.0],
+            border_width: 1.5,
+            opacity: 1.0,
+        }
+    }
+}
+
+/// One Caret annotation to create.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CaretAnnotation {
+    pub page: u32,
+    pub rect: [f32; 4],
+    pub color: [f32; 3],
+    pub opacity: f32,
+    pub contents: Option<String>,
+}
+
+impl Default for CaretAnnotation {
+    fn default() -> Self {
+        Self {
+            page: 1,
+            rect: [72.0, 72.0, 84.0, 96.0],
+            color: [0.0, 0.0, 0.0],
+            opacity: 1.0,
+            contents: None,
+        }
+    }
+}
+
+/// One Stamp annotation to create.  The caller supplies the appearance
+/// content in /BBox space (0..width, 0..height); predefined Acrobat stamps
+/// are artwork, not a generated shape.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StampAnnotation {
+    pub page: u32,
+    pub rect: [f32; 4],
+    /// Annotation /Name (for example Draft); spaces are rejected.
+    pub name: String,
+    pub appearance: Vec<u8>,
+    pub contents: Option<String>,
+}
+
+fn stroke_appearance_resources(opacity: f32) -> Dictionary {
+    let mut gs = Dictionary::new();
+    gs.set("Type", Object::Name(b"ExtGState".to_vec().into()));
+    gs.set("CA", Object::Real(opacity));
+    gs.set("ca", Object::Real(opacity));
+    let mut ext = Dictionary::new();
+    ext.set("GS", Object::Dictionary(gs));
+    let mut resources = Dictionary::new();
+    resources.set("ExtGState", Object::Dictionary(ext));
+    resources
+}
+
+fn rect_objects(rect: &[f32; 4]) -> Vec<Object> {
+    rect.iter().map(|value| (*value as f64).into()).collect()
+}
+
+fn colour_objects(color: &[f32; 3]) -> Vec<Object> {
+    color.iter().map(|value| (*value as f64).into()).collect()
+}
+
+/// Creates an /Ink annotation with a stroked polyline appearance.
+pub fn create_ink_annotation(
+    document: &mut Document,
+    spec: &InkAnnotation,
+) -> Result<CreatedAnnotation, String> {
+    if spec.rect[0] >= spec.rect[2] || spec.rect[1] >= spec.rect[3] {
+        return Err(format!("invalid /Rect {:?}", spec.rect));
+    }
+    if spec.strokes.iter().all(|stroke| stroke.len() < 2) {
+        return Err("ink needs at least one stroke with two points".to_string());
+    }
+    let page_id = page_object_id(document, spec.page)?;
+    let (origin_x, origin_y) = (spec.rect[0], spec.rect[1]);
+    let mut content = String::from("/GS gs ");
+    content.push_str(&format!(
+        "{:.4} {:.4} {:.4} RG
+{:.3} w 1 J 1 j
+",
+        spec.color[0], spec.color[1], spec.color[2], spec.border_width
+    ));
+    for stroke in &spec.strokes {
+        let mut points = stroke.iter();
+        let Some(first) = points.next() else {
+            continue;
+        };
+        content.push_str(&format!(
+            "{:.3} {:.3} m
+",
+            first[0] - origin_x,
+            first[1] - origin_y
+        ));
+        for point in points {
+            content.push_str(&format!(
+                "{:.3} {:.3} l
+",
+                point[0] - origin_x,
+                point[1] - origin_y
+            ));
+        }
+        content.push_str("S
+");
+    }
+    let width = spec.rect[2] - spec.rect[0];
+    let height = spec.rect[3] - spec.rect[1];
+    let appearance_id = document.add_object(Stream::new(
+        appearance_dictionary(width, height, stroke_appearance_resources(spec.opacity)),
+        content.into_bytes(),
+    ));
+    let ink_list = spec
+        .strokes
+        .iter()
+        .map(|stroke| {
+            Object::Array(
+                stroke
+                    .iter()
+                    .flat_map(|point| [point[0], point[1]])
+                    .map(|value| (value as f64).into())
+                    .collect(),
+            )
+        })
+        .collect();
+    let mut annot = dictionary! {
+        "Type" => Object::Name(b"Annot".to_vec().into()),
+        "Subtype" => Object::Name(b"Ink".to_vec().into()),
+        "Rect" => rect_objects(&spec.rect),
+        "C" => colour_objects(&spec.color),
+        "BS" => Object::Dictionary(dictionary! { "W" => Object::Real(spec.border_width) }),
+        "CA" => Object::Real(spec.opacity),
+        "InkList" => Object::Array(ink_list),
+        "F" => Object::Integer(4),
+        "AP" => Object::Dictionary(dictionary! { "N" => Object::Reference(appearance_id) }),
+    };
+    annot.set("P", Object::Reference(page_id));
+    let annotation = document.add_object(Object::Dictionary(annot));
+    attach_to_page(document, page_id, annotation)?;
+    Ok(CreatedAnnotation {
+        annotation,
+        appearance: appearance_id,
+        page: page_id,
+    })
+}
+
+/// Creates a /Caret annotation with pdfium's two-bezier caret appearance.
+pub fn create_caret_annotation(
+    document: &mut Document,
+    spec: &CaretAnnotation,
+) -> Result<CreatedAnnotation, String> {
+    if spec.rect[0] >= spec.rect[2] || spec.rect[1] >= spec.rect[3] {
+        return Err(format!("invalid /Rect {:?}", spec.rect));
+    }
+    let page_id = page_object_id(document, spec.page)?;
+    let width = spec.rect[2] - spec.rect[0];
+    let height = spec.rect[3] - spec.rect[1];
+    let (left, bottom, right, top) = (0.0f32, 0.0f32, width, height);
+    let mid = (left + right) / 2.0;
+    let mut content = String::from("/GS gs ");
+    content.push_str(&format!(
+        "{:.4} {:.4} {:.4} RG
+{:.4} {:.4} {:.4} rg
+0.5 w
+",
+        spec.color[0], spec.color[1], spec.color[2],
+        spec.color[0], spec.color[1], spec.color[2]
+    ));
+    content.push_str(&format!("{left:.3} {bottom:.3} m
+"));
+    content.push_str(&format!(
+        "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c
+",
+        left + width * 0.27,
+        bottom,
+        mid,
+        bottom + height * 0.44,
+        mid,
+        top
+    ));
+    content.push_str(&format!(
+        "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c
+B*
+",
+        mid,
+        bottom + height * 0.44,
+        right - width * 0.27,
+        bottom,
+        right,
+        bottom
+    ));
+    let appearance_id = document.add_object(Stream::new(
+        appearance_dictionary(width, height, stroke_appearance_resources(spec.opacity)),
+        content.into_bytes(),
+    ));
+    let mut annot = dictionary! {
+        "Type" => Object::Name(b"Annot".to_vec().into()),
+        "Subtype" => Object::Name(b"Caret".to_vec().into()),
+        "Rect" => rect_objects(&spec.rect),
+        "C" => colour_objects(&spec.color),
+        "CA" => Object::Real(spec.opacity),
+        "F" => Object::Integer(4),
+        "AP" => Object::Dictionary(dictionary! { "N" => Object::Reference(appearance_id) }),
+    };
+    if let Some(contents) = &spec.contents {
+        annot.set("Contents", Object::string_literal(contents.clone()));
+    }
+    annot.set("P", Object::Reference(page_id));
+    let annotation = document.add_object(Object::Dictionary(annot));
+    attach_to_page(document, page_id, annotation)?;
+    Ok(CreatedAnnotation {
+        annotation,
+        appearance: appearance_id,
+        page: page_id,
+    })
+}
+
+/// Creates a /Stamp annotation from caller-supplied appearance content.
+pub fn create_stamp_annotation(
+    document: &mut Document,
+    spec: &StampAnnotation,
+) -> Result<CreatedAnnotation, String> {
+    if spec.rect[0] >= spec.rect[2] || spec.rect[1] >= spec.rect[3] {
+        return Err(format!("invalid /Rect {:?}", spec.rect));
+    }
+    if spec.appearance.is_empty() {
+        return Err("stamp needs appearance content".to_string());
+    }
+    if spec.name.is_empty() || spec.name.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        return Err(format!("invalid stamp /Name {:?}", spec.name));
+    }
+    let page_id = page_object_id(document, spec.page)?;
+    let width = spec.rect[2] - spec.rect[0];
+    let height = spec.rect[3] - spec.rect[1];
+    let appearance_id = document.add_object(Stream::new(
+        appearance_dictionary(width, height, Dictionary::new()),
+        spec.appearance.clone(),
+    ));
+    let mut annot = dictionary! {
+        "Type" => Object::Name(b"Annot".to_vec().into()),
+        "Subtype" => Object::Name(b"Stamp".to_vec().into()),
+        "Rect" => rect_objects(&spec.rect),
+        "Name" => Object::Name(spec.name.as_bytes().to_vec().into()),
+        "F" => Object::Integer(4),
+        "AP" => Object::Dictionary(dictionary! { "N" => Object::Reference(appearance_id) }),
+    };
+    if let Some(contents) = &spec.contents {
+        annot.set("Contents", Object::string_literal(contents.clone()));
+    }
+    annot.set("P", Object::Reference(page_id));
+    let annotation = document.add_object(Object::Dictionary(annot));
+    attach_to_page(document, page_id, annotation)?;
+    Ok(CreatedAnnotation {
+        annotation,
+        appearance: appearance_id,
+        page: page_id,
+    })
+}
+
 fn escape_literal(text: &str) -> String {
     text.replace('\\', "\\\\")
         .replace('(', "\\(")
@@ -519,6 +794,25 @@ fn attach_to_page(
 /// Creates the FreeText annotations and writes the document.  The
 /// `incremental` mode keeps the original bytes as a prefix (refusing
 /// signature-bearing inputs, like the text overlay).
+/// Applies an arbitrary document edit and writes the result through the same
+/// save path as the FreeText writer (incremental mode preserves the prefix
+/// and refuses signature-bearing inputs).
+pub fn write_with_edit(
+    input: &PdfFile,
+    incremental: bool,
+    edit: impl FnOnce(&mut Document) -> Result<(), String>,
+) -> Result<Vec<u8>, crate::WriteError> {
+    if input.version.is_none() {
+        return Err(WriteError::NotPdf);
+    }
+    let mut document = input
+        .document()
+        .map_err(|error| WriteError::Parse(error.to_string()))?;
+    let original = incremental.then(|| document.clone());
+    edit(&mut document).map_err(WriteError::Edit)?;
+    crate::save_edited(input, original, document)
+}
+
 pub fn write_with_annotations(
     input: &PdfFile,
     specs: &[FreeTextAnnotation],
@@ -2514,6 +2808,65 @@ mod tests {
             text: "translated text".to_string(),
             ..FreeTextAnnotation::default()
         }
+    }
+
+    #[test]
+    fn creates_ink_caret_and_stamp_annotations() {
+        let mut document = sample_pdf().document().unwrap();
+
+        let ink = create_ink_annotation(
+            &mut document,
+            &InkAnnotation {
+                rect: [72.0, 72.0, 300.0, 200.0],
+                strokes: vec![vec![[100.0, 100.0], [150.0, 120.0], [200.0, 100.0]]],
+                ..InkAnnotation::default()
+            },
+        )
+        .unwrap();
+        let annot = document.get_object(ink.annotation).unwrap().as_dict().unwrap();
+        assert_eq!(annot.get(b"Subtype").unwrap().as_name().unwrap(), b"Ink");
+        assert!(matches!(annot.get(b"InkList"), Ok(Object::Array(_))));
+        let stream = document.get_object(ink.appearance).unwrap().as_stream().unwrap();
+        let content = String::from_utf8_lossy(&stream.content);
+        assert!(content.contains("0.0000 0.0000 0.0000 RG"), "{content}");
+        assert!(content.contains(" l\n"), "{content}");
+        assert!(content.contains("S\n"), "{content}");
+
+        let caret = create_caret_annotation(
+            &mut document,
+            &CaretAnnotation {
+                rect: [72.0, 300.0, 84.0, 324.0],
+                ..CaretAnnotation::default()
+            },
+        )
+        .unwrap();
+        let stream = document
+            .get_object(caret.appearance)
+            .unwrap()
+            .as_stream()
+            .unwrap();
+        let content = String::from_utf8_lossy(&stream.content);
+        assert!(content.contains(" c\n"), "{content}");
+        assert!(content.contains("B*"), "{content}");
+
+        let stamp = create_stamp_annotation(
+            &mut document,
+            &StampAnnotation {
+                page: 1,
+                rect: [400.0, 400.0, 500.0, 450.0],
+                name: "Draft".to_string(),
+                appearance: b"q 1 0 0 rg 0 0 500 50 re f Q".to_vec(),
+                contents: None,
+            },
+        )
+        .unwrap();
+        let annot = document
+            .get_object(stamp.annotation)
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        assert_eq!(annot.get(b"Subtype").unwrap().as_name().unwrap(), b"Stamp");
+        assert_eq!(annot.get(b"Name").unwrap().as_name().unwrap(), b"Draft");
     }
 
     #[test]

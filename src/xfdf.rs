@@ -208,6 +208,7 @@ mod tests {
             field_type: FieldType::Text,
             value: value.map(str::to_string),
             default_value: None,
+            rich_text: None,
             options: Vec::new(),
             option_labels: Vec::new(),
             selected_indices: Vec::new(),
