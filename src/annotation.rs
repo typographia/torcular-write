@@ -520,6 +520,121 @@ pub struct StampAnnotation {
     pub contents: Option<String>,
 }
 
+/// One text stamp: a bordered label ("DRAFT", "APPROVED") drawn with a
+/// standard Helvetica face inside the annotation appearance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextStampAnnotation {
+    pub page: u32,
+    pub rect: [f32; 4],
+    /// Annotation /Name (Draft, Approved, ...); spaces are rejected.
+    pub name: String,
+    pub text: String,
+    pub color: [f32; 3],
+    pub border_width: f32,
+    pub contents: Option<String>,
+}
+
+impl Default for TextStampAnnotation {
+    fn default() -> Self {
+        Self {
+            page: 1,
+            rect: [72.0, 72.0, 192.0, 112.0],
+            name: "Draft".to_string(),
+            text: "DRAFT".to_string(),
+            color: [0.8, 0.1, 0.1],
+            border_width: 2.0,
+            contents: None,
+        }
+    }
+}
+
+fn escape_show_text(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        match ch {
+            '(' | ')' | '\\' => {
+                escaped.push('\\');
+                escaped.push(ch);
+            }
+            _ => escaped.push(ch),
+        }
+    }
+    escaped
+}
+
+/// Creates a /Stamp annotation whose appearance is a bordered label with the
+/// given text, using /Helvetica as /F1.
+pub fn create_text_stamp_annotation(
+    document: &mut Document,
+    spec: &TextStampAnnotation,
+) -> Result<CreatedAnnotation, String> {
+    if spec.rect[0] >= spec.rect[2] || spec.rect[1] >= spec.rect[3] {
+        return Err(format!("invalid /Rect {:?}", spec.rect));
+    }
+    if spec.name.is_empty() || spec.name.bytes().any(|byte| byte.is_ascii_whitespace()) {
+        return Err(format!("invalid stamp /Name {:?}", spec.name));
+    }
+    if spec.text.is_empty() || !spec.text.is_ascii() {
+        return Err("text stamp needs printable ASCII text".to_string());
+    }
+    let page_id = page_object_id(document, spec.page)?;
+    let width = spec.rect[2] - spec.rect[0];
+    let height = spec.rect[3] - spec.rect[1];
+    let count = spec.text.chars().count() as f32;
+    let size = (height * 0.42)
+        .min((width - 12.0).max(8.0) / (count * 0.62))
+        .clamp(6.0, 96.0);
+    let text_width = size * 0.62 * count;
+    let text_x = ((width - text_width) / 2.0).max(4.0);
+    let text_y = ((height - size) / 2.0 + size * 0.22).max(2.0);
+    let border = spec.border_width.max(0.5);
+    let font_id = document.add_object(dictionary! {
+        "Type" => Object::Name(b"Font".to_vec().into()),
+        "Subtype" => Object::Name(b"Type1".to_vec().into()),
+        "BaseFont" => Object::Name(b"Helvetica".to_vec().into()),
+    });
+    let resources = dictionary! {
+        "Font" => Object::Dictionary(dictionary! {
+            "F1" => Object::Reference(font_id),
+        }),
+    };
+    let mut content = format!(
+        "q 1 1 1 rg 0 0 {width:.3} {height:.3} re f Q\n{r:.4} {g:.4} {b:.4} RG\n{border:.3} w\n{inset:.3} {inset:.3} {inner_w:.3} {inner_h:.3} re S\n{r:.4} {g:.4} {b:.4} rg\nBT /F1 {size:.2} Tf {text_x:.3} {text_y:.3} Td ({text}) Tj ET\n",
+        r = spec.color[0],
+        g = spec.color[1],
+        b = spec.color[2],
+        border = border,
+        inset = border / 2.0,
+        inner_w = (width - border).max(1.0),
+        inner_h = (height - border).max(1.0),
+        text = escape_show_text(&spec.text),
+    );
+    content.push_str("Q\n");
+    let appearance_id = document.add_object(Stream::new(
+        appearance_dictionary(width, height, resources),
+        content.into_bytes(),
+    ));
+    let mut annot = dictionary! {
+        "Type" => Object::Name(b"Annot".to_vec().into()),
+        "Subtype" => Object::Name(b"Stamp".to_vec().into()),
+        "Rect" => rect_objects(&spec.rect),
+        "Name" => Object::Name(spec.name.as_bytes().to_vec().into()),
+        "F" => Object::Integer(4),
+        "AP" => Object::Dictionary(dictionary! { "N" => Object::Reference(appearance_id) }),
+    };
+    if let Some(contents) = &spec.contents {
+        annot.set("Contents", Object::string_literal(contents.clone()));
+    }
+    annot.set("P", Object::Reference(page_id));
+    let annotation = document.add_object(Object::Dictionary(annot));
+    attach_to_page(document, page_id, annotation)?;
+    Ok(CreatedAnnotation {
+        annotation,
+        appearance: appearance_id,
+        page: page_id,
+    })
+}
+
 fn stroke_appearance_resources(opacity: f32) -> Dictionary {
     let mut gs = Dictionary::new();
     gs.set("Type", Object::Name(b"ExtGState".to_vec().into()));
