@@ -3932,19 +3932,20 @@ pub struct AssociationRecord {
     pub scale: f64,
 }
 
-/// One overflowed paragraph awaiting its padding page pair.
+/// One overflowed paragraph awaiting its padding page pair.  The pair's
+/// labels and remainder text live on the TransDoc (ContinuationPair); this
+/// record only keeps what only the writer knows: the rich source tail used
+/// for original-typography playback.
 #[derive(Clone, Debug)]
 struct PaddingJob {
     src_page: u32,
     paragraph_id: u32,
-    left_label: String,
-    right_label: String,
+    /// Index into TransDoc.pairs.
+    pair: usize,
     /// The continuation shown on the LEFT padding page: the paragraph's own
     /// tail source lines, re-emitted in the original typography (original
     /// font resource, size and baselines) rather than the output font.
     source_tail: Vec<SourceLine>,
-    /// Wrapped translation lines for the RIGHT padding page.
-    translation_remainder: Vec<String>,
 }
 
 /// Where the staged translation chain stopped.  `Pages` opens the clone
@@ -4506,18 +4507,20 @@ fn translate_dual_core(
     // the paragraphs for their line-rich SourceLine payload; cell identity,
     // word slots and grid slots come from the units.
     let split = TransDoc::split_cell_units(&ir, &page_source_lines, &page_grid_sets);
-    let trans = split.doc;
+    let mut trans = split.doc;
     let page_source_lines = split.lines;
     for (page, paragraphs) in ir.pages.iter_mut().zip(split.paragraphs) {
         page.paragraphs = paragraphs;
     }
+    // Owned copies: the TransDoc is mutated below when an overflow appends
+    // its continuation unit, so the slot map cannot borrow it.
     let unit_word_slots: std::collections::HashMap<
         u32,
-        &[Vec<torcular_docmodel::translate::WordSlot>],
+        Vec<Vec<torcular_docmodel::translate::WordSlot>>,
     > = trans
         .units
         .iter()
-        .map(|unit| (unit.id, unit.word_slots.as_slice()))
+        .map(|unit| (unit.id, unit.word_slots.clone()))
         .collect();
     // Cell identity also lives on the unit now; the write pass keys off it
     // instead of the legacy paragraph flag.
@@ -4727,7 +4730,7 @@ fn translate_dual_core(
             // legacy line when the unit was built), keyed by paragraph id.
             let paragraph_slots = unit_word_slots
                 .get(&(paragraph.id as u32))
-                .copied()
+                .map(Vec::as_slice)
                 .unwrap_or(&[]);
             let is_cell = cell_units.contains(&paragraph.id);
             // Clamp the region into the page box: mis-grouped columns can
@@ -5029,14 +5032,27 @@ fn translate_dual_core(
                             .map(|line| (line.text.clone(), line.baseline_pt))
                     );
                 }
-                padding_jobs.push(PaddingJob {
-                    src_page: page.index,
-                    paragraph_id: paragraph.id,
-                    left_label,
-                    right_label,
-                    source_tail,
-                    translation_remainder: output.remainder_lines.clone(),
-                });
+                // The pair itself is Trans-owned now: the remainder becomes
+                // a continuation unit and the page pair is recorded on the
+                // document.  The writer keeps only the rich source tail.
+                if trans
+                    .push_overflow_continuation(
+                        paragraph.id,
+                        page.index,
+                        source_tail.iter().map(|line| line.text.clone()).collect(),
+                        output.remainder_lines.clone(),
+                        left_label,
+                        right_label,
+                    )
+                    .is_some()
+                {
+                    padding_jobs.push(PaddingJob {
+                        src_page: page.index,
+                        paragraph_id: paragraph.id,
+                        pair: trans.pairs.len() - 1,
+                        source_tail,
+                    });
+                }
             }
             // Style continuation: a paragraph whose source runs were set
             // in a bold face (headings, emphasised body text) re-emits in
@@ -5954,7 +5970,9 @@ fn translate_dual_core(
                 Ok(page_id)
             };
 
+            // The pair's labels and remainder come from the Trans layer;
             // job.src_page is the 1-based source page number.
+            let pair = &trans.pairs[job.pair];
             let anchor_index = job.src_page.saturating_sub(1) as usize;
 
             // LEFT: the tail source lines re-emitted in the ORIGINAL
@@ -6063,7 +6081,7 @@ fn translate_dual_core(
             // downward from the text-area top.
             let mut right_body: Vec<Operation> = Vec::new();
             let right_line_advance = 10.0 * options.line_skip;
-            for (line_index, line) in job.translation_remainder.iter().enumerate() {
+            for (line_index, line) in pair.target_lines.iter().enumerate() {
                 let mut bytes = Vec::new();
                 for ch in line.chars() {
                     let old_gid = font.charmap().map(ch).unwrap_or(GlyphId::NOTDEF);
@@ -6096,7 +6114,7 @@ fn translate_dual_core(
             }
 
             let left_page =
-                make_padding_page(left_resources_id, &job.left_label, &left_body, &mut document)?;
+                make_padding_page(left_resources_id, &pair.left_label, &left_body, &mut document)?;
             insert_page_after(&mut document, anchors[anchor_index], left_page)?;
             anchors[anchor_index] = left_page;
             let right_resources = Object::Dictionary(dictionary! {
@@ -6105,14 +6123,14 @@ fn translate_dual_core(
             let right_resources_id = document.add_object(right_resources);
             let right_page = make_padding_page(
                 right_resources_id,
-                &job.right_label,
+                &pair.right_label,
                 &right_body,
                 &mut document,
             )?;
             insert_page_after(&mut document, anchors[anchor_index], right_page)?;
             anchors[anchor_index] = right_page;
         }
-        report.padding_pairs = padding_jobs.len();
+        report.padding_pairs = trans.pairs.len();
     }
     // Readback page numbers: with per-page inline padding pairs, clone i
     // (1-based source) lands on output page 2i plus two pages per padding

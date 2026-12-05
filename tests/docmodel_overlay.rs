@@ -52,6 +52,7 @@ fn translated_units_become_overlay_items_and_placements_override_geometry() {
     let trans = TransDoc {
         units: vec![unit(1, Some(target), Some(7)), unit(2, None, None)],
         grids: Vec::new(),
+        pairs: Vec::new(),
         target_language: Some("zh".into()),
     };
 
@@ -93,6 +94,7 @@ fn line_placements_emit_one_overlay_per_line() {
             Some(7),
         )],
         grids: Vec::new(),
+        pairs: Vec::new(),
         target_language: Some("zh".into()),
     };
     let placed = overlays_from_transdoc(
