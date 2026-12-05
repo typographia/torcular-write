@@ -2433,14 +2433,20 @@ fn count_cross_page_units(
             .paragraphs
             .iter()
             .enumerate()
-            .filter(|(_, p)| p.translation.is_some() && !p.cell)
+            .filter(|(_, p)| {
+                p.translation.is_some()
+                    && p.class != torcular_docmodel::doc_ir::SemClass::TableCell
+            })
             .map(|(i, _)| i)
             .last();
         let first = ir.pages[page_index + 1]
             .paragraphs
             .iter()
             .enumerate()
-            .filter(|(_, p)| p.translation.is_some() && !p.cell)
+            .filter(|(_, p)| {
+                p.translation.is_some()
+                    && p.class != torcular_docmodel::doc_ir::SemClass::TableCell
+            })
             .map(|(i, _)| i)
             .next();
         let (Some(last), Some(first)) = (last, first) else {
@@ -4021,6 +4027,7 @@ fn class_name(class: torcular_docmodel::doc_ir::SemClass) -> String {
         SemClass::Footer => "footer",
         SemClass::Formula => "formula",
         SemClass::Table => "table",
+        SemClass::TableCell => "table_cell",
         SemClass::ListItem => "list_item",
         SemClass::Abandon => "abandon",
         SemClass::Reference => "reference",
