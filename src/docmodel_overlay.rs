@@ -7,7 +7,7 @@
 //! annotations and every non-text operator.
 
 use crate::{OverlayText, PdfWriter, WriteError, WriteMode};
-use torcular_docmodel::{TransDoc, UnitId};
+use torcular_docmodel::{TaggedText, TransDoc, UnitId};
 use torcular_syntax::PdfFile;
 
 /// A typeset placement for one translation unit.  Coordinates are PDF page
@@ -57,13 +57,37 @@ pub fn overlays_from_transdoc(trans: &TransDoc, placements: &[UnitPlacement]) ->
             x,
             y,
             size,
-            text: target.plain.clone(),
+            text: render_text(target),
             cover: None,
             shaped: false,
             mcid,
         });
     }
     items
+}
+
+fn render_text(target: &TaggedText) -> String {
+    if target.placeholders.is_empty() {
+        return target.plain.clone();
+    }
+    let plain: Vec<char> = target.plain.chars().collect();
+    let mut placeholders: Vec<_> = target.placeholders.iter().collect();
+    placeholders.sort_by_key(|placeholder| placeholder.offset);
+    let mut out = String::new();
+    let mut cursor = 0usize;
+    for placeholder in placeholders {
+        let at = (placeholder.offset as usize).min(plain.len());
+        while cursor < at {
+            out.push(plain[cursor]);
+            cursor += 1;
+        }
+        out.push_str(&placeholder.text);
+    }
+    while cursor < plain.len() {
+        out.push(plain[cursor]);
+        cursor += 1;
+    }
+    out
 }
 
 /// Append the translated units to their source pages with the surgical writer.

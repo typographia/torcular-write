@@ -1,7 +1,8 @@
 #![cfg(feature = "docmodel")]
 
 use torcular_docmodel::{
-    LayoutBox, Policy, Rect, SourceRef, TaggedText, TransDoc, TransUnit, UnitKind, UnitStatus,
+    LayoutBox, Placeholder, PlaceholderKind, Policy, Rect, SourceRef, TaggedText, TransDoc,
+    TransUnit, UnitKind, UnitStatus,
 };
 use torcular_write::docmodel_overlay::{overlays_from_transdoc, UnitPlacement};
 
@@ -34,11 +35,19 @@ fn unit(id: u32, target: Option<TaggedText>, mcid: Option<u32>) -> TransUnit {
 
 #[test]
 fn translated_units_become_overlay_items_and_placements_override_geometry() {
+    let target = TaggedText {
+        plain: "AB".into(),
+        placeholders: vec![Placeholder {
+            id: 1,
+            kind: PlaceholderKind::Formula,
+            text: "x".into(),
+            offset: 1,
+            source: SourceRef::default(),
+        }],
+        ..TaggedText::default()
+    };
     let trans = TransDoc {
-        units: vec![
-            unit(1, Some(TaggedText { plain: "译文".into(), ..TaggedText::default() }), Some(7)),
-            unit(2, None, None),
-        ],
+        units: vec![unit(1, Some(target), Some(7)), unit(2, None, None)],
         target_language: Some("zh".into()),
     };
 
@@ -48,7 +57,7 @@ fn translated_units_become_overlay_items_and_placements_override_geometry() {
     assert_eq!(items[0].x, 10.0);
     assert_eq!(items[0].y, 80.0 - 12.0);
     assert_eq!(items[0].size, 12.0);
-    assert_eq!(items[0].text, "译文");
+    assert_eq!(items[0].text, "AxB");
     assert_eq!(items[0].mcid, Some(7));
 
     let placed = overlays_from_transdoc(
