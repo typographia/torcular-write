@@ -2394,98 +2394,6 @@ fn strip_style_tags(text: &str) -> String {
     out
 }
 
-/// Terminal punctuation: a paragraph whose last prose char carries one
-/// of these does NOT continue on the next page.
-fn ends_open(text: &str) -> bool {
-    text.chars()
-        .rev()
-        .find(|ch| !ch.is_whitespace())
-        .is_none_or(|ch| {
-            !matches!(
-                ch,
-                '.' | '!' | '?' | ':' | ';' | '。' | '！' | '？' | '：' | '；' | '…' | '”' | '」' | '』'
-            )
-        })
-}
-
-/// A continuation starts lowercase / with a digit or an opening bracket;
-/// a fresh paragraph starts with a capital, a heading or a bullet.
-fn starts_continuation(text: &str) -> bool {
-    text.chars().next().is_some_and(|ch| {
-        ch.is_lowercase()
-            || ch.is_numeric()
-            || matches!(ch, '(' | '[' | '{' | '（' | '【' | '「')
-            || (ch as u32) >= 0x4E00
-    })
-}
-
-/// Detects cross-page continuation pairs: the LAST translatable
-/// paragraph of page N ends mid-sentence and the FIRST translatable
-/// paragraph of page N+1 starts as a continuation.  Headings, cells and
-/// code listings never join.
-fn count_cross_page_units(
-    ir: &torcular_docmodel::doc_ir::DocIr,
-    page_source_lines: &[Vec<Vec<SourceLine>>],
-) -> usize {
-    let mut count = 0usize;
-    for page_index in 0..ir.pages.len().saturating_sub(1) {
-        let last = ir.pages[page_index]
-            .paragraphs
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| {
-                p.translation.is_some()
-                    && p.class != torcular_docmodel::doc_ir::SemClass::TableCell
-            })
-            .map(|(i, _)| i)
-            .last();
-        let first = ir.pages[page_index + 1]
-            .paragraphs
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| {
-                p.translation.is_some()
-                    && p.class != torcular_docmodel::doc_ir::SemClass::TableCell
-            })
-            .map(|(i, _)| i)
-            .next();
-        let (Some(last), Some(first)) = (last, first) else {
-            continue;
-        };
-        let prev_lines = page_source_lines
-            .get(page_index)
-            .and_then(|lines| lines.get(last));
-        let next_lines = page_source_lines
-            .get(page_index + 1)
-            .and_then(|lines| lines.get(first));
-        let (Some(prev_lines), Some(next_lines)) = (prev_lines, next_lines) else {
-            continue;
-        };
-        if lines_are_code(prev_lines) || lines_are_code(next_lines) {
-            continue;
-        }
-        let Some(prev_last) = prev_lines
-            .iter()
-            .rev()
-            .find(|line| !line_is_formula(line))
-        else {
-            continue;
-        };
-        let Some(next_first) = next_lines
-            .iter()
-            .find(|line| !line_is_formula(line))
-        else {
-            continue;
-        };
-        if ends_open(prev_last.translation_text())
-            && starts_continuation(next_first.translation_text())
-        {
-            count += 1;
-        }
-    }
-    count
-}
-
 fn translate_protected(
     provider: &mut dyn torcular_docmodel::doc_ir::TranslationProvider,
     key: u32,
@@ -4613,7 +4521,11 @@ fn translate_dual_core(
         ir.apply_translation(provider.as_mut());
         None
     };
-    let cross_page_units = count_cross_page_units(&ir, &page_source_lines);
+    // Units own the continuation links now; refresh their targets from the
+    // paragraphs (still the translation carrier) and let the Trans layer
+    // detect the cross-page joins.
+    trans.sync_targets(&ir);
+    let cross_page_units = trans.link_cross_page_continuations();
 
     // Phase C: clone every page with its text spliced out.
     let mut clone_ids = Vec::with_capacity(page_meta.len());
