@@ -14,6 +14,7 @@ torcular-content = { git = "https://github.com/typographia/torcular-content.git"
 torcular-layout = { git = "https://github.com/typographia/torcular-layout.git", rev = "871c3bb0cf1a2235d2edb051755edf430de99b55" }
 torcular-js = { git = "https://github.com/typographia/torcular-js.git", rev = "6b4b4bc8e927eb969c9350b2c48a6b8a4ee078d8" }
 torcular-xfa = { git = "https://github.com/typographia/torcular-xfa.git", rev = "31297c4738c6ac03f93a17e99756b639b22ce967" }
+torcular-docmodel = { git = "https://github.com/typographia/torcular-docmodel.git", rev = "18a3a942aac122ec46c652cf3fa38132b65042bf", optional = true }
 skrifa = "0.45"
 rustybuzz = "0.20.1"
 subsetter = "0.2"
@@ -31,6 +32,8 @@ image-bmp = ["torcular-content/image-bmp", "dep:flate2"]
 image-gif = ["torcular-content/image-gif", "dep:flate2"]
 image-tiff = ["torcular-content/image-tiff", "dep:flate2"]
 image-http-reqwest = ["dep:reqwest"]
+# Consume the derived TransDoc/placement overlay bridge.
+docmodel = ["dep:torcular-docmodel"]
 
 [dev-dependencies]
 torcular-render = { git = "https://github.com/typographia/torcular-render.git", rev = "0c6f1f7293d061487af0243408c4a970d592c8fc" }
