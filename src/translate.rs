@@ -1057,8 +1057,8 @@ use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use torcular_content::interp::page_rules;
 use torcular_content::{document_info, Interpreter};
-use torcular_docmodel::doc_ir::{
-    build_paragraphs_full, grid_from_rules_and_text, DocIr, SemClass, SourceLine, TableGrid,
+use torcular_docmodel::{
+    build_source_paragraphs, grid_from_rules_and_text, SemClass, SourceLine, SourcePage, TableGrid,
 };
 use torcular_docmodel::{PerturbationProvider, TransDoc, TransUnit, UnitKind, UnitStatus};
 
@@ -1224,7 +1224,7 @@ pub struct TypesetLine {
     /// Per-glyph replay data for original-face runs: each glyph carries its
     /// own x/y, so intra-run kerning, sized variants and off-baseline glyphs
     /// reproduce exactly.
-    pub glyphs: Vec<torcular_docmodel::doc_ir::SourceGlyph>,
+    pub glyphs: Vec<torcular_docmodel::SourceGlyph>,
     /// Horizontal shift applied to `glyphs` when their source x differs from
     /// this line's target x (inline math inside translated text).
     pub glyph_shift: f64,
@@ -1526,13 +1526,13 @@ pub fn typeset_cell(
 pub fn cell_slot_output(
     font: &FontRef<'_>,
     text: &str,
-    lines: &[torcular_docmodel::doc_ir::SourceLine],
+    lines: &[torcular_docmodel::SourceLine],
     options: &TypesetOptions,
 ) -> TypesetOutput {
     const HSCALE_MIN: f64 = 0.5;
     const HSCALE_MAX: f64 = 2.5;
     let mut widths = WidthCache::new(font);
-    let slots: Vec<&torcular_docmodel::doc_ir::SourceLine> = lines
+    let slots: Vec<&torcular_docmodel::SourceLine> = lines
         .iter()
         .filter(|line| !line.text.trim().is_empty())
         .collect();
@@ -1814,7 +1814,7 @@ fn push_original_text(
 fn push_original_glyphs(
     operations: &mut Vec<Operation>,
     font: &Font,
-    glyphs: &[torcular_docmodel::doc_ir::SourceGlyph],
+    glyphs: &[torcular_docmodel::SourceGlyph],
     size: f64,
     fallback_y: f64,
     x_shift: f64,
@@ -1994,7 +1994,7 @@ const PROBE_MIN_TOKENS: usize = 8;
 /// `space_gap_threshold` (docs/notes/translate-numeric-coupling-audit.md
 /// §5.3).
 fn space_gap_threshold_pt(
-    line: &torcular_docmodel::doc_ir::SourceLine,
+    line: &torcular_docmodel::SourceLine,
     fallback_size: f64,
 ) -> f64 {
     let mut widths: Vec<f64> = line
@@ -2019,7 +2019,7 @@ fn space_gap_threshold_pt(
 /// sane leading band (1.0–3.0).  Replaces the fixed 1.5 line-skip guess
 /// wherever the paragraph still has its source lines.
 fn source_line_pitch(
-    lines: &[torcular_docmodel::doc_ir::SourceLine],
+    lines: &[torcular_docmodel::SourceLine],
     size_pt: f64,
 ) -> Option<f64> {
     if lines.len() < 2 || size_pt <= 0.0 {
@@ -2058,7 +2058,7 @@ fn font_name_is_bold(name: &str) -> bool {
 /// The paragraph's source text with kept content removed (formula lines
 /// and inline-math spans): the text a translation provider actually
 /// translates, used for leak probes.
-fn probeable_source(lines: &[torcular_docmodel::doc_ir::SourceLine], fallback: &str) -> String {
+fn probeable_source(lines: &[torcular_docmodel::SourceLine], fallback: &str) -> String {
     if lines.is_empty() {
         return fallback.to_string();
     }
@@ -2075,7 +2075,7 @@ fn probeable_source(lines: &[torcular_docmodel::doc_ir::SourceLine], fallback: &
             continue;
         }
         let mut text = String::new();
-        let runs: Vec<&torcular_docmodel::doc_ir::SourceRun> = line
+        let runs: Vec<&torcular_docmodel::SourceRun> = line
             .runs_typography
             .iter()
             .filter(|run| !run.text.trim().is_empty())
@@ -2083,7 +2083,7 @@ fn probeable_source(lines: &[torcular_docmodel::doc_ir::SourceLine], fallback: &
         if runs.is_empty() {
             text = line.translation_text().to_string();
         } else {
-            let baseline = |run: &torcular_docmodel::doc_ir::SourceRun| {
+            let baseline = |run: &torcular_docmodel::SourceRun| {
                 if run.baseline_pt > 0.0 {
                     run.baseline_pt
                 } else {
@@ -2157,7 +2157,7 @@ fn probe_has_notation(text: &str) -> bool {
 /// from the glyph origins projected on the text axis plus one glyph
 /// advance (the smallest positive gap between consecutive projections).
 fn rotated_line_length(
-    line: &torcular_docmodel::doc_ir::SourceLine,
+    line: &torcular_docmodel::SourceLine,
     orientation: i32,
 ) -> Option<f64> {
     let theta = f64::from(orientation).to_radians();
@@ -2261,7 +2261,7 @@ fn starts_url_continuation(text: &str) -> bool {
 /// trailing token of the line before the break and the leading token of
 /// the continuation line stay byte-identical.
 fn url_context_spans(
-    lines: &[torcular_docmodel::doc_ir::SourceLine],
+    lines: &[torcular_docmodel::SourceLine],
     index: usize,
     text: &str,
     at_line_start: bool,
@@ -2310,7 +2310,7 @@ fn last_token_span(text: &str) -> Option<(u32, u32)> {
 /// them from the result, so the instrument stays length-exact.
 fn wrap_style_tags(
     text: &str,
-    style_spans: &[torcular_docmodel::doc_ir::SourceStyleSpan],
+    style_spans: &[torcular_docmodel::SourceStyleSpan],
 ) -> String {
     if style_spans.is_empty() || text.trim().is_empty() {
         return text.to_string();
@@ -2397,9 +2397,9 @@ fn translate_protected(
     key: u32,
     text: &str,
     extra_spans: &[(u32, u32)],
-    style_spans: &[torcular_docmodel::doc_ir::SourceStyleSpan],
+    style_spans: &[torcular_docmodel::SourceStyleSpan],
 ) -> String {
-    let mut spans = torcular_docmodel::doc_ir::protected_spans(text);
+    let mut spans = torcular_docmodel::protected_spans(text);
     if !extra_spans.is_empty() {
         spans.extend(extra_spans.iter().copied());
         spans.sort_unstable();
@@ -2455,7 +2455,7 @@ fn translate_protected(
 /// Whether a source line is a formula (math-dominant): such lines are
 /// content, not prose, and are re-emitted verbatim even inside translated
 /// paragraphs.
-fn line_is_formula(line: &torcular_docmodel::doc_ir::SourceLine) -> bool {
+fn line_is_formula(line: &torcular_docmodel::SourceLine) -> bool {
     let chars = line.text.chars().count();
     if chars == 0 {
         return false;
@@ -2474,8 +2474,8 @@ fn line_is_formula(line: &torcular_docmodel::doc_ir::SourceLine) -> bool {
 
 /// Whether a style span is math content (see [`run_is_math_font`]).
 fn span_is_math(
-    line: &torcular_docmodel::doc_ir::SourceLine,
-    span: &torcular_docmodel::doc_ir::SourceStyleSpan,
+    line: &torcular_docmodel::SourceLine,
+    span: &torcular_docmodel::SourceStyleSpan,
 ) -> bool {
     let slice: String = line
         .translation_text()
@@ -2671,7 +2671,7 @@ fn looks_like_code(text: &str) -> bool {
 }
 
 /// Monospace share of a line's non-space characters (0..=1).
-fn line_monospace_ratio(line: &torcular_docmodel::doc_ir::SourceLine) -> f64 {
+fn line_monospace_ratio(line: &torcular_docmodel::SourceLine) -> f64 {
     let mut mono = 0usize;
     let mut total = 0usize;
     for run in &line.runs_typography {
@@ -2693,7 +2693,7 @@ fn line_monospace_ratio(line: &torcular_docmodel::doc_ir::SourceLine) -> f64 {
 
 /// A line is program content when at least 60 % of its ink is set in a
 /// monospace face AND the text carries code syntax.
-fn line_is_code(line: &torcular_docmodel::doc_ir::SourceLine) -> bool {
+fn line_is_code(line: &torcular_docmodel::SourceLine) -> bool {
     let mut text = String::new();
     for run in &line.runs_typography {
         text.push_str(&run.text);
@@ -2704,7 +2704,7 @@ fn line_is_code(line: &torcular_docmodel::doc_ir::SourceLine) -> bool {
 /// A cell paragraph is program content when its aggregated text is mostly
 /// monospace and code-like.  The cell grid must not re-flow it (a listing's
 /// internal line grid and syntax colours are content).
-fn lines_are_code(lines: &[torcular_docmodel::doc_ir::SourceLine]) -> bool {
+fn lines_are_code(lines: &[torcular_docmodel::SourceLine]) -> bool {
     let mut mono = 0usize;
     let mut total = 0usize;
     let mut text = String::new();
@@ -2757,10 +2757,10 @@ fn font_name_is_math(name: &str) -> bool {
 /// at the segment's right edge must not win: the box includes a small
 /// tolerance.
 fn dominant_segment_run<'a>(
-    line: &'a torcular_docmodel::doc_ir::SourceLine,
+    line: &'a torcular_docmodel::SourceLine,
     left: f64,
     right: f64,
-) -> Option<&'a torcular_docmodel::doc_ir::SourceRun> {
+) -> Option<&'a torcular_docmodel::SourceRun> {
     line.runs_typography
         .iter()
         .filter_map(|run| {
@@ -2778,7 +2778,7 @@ fn dominant_segment_run<'a>(
         .map(|(_, run)| run)
 }
 
-fn baseline_of_run(line: &torcular_docmodel::doc_ir::SourceLine, run: &torcular_docmodel::doc_ir::SourceRun) -> f64 {
+fn baseline_of_run(line: &torcular_docmodel::SourceLine, run: &torcular_docmodel::SourceRun) -> f64 {
     if run.baseline_pt > 0.0 {
         run.baseline_pt
     } else {
@@ -2793,11 +2793,11 @@ fn baseline_of_run(line: &torcular_docmodel::doc_ir::SourceLine, run: &torcular_
 /// the line baseline.  Each group is translated and placed on its own
 /// baseline.
 fn segment_run_groups<'a>(
-    line: &'a torcular_docmodel::doc_ir::SourceLine,
+    line: &'a torcular_docmodel::SourceLine,
     left: f64,
     right: f64,
-) -> Vec<Vec<&'a torcular_docmodel::doc_ir::SourceRun>> {
-    let mut runs: Vec<&torcular_docmodel::doc_ir::SourceRun> = line
+) -> Vec<Vec<&'a torcular_docmodel::SourceRun>> {
+    let mut runs: Vec<&torcular_docmodel::SourceRun> = line
         .runs_typography
         .iter()
         .filter(|run| !run.text.trim().is_empty())
@@ -2808,14 +2808,14 @@ fn segment_run_groups<'a>(
             .partial_cmp(&b.x_pt)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
-    let baseline = |run: &torcular_docmodel::doc_ir::SourceRun| {
+    let baseline = |run: &torcular_docmodel::SourceRun| {
         if run.baseline_pt > 0.0 {
             run.baseline_pt
         } else {
             line.baseline_pt
         }
     };
-    let mut groups: Vec<Vec<&torcular_docmodel::doc_ir::SourceRun>> = Vec::new();
+    let mut groups: Vec<Vec<&torcular_docmodel::SourceRun>> = Vec::new();
     for run in runs {
         match groups.last_mut() {
             Some(group)
@@ -2849,7 +2849,7 @@ fn line_anchored_output(
     font: &FontRef<'_>,
     provider: &mut dyn torcular_docmodel::TranslationProvider,
     paragraph_id: u32,
-    lines: &[torcular_docmodel::doc_ir::SourceLine],
+    lines: &[torcular_docmodel::SourceLine],
     word_slots: &[Vec<torcular_docmodel::translate::WordSlot>],
     region_right_pt: f64,
     verbatim: bool,
@@ -3383,7 +3383,7 @@ fn line_anchored_output(
         // extractor's line box is degenerate, fall back to the span covered
         // by the line's own runs before resorting to the region edge (a
         // region-wide target would stretch a short label across the column).
-        let run_span = |line: &torcular_docmodel::doc_ir::SourceLine| -> Option<f64> {
+        let run_span = |line: &torcular_docmodel::SourceLine| -> Option<f64> {
             let mut left = f64::INFINITY;
             let mut right = f64::NEG_INFINITY;
             for run in &line.runs_typography {
@@ -3503,7 +3503,7 @@ fn line_anchored_output(
                             glyphs: word
                                 .glyphs
                                 .iter()
-                                .map(|glyph| torcular_docmodel::doc_ir::SourceGlyph {
+                                .map(|glyph| torcular_docmodel::SourceGlyph {
                                     text: glyph.text.clone(),
                                     x_pt: glyph.x_pt,
                                     y_pt: glyph.y_pt,
@@ -3572,7 +3572,7 @@ fn line_anchored_output(
                 [u8; 3],
                 String,
                 f64,
-                Vec<torcular_docmodel::doc_ir::SourceGlyph>,
+                Vec<torcular_docmodel::SourceGlyph>,
             );
             // Complete partition of the translated text.  Gaps are translated
             // PROSE: they never inherit the neighbouring math face or its
@@ -3922,8 +3922,8 @@ pub struct StageFit {
     pub texts: Vec<String>,
 }
 
-fn class_name(class: torcular_docmodel::doc_ir::SemClass) -> String {
-    use torcular_docmodel::doc_ir::SemClass;
+fn class_name(class: torcular_docmodel::SemClass) -> String {
+    use torcular_docmodel::SemClass;
     match class {
         SemClass::Body => "body",
         SemClass::Heading => "heading",
@@ -3938,17 +3938,6 @@ fn class_name(class: torcular_docmodel::doc_ir::SemClass) -> String {
         SemClass::Abandon => "abandon",
         SemClass::Reference => "reference",
         SemClass::Code => "code",
-    }
-    .to_string()
-}
-
-fn status_name(status: torcular_docmodel::doc_ir::ParagraphStatus) -> String {
-    use torcular_docmodel::doc_ir::ParagraphStatus;
-    match status {
-        ParagraphStatus::Pending => "pending",
-        ParagraphStatus::Translated => "translated",
-        ParagraphStatus::OverflowContinued => "overflow_continued",
-        ParagraphStatus::Untranslated => "untranslated",
     }
     .to_string()
 }
@@ -4004,7 +3993,7 @@ pub struct DualTranslateReport {
     pub units: Option<Vec<StagePage>>,
     /// Staged run: which pairs the import stage applied or missed.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub pair_import: Option<torcular_docmodel::doc_ir::PairImportReport>,
+    pub pair_import: Option<torcular_docmodel::ImportReport>,
     /// Staged run: per-paragraph typeset verdicts (`inspect` stage).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fits: Option<Vec<StageFit>>,
@@ -4086,7 +4075,7 @@ pub fn translate_dual_staged(
     font_data: &[u8],
     options: &TypesetOptions,
     stage: TranslateStage,
-    pairs: Option<&[torcular_docmodel::doc_ir::ParagraphPair]>,
+    pairs: Option<&[torcular_docmodel::TargetPair]>,
 ) -> Result<(Vec<u8>, DualTranslateReport), WriteError> {
     translate_dual_core(
         input,
@@ -4201,13 +4190,13 @@ pub fn translate_dual_with_bold(
 /// `translate_dual` with an optional table cell grid per page (page order,
 /// 0-based): table paragraphs covered by a grid are split into one
 /// paragraph per cell, so each cell's content is translated as a unit and
-/// re-flowed inside its own box (see [`torcular_docmodel::doc_ir::apply_cell_grids`]).
+/// re-flowed inside its own box (see [`torcular_docmodel::apply_cell_grids`]).
 /// The grid comes from an external structure model (`tools/slanet-cells.py`).
 pub fn translate_dual_with_grid(
     input: &PdfFile,
     font_data: &[u8],
     bold_font_data: Option<&[u8]>,
-    grids: &[Vec<torcular_docmodel::doc_ir::TableGrid>],
+    grids: &[Vec<torcular_docmodel::TableGrid>],
     options: &TypesetOptions,
     seed: u64,
     mock: TranslateMock,
@@ -4230,11 +4219,11 @@ pub fn translate_dual_with_grid(
 /// targets keyed by paragraph id.
 fn build_stage_units(
     trans: &TransDoc,
-    ir: &DocIr,
+    pages: &[SourcePage],
     page_meta: &[(ObjectId, [f64; 4])],
     out_pages: &[u32],
 ) -> Vec<StagePage> {
-    ir.pages
+    pages
         .iter()
         .zip(page_meta)
         .zip(out_pages)
@@ -4303,12 +4292,12 @@ fn translate_dual_core(
     input: &PdfFile,
     font_data: &[u8],
     bold_font_data: Option<&[u8]>,
-    grids: Option<&[Vec<torcular_docmodel::doc_ir::TableGrid>]>,
+    grids: Option<&[Vec<torcular_docmodel::TableGrid>]>,
     options: &TypesetOptions,
     seed: u64,
     mock: TranslateMock,
     stage: TranslateStage,
-    pairs: Option<&[torcular_docmodel::doc_ir::ParagraphPair]>,
+    pairs: Option<&[torcular_docmodel::TargetPair]>,
 ) -> Result<(Vec<u8>, DualTranslateReport), WriteError> {
     if input.version.is_none() {
         return Err(WriteError::NotPdf);
@@ -4326,9 +4315,8 @@ fn translate_dual_core(
     // Phase A: interpret every page and build the semantic paragraphs.
     let info = document_info(&document)
         .map_err(|error| WriteError::Edit(error.to_string()))?;
-    let mut ir = DocIr::default();
+    let mut pages: Vec<SourcePage> = Vec::new();
     let mut page_meta: Vec<(ObjectId, [f64; 4])> = Vec::new();
-    let mut page_source_lines: Vec<Vec<Vec<SourceLine>>> = Vec::new();
     // The Trans layer owns the grids from here on.
     let mut page_grid_sets: Vec<Vec<TableGrid>> = Vec::new();
     for page in &info.pages {
@@ -4349,7 +4337,7 @@ fn translate_dual_core(
             .and_then(|grids| grids.get((page.index as usize).saturating_sub(1)))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let (paragraphs, _styles, source_lines) = build_paragraphs_full(&layout, height_pt);
+        let (paragraphs, source_lines) = build_source_paragraphs(&layout, height_pt);
         // Table structure is DETERMINISTIC in a born-digital PDF: the page
         // draws the grid as vector rules, so a ruled table's cells are
         // recoverable without a structure model.  An explicit grid (the
@@ -4391,10 +4379,11 @@ fn translate_dual_core(
             page.page_box.crop.right,
             page.page_box.crop.top,
         ];
-        ir.pages.push(torcular_docmodel::doc_ir::SemPage {
+        pages.push(SourcePage {
             index: page.index,
             size,
             paragraphs,
+            lines: source_lines,
         });
         let region_pt = [
             page.page_box.crop.left as f64 / 1_000_000.0,
@@ -4403,7 +4392,6 @@ fn translate_dual_core(
             page.page_box.crop.top as f64 / 1_000_000.0,
         ];
         page_meta.push((page.object_id, region_pt));
-        page_source_lines.push(source_lines);
     }
 
     // The Trans layer performs the cell split: split_cell_units authors one
@@ -4411,12 +4399,19 @@ fn translate_dual_core(
     // paragraphs plus the realigned source lines.  The write pass consumes
     // the paragraphs for their line-rich SourceLine payload; cell identity,
     // word slots and grid slots come from the units.
-    let split = TransDoc::split_cell_units(&ir, &page_source_lines, &page_grid_sets);
+    let split = TransDoc::split_cell_units(&pages, &page_grid_sets);
     let mut trans = split.doc;
-    let page_source_lines = split.lines;
-    for (page, paragraphs) in ir.pages.iter_mut().zip(split.paragraphs) {
+    for (page, (paragraphs, lines)) in pages
+        .iter_mut()
+        .zip(split.paragraphs.into_iter().zip(split.lines))
+    {
         page.paragraphs = paragraphs;
+        page.lines = lines;
     }
+    // The renderer still consumes the line payload; keep the flat view the
+    // rest of this function reads (page -> paragraph -> lines).
+    let page_source_lines: Vec<Vec<Vec<SourceLine>>> =
+        pages.iter().map(|page| page.lines.clone()).collect();
     // Owned copies: the TransDoc is mutated below when an overflow appends
     // its continuation unit, so the slot map cannot borrow it.
     let unit_word_slots: std::collections::HashMap<
@@ -4432,7 +4427,7 @@ fn translate_dual_core(
     // extractable text and would produce an empty clone pair per page; a
     // garbled extraction (broken ToUnicode -> U+FFFD) would "translate"
     // replacement characters.
-    let total_pages = ir.pages.len();
+    let total_pages = pages.len();
     let textless_pages = page_source_lines
         .iter()
         .filter(|lines| {
@@ -4457,9 +4452,9 @@ fn translate_dual_core(
     {
         let mut replacement = 0usize;
         let mut total = 0usize;
-        for page in &ir.pages {
+        for page in &pages {
             for paragraph in &page.paragraphs {
-                for ch in paragraph.text.translatable_text().chars() {
+                for ch in paragraph.text.chars() {
                     if ch.is_whitespace() {
                         continue;
                     }
@@ -4516,7 +4511,7 @@ fn translate_dual_core(
     // Phase C: clone every page with its text spliced out.
     let mut clone_ids = Vec::with_capacity(page_meta.len());
     let mut reports = Vec::with_capacity(page_meta.len());
-    for (page, (object_id, _)) in ir.pages.iter().zip(&page_meta) {
+    for (page, (object_id, _)) in pages.iter().zip(&page_meta) {
         let cloned = clone_page_without_text(&mut document, *object_id)?;
         reports.push(TranslatePageReport {
             page: page.index,
@@ -4546,8 +4541,8 @@ fn translate_dual_core(
         .collect();
 
     if matches!(stage, TranslateStage::Pages | TranslateStage::Pairs) {
-        let units = build_stage_units(&trans, &ir, &page_meta, &out_pages);
-        let total_paragraphs: usize = ir.pages.iter().map(|page| page.paragraphs.len()).sum();
+        let units = build_stage_units(&trans, &pages, &page_meta, &out_pages);
+        let total_paragraphs: usize = pages.iter().map(|page| page.paragraphs.len()).sum();
         let translated = trans
             .units
             .iter()
@@ -4613,8 +4608,7 @@ fn translate_dual_core(
     // Snapshot the units per page for the render loop; the loop appends
     // overflow continuation units to the document, so it cannot hold
     // references into it.
-    let units_by_page: Vec<Vec<torcular_docmodel::TransUnit>> = ir
-        .pages
+    let units_by_page: Vec<Vec<torcular_docmodel::TransUnit>> = pages
         .iter()
         .map(|page| {
             trans
@@ -4626,7 +4620,7 @@ fn translate_dual_core(
         })
         .collect();
     for (page_position, (page, (_, page_region))) in
-        ir.pages.iter().zip(&page_meta).enumerate()
+        pages.iter().zip(&page_meta).enumerate()
     {
         let mut page_out = Vec::new();
         let mut page_verbatim = Vec::new();
@@ -5058,11 +5052,11 @@ fn translate_dual_core(
 
     if stage == TranslateStage::Inspect {
         let mut fits = Vec::with_capacity(
-            ir.pages.iter().map(|page| page.paragraphs.len()).sum(),
+            pages.iter().map(|page| page.paragraphs.len()).sum(),
         );
         let mut overflowed = 0usize;
         for (index, ((page, page_out), out_page)) in
-            ir.pages.iter().zip(&typeset).zip(&out_pages).enumerate()
+            pages.iter().zip(&typeset).zip(&out_pages).enumerate()
         {
             for (unit, entry) in units_by_page[index].iter().zip(page_out) {
                 let (output, _, id, _, _, _, bold, _) = entry;
@@ -6054,7 +6048,7 @@ fn translate_dual_core(
         }
         let mut accumulated = 0usize;
         let mut check_iter = 0usize;
-        for (index, page) in ir.pages.iter().enumerate() {
+        for (index, page) in pages.iter().enumerate() {
             let clone_page_number = (2 * (index + 1) + 2 * accumulated) as u32;
             for (paragraph_position, unit) in units_by_page[index].iter().enumerate() {
                 let verbatim = verbatim_flags
@@ -6112,8 +6106,8 @@ fn translate_dual_core(
     {
         let payload = serde_json::json!({
             "format": "torcular-association-v1",
-            "source_pages": ir.pages.len(),
-            "output_pages": 2 * ir.pages.len() + 2 * report.padding_pairs,
+            "source_pages": pages.len(),
+            "output_pages": 2 * pages.len() + 2 * report.padding_pairs,
             "padding_pairs": report.padding_pairs,
             "associations": associations,
         });
@@ -7067,8 +7061,8 @@ mod tests {
 
     #[test]
     fn cell_text_fills_the_source_line_slots() {
-        use torcular_docmodel::doc_ir::SourceRun;
-        use torcular_docmodel::doc_ir::SourceLine;
+        use torcular_docmodel::SourceRun;
+        use torcular_docmodel::SourceLine;
         let font_data =
             include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let font = FontRef::new(font_data).expect("font");
@@ -7116,7 +7110,7 @@ mod tests {
     /// and only the passed-in slots can place the two tokens.
     #[test]
     fn word_slots_come_from_the_trans_unit_not_the_line() {
-        use torcular_docmodel::doc_ir::{SourceLine, SourceRun};
+        use torcular_docmodel::{SourceLine, SourceRun};
         use torcular_docmodel::translate::WordSlot;
         let font_data = include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let font = FontRef::new(font_data).expect("font");
@@ -7223,7 +7217,7 @@ mod tests {
         let input = PdfFile::from_bytes(bytes);
 
         let m = 1_000_000i64;
-        let cell = |left: i64, bottom: i64, right: i64, top: i64| torcular_docmodel::doc_ir::CellBox {
+        let cell = |left: i64, bottom: i64, right: i64, top: i64| torcular_docmodel::CellBox {
             left,
             bottom,
             right,
@@ -7233,7 +7227,7 @@ mod tests {
         // The left column is ONE cell merged across both rows (the case
         // the grid exists for: multi-line cell content is one unit).  The
         // right column keeps two single-line cells → residual path.
-        let grid = torcular_docmodel::doc_ir::TableGrid {
+        let grid = torcular_docmodel::TableGrid {
             region: torcular_layout::Rect {
                 left: 60 * m,
                 bottom: 460 * m,
@@ -8205,17 +8199,17 @@ mod pdf_native_tests {
     #[test]
     fn rotated_line_length_projects_glyph_origins_on_the_axis() {
         let m = 1_000_000.0_f64;
-        let glyph = |text: &str, x: f64, y: f64| torcular_docmodel::doc_ir::SourceGlyph {
+        let glyph = |text: &str, x: f64, y: f64| torcular_docmodel::SourceGlyph {
             text: text.into(),
             x_pt: x,
             y_pt: y,
             advance_pt: 0.0,
         };
-        let line = torcular_docmodel::doc_ir::SourceLine {
+        let line = torcular_docmodel::SourceLine {
             text: "abc".into(),
             size_pt: 10.0,
             orientation_deg: 90,
-            runs_typography: vec![torcular_docmodel::doc_ir::SourceRun {
+            runs_typography: vec![torcular_docmodel::SourceRun {
                 text: "abc".into(),
                 x_pt: 30.0,
                 advance_pt: 0.0,
@@ -8262,15 +8256,15 @@ mod pdf_native_tests {
     #[test]
     fn space_gap_uses_the_painted_whitespace_advance() {
         let m = 1_000_000.0_f64;
-        let glyph = |text: &str, advance: f64| torcular_docmodel::doc_ir::SourceGlyph {
+        let glyph = |text: &str, advance: f64| torcular_docmodel::SourceGlyph {
             text: text.into(),
             x_pt: 0.0,
             y_pt: 0.0,
             advance_pt: advance,
         };
-        let line = torcular_docmodel::doc_ir::SourceLine {
+        let line = torcular_docmodel::SourceLine {
             size_pt: 10.0,
-            runs_typography: vec![torcular_docmodel::doc_ir::SourceRun {
+            runs_typography: vec![torcular_docmodel::SourceRun {
                 text: "a b".into(),
                 size_pt: 10.0,
                 glyphs: vec![glyph("a", 5.0), glyph(" ", 2.5), glyph("b", 5.0)],
@@ -8281,7 +8275,7 @@ mod pdf_native_tests {
         // 0.8 × the painted space advance (2.5 pt), not the 0.2 em fallback.
         assert!((space_gap_threshold_pt(&line, 10.0) - 2.0).abs() < 1e-9);
         // No painted spaces → 0.2 em = 0.8 × the 0.25 em Latin standard.
-        let bare = torcular_docmodel::doc_ir::SourceLine {
+        let bare = torcular_docmodel::SourceLine {
             size_pt: 10.0,
             ..Default::default()
         };
@@ -8291,7 +8285,7 @@ mod pdf_native_tests {
 
     #[test]
     fn reflow_pitch_comes_from_the_source_baselines() {
-        let line = |y: f64| torcular_docmodel::doc_ir::SourceLine {
+        let line = |y: f64| torcular_docmodel::SourceLine {
             baseline_pt: y,
             ..Default::default()
         };
