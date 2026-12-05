@@ -1058,7 +1058,8 @@ use skrifa::{FontRef, GlyphId, MetadataProvider};
 use torcular_content::interp::page_rules;
 use torcular_content::{document_info, Interpreter};
 use torcular_docmodel::doc_ir::{
-    apply_cell_grids, build_paragraphs, build_paragraphs_full, grid_from_rules_and_text, DocIr,
+    apply_cell_grids_tracked, build_paragraphs, build_paragraphs_full, grid_from_rules_and_text,
+    CellSlotAssignment, DocIr,
     PageRules, ParagraphStatus, PerturbationProvider, SemClass, SourceLine, TableGrid,
     TranslationProvider,
 };
@@ -4416,6 +4417,9 @@ fn translate_dual_core(
     let mut ir = DocIr::default();
     let mut page_meta: Vec<(ObjectId, [f64; 4])> = Vec::new();
     let mut page_source_lines: Vec<Vec<Vec<SourceLine>>> = Vec::new();
+    // The Trans layer owns the grids and the cell slots from here on.
+    let mut page_grid_sets: Vec<Vec<TableGrid>> = Vec::new();
+    let mut cell_assignments: Vec<CellSlotAssignment> = Vec::new();
     for page in &info.pages {
         let mut interpreter = Interpreter::for_page(
             &document,
@@ -4475,8 +4479,18 @@ fn translate_dual_core(
             (paragraphs, source_lines)
         } else {
             let mut placeholders = 0;
-            apply_cell_grids(&combined_grids, paragraphs, source_lines, &mut placeholders)
+            let ((paragraphs, source_lines), slots) = apply_cell_grids_tracked(
+                &combined_grids,
+                paragraphs,
+                source_lines,
+                &mut placeholders,
+            );
+            // The synthesized cell paragraphs announce their grid slot to the
+            // Trans layer, which is where the write pass reads it from.
+            cell_assignments.extend(slots);
+            (paragraphs, source_lines)
         };
+        page_grid_sets.push(combined_grids);
         let size = [
             page.page_box.crop.right,
             page.page_box.crop.top,
@@ -4499,7 +4513,12 @@ fn translate_dual_core(
     // The Trans layer owns the per-line word slots from here on: copy them
     // out of the source lines once, keyed by paragraph id, so the typeset
     // path reads slot geometry from the unit rather than the legacy line.
-    let trans = TransDoc::from_doc_ir_with_lines(&ir, &page_source_lines);
+    let trans = TransDoc::from_doc_ir_with_lines_and_grids(
+        &ir,
+        &page_source_lines,
+        &page_grid_sets,
+        &cell_assignments,
+    );
     let unit_word_slots: std::collections::HashMap<
         u32,
         &[Vec<torcular_docmodel::translate::WordSlot>],
@@ -4507,6 +4526,14 @@ fn translate_dual_core(
         .units
         .iter()
         .map(|unit| (unit.id, unit.word_slots.as_slice()))
+        .collect();
+    // Cell identity also lives on the unit now; the write pass keys off it
+    // instead of the legacy paragraph flag.
+    let cell_units: std::collections::HashSet<u32> = trans
+        .units
+        .iter()
+        .filter(|unit| unit.cell.is_some())
+        .map(|unit| unit.id)
         .collect();
 
     // Document-level prechecks (BabelDOC parity): a scanned PDF carries no
@@ -4710,6 +4737,7 @@ fn translate_dual_core(
                 .get(&(paragraph.id as u32))
                 .copied()
                 .unwrap_or(&[]);
+            let is_cell = cell_units.contains(&paragraph.id);
             // Clamp the region into the page box: mis-grouped columns can
             // produce regions that stick out, and glyphs placed outside the
             // page are dropped by readers and by the readback extractor.
@@ -4781,7 +4809,7 @@ fn translate_dual_core(
                         Vec::new(),
                         true,
                         false,
-                        paragraph.cell,
+                        is_cell,
                     )),
                     None => page_out.push((
                         None,
@@ -4791,7 +4819,7 @@ fn translate_dual_core(
                         Vec::new(),
                         false,
                         false,
-                        paragraph.cell,
+                        is_cell,
                     )),
                 }
                 continue;
@@ -4841,12 +4869,12 @@ fn translate_dual_core(
             // (formulas, code, rotated labels) keeps line anchoring.
             let native_prose = options.layout == LayoutStrategy::Native
                 && !is_content
-                && !paragraph.cell;
+                && !is_cell;
             // Explicit pairs carry no per-line alignment: line anchoring
             // would repeat the paragraph target on every source line, so a
             // paired run reflows the paragraph as a unit instead.
             let anchored = pairs.is_none()
-                && !paragraph.cell
+                && !is_cell
                 && !native_prose
                 && (paragraph.line_anchored || force_anchored || rotated)
                 && !paragraph_lines.is_empty()
@@ -4881,7 +4909,7 @@ fn translate_dual_core(
                     ),
                     true,
                 )
-            } else if paragraph.cell {
+            } else if is_cell {
                 // A code cell keeps its source text: re-flowing a listing
                 // would destroy its column alignment, and translating it
                 // would corrupt identifiers.  The verbatim line path
@@ -5033,7 +5061,7 @@ fn translate_dual_core(
                 paragraph_lines,
                 line_anchored,
                 bold,
-                paragraph.cell,
+                is_cell,
             ));
         }
         // Leak-probe attribution: the clone legitimately carries ORIGINAL
@@ -7286,6 +7314,7 @@ mod tests {
             bottom,
             right,
             top,
+            ..Default::default()
         };
         // The left column is ONE cell merged across both rows (the case
         // the grid exists for: multi-line cell content is one unit).  The
