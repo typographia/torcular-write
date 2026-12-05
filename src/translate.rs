@@ -7358,6 +7358,136 @@ mod tests {
         let _ = placed;
     }
 
+    /// The table fixture again, but the cells come from an external layout
+    /// analysis (the PP-OCR/PP-Structure seam) instead of an explicit grid:
+    /// analyzed tables must split exactly like the explicit grid.
+    #[test]
+    fn layout_analysis_tables_split_cells_like_an_explicit_grid() {
+        use torcular_docmodel::{AnalyzedCell, AnalyzedPage, AnalyzedTable, LayoutAnalysis};
+
+        let font_data =
+            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let mut document = Document::new();
+        let font_ref = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Font".into()),
+            "Subtype" => Object::Name("Type1".into()),
+            "BaseFont" => Object::Name("Helvetica".into()),
+            "Encoding" => Object::Name("WinAnsiEncoding".into()),
+        }));
+        let content = b"BT /F1 12 Tf 72 500 Td (Model A) Tj ET\n\
+                        BT /F1 12 Tf 320 500 Td (Score) Tj ET\n\
+                        BT /F1 12 Tf 72 480 Td (Ours) Tj ET\n\
+                        BT /F1 12 Tf 320 480 Td (Ninety five) Tj ET";
+        let content_id = document.add_object(Stream::new(Dictionary::new(), content.to_vec()));
+        let page_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Page".into()),
+            "MediaBox" => Object::Array(vec![Object::Integer(0), Object::Integer(0), Object::Integer(612), Object::Integer(792)]),
+            "Resources" => Object::Dictionary(dictionary! { "Font" => Object::Dictionary(dictionary! { "F1" => Object::Reference(font_ref) }) }),
+            "Contents" => Object::Reference(content_id),
+        }));
+        let kids_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Pages".into()),
+            "Kids" => Object::Array(vec![Object::Reference(page_id)]),
+            "Count" => Object::Integer(1),
+        }));
+        let catalog_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Catalog".into()),
+            "Pages" => Object::Reference(kids_id),
+        }));
+        document.trailer.set("Root", catalog_id);
+        if let Ok(dict) = document.get_dictionary_mut(page_id) {
+            dict.set("Parent", Object::Reference(kids_id));
+        }
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("save");
+        let input = PdfFile::from_bytes(bytes);
+
+        let analysis = LayoutAnalysis {
+            pages: vec![AnalyzedPage {
+                page: Some(1),
+                regions: Vec::new(),
+                tables: vec![AnalyzedTable {
+                    bbox: [60.0, 460.0, 460.0, 520.0],
+                    cells: vec![
+                        AnalyzedCell {
+                            bbox: [60.0, 460.0, 300.0, 520.0],
+                            row: None,
+                            column: None,
+                            row_span: 1,
+                            col_span: 1,
+                            header: true,
+                        },
+                        AnalyzedCell {
+                            bbox: [300.0, 490.0, 460.0, 520.0],
+                            row: None,
+                            column: None,
+                            row_span: 1,
+                            col_span: 1,
+                            header: false,
+                        },
+                        AnalyzedCell {
+                            bbox: [300.0, 460.0, 460.0, 490.0],
+                            row: None,
+                            column: None,
+                            row_span: 1,
+                            col_span: 1,
+                            header: false,
+                        },
+                    ],
+                }],
+            }],
+        };
+        let options = TypesetOptions::default();
+        let (_, plain_report) = translate_dual(
+            &input,
+            font_data,
+            &options,
+            7,
+            TranslateMock::Shift,
+        )
+        .expect("dual");
+        let (output, report) = translate_dual_with_layout(
+            &input,
+            font_data,
+            None,
+            None,
+            Some(&analysis),
+            &options,
+            7,
+            TranslateMock::Shift,
+        )
+        .expect("analysis dual");
+
+        assert_eq!(
+            report.checks.len() - plain_report.checks.len(),
+            1,
+            "analysis tables split the table paragraph exactly like a grid"
+        );
+        let verification = verify_dual(&output, &report).expect("verify runs");
+        assert!(verification.passed, "analysis cell output must verify: {verification:?}");
+
+        let out_document = Document::load_mem(&output).expect("parse");
+        let clone_id = out_document.page_iter().nth(1).expect("clone page");
+        let clone_text = {
+            let mut interpreter = torcular_content::Interpreter::for_page(
+                &out_document,
+                clone_id,
+                1,
+                Default::default(),
+            );
+            interpreter.run_page(&out_document, clone_id).expect("run");
+            interpreter
+                .finish()
+                .blocks
+                .iter()
+                .flat_map(|block| block.lines.iter().map(|line| line.text.clone()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(clone_text.contains("Npefm B"), "shifted cell text: {clone_text:?}");
+        assert!(clone_text.contains("Pvst"), "second cell line: {clone_text:?}");
+    }
+
     #[test]
     fn italic_source_line_gets_synthetic_oblique_shear() {
         let font_data =
