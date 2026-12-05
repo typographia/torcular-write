@@ -2938,6 +2938,7 @@ fn line_anchored_output(
     provider: &mut dyn torcular_docmodel::doc_ir::TranslationProvider,
     paragraph_id: u32,
     lines: &[torcular_docmodel::doc_ir::SourceLine],
+    word_slots: &[Vec<torcular_docmodel::translate::WordSlot>],
     region_right_pt: f64,
     verbatim: bool,
     code: bool,
@@ -3507,20 +3508,24 @@ fn line_anchored_output(
         // word replays its source glyphs.  A different token count, a word
         // split across styles, or a style boundary inside a word keeps the
         // line-level span/segment paths below.
-        if !verbatim && !line.words.is_empty() {
+        // WORD-SLOT MIRROR: the words come from the Trans layer
+        // (TransUnit.word_slots) copied from the source lines at build
+        // time; the legacy line payload is no longer consulted.
+        let words: &[torcular_docmodel::translate::WordSlot] =
+            word_slots.get(index).map(Vec::as_slice).unwrap_or(&[]);
+        if !verbatim && !words.is_empty() {
             let tokens: Vec<&str> = translated.split_whitespace().collect();
             let mono_ratio = line_monospace_ratio(line);
             // The source words and the span text must split identically,
             // and every style-span boundary must fall on a word boundary;
             // otherwise an intra-word style change would be flattened by
             // the word placement below (the span path keeps it).
-            let tokens_match = tokens.len() == line.words.len()
-                && line
-                    .words
+            let tokens_match = tokens.len() == words.len()
+                && words
                     .iter()
                     .zip(source_text.split_whitespace())
                     .all(|(word, token)| word.text == token)
-                && line.words.iter().all(|word| !word.mixed);
+                && words.iter().all(|word| !word.mixed);
             let boundaries: std::collections::BTreeSet<usize> = {
                 let mut set = std::collections::BTreeSet::new();
                 let chars: Vec<char> = source_text.chars().collect();
@@ -3553,7 +3558,7 @@ fn line_anchored_output(
                         || span.end as usize >= source_text.chars().count()
                 });
             if tokens_match && spans_aligned {
-                for (word, token) in line.words.iter().zip(tokens) {
+                for (word, token) in words.iter().zip(tokens) {
                     let size = if word.size_pt > 0.5 {
                         word.size_pt
                     } else {
@@ -3583,7 +3588,16 @@ fn line_anchored_output(
                             italic: false,
                             bold: false,
                             advance_pt: 0.0,
-                            glyphs: word.glyphs.clone(),
+                            glyphs: word
+                                .glyphs
+                                .iter()
+                                .map(|glyph| torcular_docmodel::doc_ir::SourceGlyph {
+                                    text: glyph.text.clone(),
+                                    x_pt: glyph.x_pt,
+                                    y_pt: glyph.y_pt,
+                                    advance_pt: glyph.advance_pt,
+                                })
+                                .collect(),
                             glyph_shift: 0.0,
                             rotation_deg: 0,
                             italic_shear: SYNTHETIC_ITALIC_SHEAR as f32,
@@ -4482,6 +4496,19 @@ fn translate_dual_core(
         page_source_lines.push(source_lines);
     }
 
+    // The Trans layer owns the per-line word slots from here on: copy them
+    // out of the source lines once, keyed by paragraph id, so the typeset
+    // path reads slot geometry from the unit rather than the legacy line.
+    let trans = TransDoc::from_doc_ir_with_lines(&ir, &page_source_lines);
+    let unit_word_slots: std::collections::HashMap<
+        u32,
+        &[Vec<torcular_docmodel::translate::WordSlot>],
+    > = trans
+        .units
+        .iter()
+        .map(|unit| (unit.id, unit.word_slots.as_slice()))
+        .collect();
+
     // Document-level prechecks (BabelDOC parity): a scanned PDF carries no
     // extractable text and would produce an empty clone pair per page; a
     // garbled extraction (broken ToUnicode -> U+FFFD) would "translate"
@@ -4677,6 +4704,12 @@ fn translate_dual_core(
                 .get(page_position)
                 .and_then(|lines| lines.get(paragraph_position).cloned())
                 .unwrap_or_default();
+            // Word-slot geometry lives on the Trans unit (copied from the
+            // legacy line when the unit was built), keyed by paragraph id.
+            let paragraph_slots = unit_word_slots
+                .get(&(paragraph.id as u32))
+                .copied()
+                .unwrap_or(&[]);
             // Clamp the region into the page box: mis-grouped columns can
             // produce regions that stick out, and glyphs placed outside the
             // page are dropped by readers and by the readback extractor.
@@ -4712,6 +4745,7 @@ fn translate_dual_core(
                         &mut IdentityProvider,
                         paragraph.id,
                         &paragraph_lines,
+                        paragraph_slots,
                         region_pt[2],
                         true,
                         lines_are_code(&paragraph_lines),
@@ -4840,6 +4874,7 @@ fn translate_dual_core(
                         provider.as_mut(),
                         paragraph.id,
                         &paragraph_lines,
+                        paragraph_slots,
                         region_pt[2],
                         false,
                         lines_are_code(&paragraph_lines),
@@ -4858,6 +4893,7 @@ fn translate_dual_core(
                             provider.as_mut(),
                             paragraph.id,
                             &paragraph_lines,
+                            paragraph_slots,
                             region_pt[2],
                             true,
                             true,
@@ -7131,6 +7167,73 @@ mod tests {
         let first_chars: usize = out.lines[0].text.chars().count();
         assert_eq!(first_chars, 15, "slot share follows the source line lengths");
         assert!(!out.overflow, "a slot mirror never spills to padding pages");
+    }
+
+    /// The word mirror must read its geometry from the Trans unit's slots,
+    /// not from the legacy SourceLine: this line carries no words at all,
+    /// and only the passed-in slots can place the two tokens.
+    #[test]
+    fn word_slots_come_from_the_trans_unit_not_the_line() {
+        use torcular_docmodel::doc_ir::{SourceLine, SourceRun};
+        use torcular_docmodel::translate::WordSlot;
+        let font_data = include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let font = FontRef::new(font_data).expect("font");
+        let line = SourceLine {
+            text: "alpha beta".to_string(),
+            x_pt: 10.0,
+            baseline_pt: 100.0,
+            width_pt: 90.0,
+            segments: Vec::new(),
+            fill_rgb: [0, 0, 0],
+            runs_typography: vec![SourceRun {
+                text: "alpha beta".to_string(),
+                x_pt: 10.0,
+                advance_pt: 90.0,
+                size_pt: 9.0,
+                baseline_pt: 100.0,
+                font: "Helvetica".into(),
+                glyphs: Vec::new(),
+                fill_rgb: [0, 0, 0],
+                italic_angle_deg: 0.0,
+            }],
+            font: "Helvetica".into(),
+            span_text: String::new(),
+            style_spans: Vec::new(),
+            words: Vec::new(),
+            orientation_deg: 0,
+            italic_angle_deg: 0.0,
+            size_pt: 9.0,
+        };
+        let slot = |text: &str, x: f64| WordSlot {
+            text: text.to_string(),
+            x_pt: x,
+            width_pt: 40.0,
+            bold: false,
+            italic: false,
+            fill_rgb: [0, 0, 0],
+            font: "Helvetica".into(),
+            size_pt: 9.0,
+            baseline_pt: 100.0,
+            mixed: false,
+            glyphs: Vec::new(),
+        };
+        let slots = vec![vec![slot("alpha", 10.0), slot("beta", 60.0)]];
+        let mut provider = IdentityProvider;
+        let out = line_anchored_output(
+            &font,
+            &mut provider,
+            1,
+            &[line],
+            &slots,
+            500.0,
+            false,
+            false,
+        );
+        assert_eq!(out.lines.len(), 2, "one placed line per source word");
+        assert_eq!(out.lines[0].x, 10.0, "first token at its slot x");
+        assert_eq!(out.lines[1].x, 60.0, "second token at its slot x");
+        assert_eq!(out.lines[0].text, "alpha");
+        assert_eq!(out.lines[1].text, "beta");
     }
 
     /// A 2x2 table with a multi-line cell, plus a hand-written cell grid:
