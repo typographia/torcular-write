@@ -1362,28 +1362,34 @@ fn apply_kinsoku(lines: &mut [String]) {
 }
 
 /// Splits text into wrap tokens: CJK runs break per character, everything
-/// else groups into whitespace-delimited words.
-fn wrap_tokens(text: &str) -> Vec<String> {
+/// else groups into whitespace-delimited words.  The flag is true when the
+/// source text had whitespace before the token, so the wrapper re-emits the
+/// author's spacing instead of inventing one between every CJK character.
+fn wrap_tokens(text: &str) -> Vec<(String, bool)> {
     let mut tokens = Vec::new();
     let mut word = String::new();
+    let mut space_before = false;
     for ch in text.chars() {
         if ch.is_whitespace() {
             if !word.is_empty() {
-                tokens.push(std::mem::take(&mut word));
+                tokens.push((std::mem::take(&mut word), space_before));
             }
+            space_before = true;
             continue;
         }
         if is_cjk_breakable(ch) {
             if !word.is_empty() {
-                tokens.push(std::mem::take(&mut word));
+                tokens.push((std::mem::take(&mut word), space_before));
+                space_before = false;
             }
-            tokens.push(ch.to_string());
+            tokens.push((ch.to_string(), space_before));
+            space_before = false;
         } else {
             word.push(ch);
         }
     }
     if !word.is_empty() {
-        tokens.push(word);
+        tokens.push((word, space_before));
     }
     tokens
 }
@@ -1399,7 +1405,7 @@ fn wrap_lines(widths: &mut WidthCache<'_>, text: &str, max_width: f64, size: f64
     let mut lines = Vec::new();
     let mut current = String::new();
     let mut current_width = 0.0;
-    for token in tokens {
+    for (token, space_before) in tokens {
         let token_width: f64 = token.chars().map(|ch| widths.width(ch, size)).sum();
         if token_width > max_width {
             // Hard-break: flush the current line, then chunk the token.
@@ -1418,12 +1424,16 @@ fn wrap_lines(widths: &mut WidthCache<'_>, text: &str, max_width: f64, size: f64
             }
             continue;
         }
-        let space_width = if current.is_empty() { 0.0 } else { widths.width(' ', size) };
+        // Only the source's own whitespace becomes a space: adjacent CJK
+        // characters are separate tokens but must not read as spaced text.
+        let mut needs_space = space_before && !current.is_empty();
+        let space_width = if needs_space { widths.width(' ', size) } else { 0.0 };
         if !current.is_empty() && current_width + space_width + token_width > max_width {
             lines.push(std::mem::take(&mut current));
             current_width = 0.0;
+            needs_space = false;
         }
-        if !current.is_empty() {
+        if needs_space {
             current.push(' ');
             current_width += space_width;
         }
@@ -3917,6 +3927,105 @@ struct PaddingJob {
     translation_remainder: Vec<String>,
 }
 
+/// Where the staged translation chain stopped.  `Pages` opens the clone
+/// pages and writes the unit inventory, `Pairs` imports explicit targets,
+/// `Inspect` typesets and reports the target style/box, `Write` emits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TranslateStage {
+    Pages,
+    Pairs,
+    Inspect,
+    Write,
+}
+
+impl TranslateStage {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pages => "pages",
+            Self::Pairs => "pairs",
+            Self::Inspect => "inspect",
+            Self::Write => "write",
+        }
+    }
+}
+
+/// One output page in a staged report, with its translation units.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct StagePage {
+    pub page: u32,
+    /// 1-based page number of the clone in the output document.
+    pub out_page: u32,
+    /// Source crop box in points [left, bottom, right, top].
+    pub box_pt: [f64; 4],
+    pub units: Vec<StageUnit>,
+}
+
+/// One paragraph-level translation unit from the unit inventory.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct StageUnit {
+    pub id: u32,
+    pub class: String,
+    pub region_pt: [f64; 4],
+    pub size_pt: f64,
+    pub status: String,
+    /// Source text of the translatable segments (placeholders excluded).
+    pub source: String,
+    /// Imported target, empty until the pairs stage.
+    pub target: String,
+    /// Non-translatable segments (formulas/citations) in this paragraph.
+    pub placeholders: usize,
+}
+
+/// One paragraph's typeset verdict: the "inspect" artifact.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct StageFit {
+    pub page: u32,
+    pub out_page: u32,
+    pub id: u32,
+    pub class: String,
+    pub region_pt: [f64; 4],
+    pub size_pt: f64,
+    pub scale: f64,
+    pub lines: usize,
+    pub overflow: bool,
+    /// Output-face family: 0 = main, 1 = sans, 2 = serif, 3 = mono.
+    pub family: u8,
+    pub bold: bool,
+    pub italic: bool,
+    pub rotation_deg: i32,
+    pub texts: Vec<String>,
+}
+
+fn class_name(class: torcular_layout::SemClass) -> String {
+    use torcular_layout::SemClass;
+    match class {
+        SemClass::Body => "body",
+        SemClass::Heading => "heading",
+        SemClass::Caption => "caption",
+        SemClass::Footnote => "footnote",
+        SemClass::Header => "header",
+        SemClass::Footer => "footer",
+        SemClass::Formula => "formula",
+        SemClass::Table => "table",
+        SemClass::ListItem => "list_item",
+        SemClass::Abandon => "abandon",
+        SemClass::Reference => "reference",
+        SemClass::Code => "code",
+    }
+    .to_string()
+}
+
+fn status_name(status: torcular_layout::ParagraphStatus) -> String {
+    use torcular_layout::ParagraphStatus;
+    match status {
+        ParagraphStatus::Pending => "pending",
+        ParagraphStatus::Translated => "translated",
+        ParagraphStatus::OverflowContinued => "overflow_continued",
+        ParagraphStatus::Untranslated => "untranslated",
+    }
+    .to_string()
+}
+
 /// Per-page and whole-run reports for the QA gate.
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct TranslatePageReport {
@@ -3960,6 +4069,18 @@ pub struct DualTranslateReport {
     /// so a consumer never assumes the translated pages are tagged.
     #[serde(default)]
     pub translation_pages_tagged: bool,
+    /// Staged run: where the chain stopped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    /// Staged run: per-page unit inventory (`pages`/`pairs` stages).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub units: Option<Vec<StagePage>>,
+    /// Staged run: which pairs the import stage applied or missed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pair_import: Option<torcular_layout::PairImportReport>,
+    /// Staged run: per-paragraph typeset verdicts (`inspect` stage).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fits: Option<Vec<StageFit>>,
 }
 
 /// One paragraph's readback expectation: a translation line sample that
@@ -4027,6 +4148,30 @@ pub fn translate_dual_mono(
         translate_dual_with_bold(input, font_data, None, options, seed, mock)?;
     let mono = strip_source_pages(&dual)?;
     Ok((mono, report))
+}
+
+/// Run the staged chain: open the clone pages, import explicit pairs, inspect
+/// the target typesetting, then write.  The returned PDF is the artifact of
+/// the chosen stage (blank clones for `Pages`/`Pairs`/`Inspect`, the final
+/// document for `Write`) and the report gains the stage sections.
+pub fn translate_dual_staged(
+    input: &PdfFile,
+    font_data: &[u8],
+    options: &TypesetOptions,
+    stage: TranslateStage,
+    pairs: Option<&[torcular_layout::ParagraphPair]>,
+) -> Result<(Vec<u8>, DualTranslateReport), WriteError> {
+    translate_dual_core(
+        input,
+        font_data,
+        None,
+        None,
+        options,
+        1,
+        TranslateMock::Zh,
+        stage,
+        pairs,
+    )
 }
 
 /// A dual clone drops `/StructParents`, so the translation pages are untagged
@@ -4113,7 +4258,17 @@ pub fn translate_dual_with_bold(
     seed: u64,
     mock: TranslateMock,
 ) -> Result<(Vec<u8>, DualTranslateReport), WriteError> {
-    translate_dual_core(input, font_data, bold_font_data, None, options, seed, mock)
+    translate_dual_core(
+        input,
+        font_data,
+        bold_font_data,
+        None,
+        options,
+        seed,
+        mock,
+        TranslateStage::Write,
+        None,
+    )
 }
 
 /// `translate_dual` with an optional table cell grid per page (page order,
@@ -4130,7 +4285,65 @@ pub fn translate_dual_with_grid(
     seed: u64,
     mock: TranslateMock,
 ) -> Result<(Vec<u8>, DualTranslateReport), WriteError> {
-    translate_dual_core(input, font_data, bold_font_data, Some(grids), options, seed, mock)
+    translate_dual_core(
+        input,
+        font_data,
+        bold_font_data,
+        Some(grids),
+        options,
+        seed,
+        mock,
+        TranslateStage::Write,
+        None,
+    )
+}
+
+/// The unit inventory for the `pages`/`pairs` stages: every paragraph's
+/// source, imported target and region, so an external translator can fill
+/// targets keyed by paragraph id.
+fn build_stage_units(
+    ir: &DocIr,
+    page_meta: &[(ObjectId, [f64; 4])],
+    out_pages: &[u32],
+) -> Vec<StagePage> {
+    ir.pages
+        .iter()
+        .zip(page_meta)
+        .zip(out_pages)
+        .map(|((page, (_, region)), out_page)| StagePage {
+            page: page.index,
+            out_page: *out_page,
+            box_pt: *region,
+            units: page
+                .paragraphs
+                .iter()
+                .map(|paragraph| StageUnit {
+                    id: paragraph.id,
+                    class: class_name(paragraph.class),
+                    region_pt: [
+                        paragraph.region.left as f64 / 1_000_000.0,
+                        paragraph.region.bottom as f64 / 1_000_000.0,
+                        paragraph.region.right as f64 / 1_000_000.0,
+                        paragraph.region.top as f64 / 1_000_000.0,
+                    ],
+                    size_pt: paragraph.size_pt,
+                    status: status_name(paragraph.status),
+                    source: paragraph.text.translatable_text(),
+                    target: paragraph
+                        .translation
+                        .as_ref()
+                        .map(|translation| translation.translatable_text())
+                        .unwrap_or_default(),
+                    placeholders: paragraph
+                        .text
+                        .segments
+                        .iter()
+                        .filter(|segment| matches!(segment, torcular_layout::Seg::Placeholder(_)))
+                        .count(),
+                })
+                .collect(),
+        })
+        .collect()
 }
 
 fn translate_dual_core(
@@ -4141,6 +4354,8 @@ fn translate_dual_core(
     options: &TypesetOptions,
     seed: u64,
     mock: TranslateMock,
+    stage: TranslateStage,
+    pairs: Option<&[torcular_layout::ParagraphPair]>,
 ) -> Result<(Vec<u8>, DualTranslateReport), WriteError> {
     if input.version.is_none() {
         return Err(WriteError::NotPdf);
@@ -4154,8 +4369,6 @@ fn translate_dual_core(
     // Bookmark/outline migration reads the source tree before the writer
     // mutates the document object graph.
     let outline_items = torcular_content::document_outlines(&document).unwrap_or_default();
-    let font = FontRef::new(font_data)
-        .map_err(|error| WriteError::Edit(format!("font parse failed: {error}")))?;
 
     // Phase A: interpret every page and build the semantic paragraphs.
     let info = document_info(&document)
@@ -4292,27 +4505,39 @@ fn translate_dual_core(
         }
     }
 
-    // Phase B: mock translation (no service wired; `mock` selects the
-    // readable EN→中文 dictionary or the legacy perturbation scramble).
-    let mut provider: Box<dyn torcular_layout::TranslationProvider> = match mock {
-        TranslateMock::Zh => Box::new(torcular_layout::MockZhProvider::default()),
-        TranslateMock::Perturb => Box::new(PerturbationProvider::new(seed, 15, 60)),
-        TranslateMock::Shift => Box::new(torcular_layout::ShiftMockProvider::default()),
-        TranslateMock::Llm => {
-            let lang_out = std::env::var("TARGET_LANG").unwrap_or_else(|_| "Chinese".to_string());
-            let llm = crate::llm::AnthropicProvider::from_env(&lang_out)
-                .expect(
-                    "LLM mode requires ANTHROPIC_AUTH_TOKEN environment variable"
-                );
-            eprintln!(
-                "LLM provider: base={} model={}",
-                std::env::var("ANTHROPIC_BASE_URL").as_deref().unwrap_or("default"),
-                std::env::var("ANTHROPIC_MODEL").as_deref().unwrap_or("deepseek-chat"),
-            );
-            Box::new(llm)
-        }
+    // Phase B: import explicit pairs (staged chain) or run the mock
+    // provider.  The `Pages` stage stops before translation so its unit
+    // inventory is source-only.
+    let mut provider: Box<dyn torcular_layout::TranslationProvider> =
+        if pairs.is_some() || stage == TranslateStage::Pages {
+            Box::new(IdentityProvider)
+        } else {
+            match mock {
+                TranslateMock::Zh => Box::new(torcular_layout::MockZhProvider::default()),
+                TranslateMock::Perturb => Box::new(PerturbationProvider::new(seed, 15, 60)),
+                TranslateMock::Shift => Box::new(torcular_layout::ShiftMockProvider::default()),
+                TranslateMock::Llm => {
+                    let lang_out =
+                        std::env::var("TARGET_LANG").unwrap_or_else(|_| "Chinese".to_string());
+                    let llm = crate::llm::AnthropicProvider::from_env(&lang_out)
+                        .expect("LLM mode requires ANTHROPIC_AUTH_TOKEN environment variable");
+                    eprintln!(
+                        "LLM provider: base={} model={}",
+                        std::env::var("ANTHROPIC_BASE_URL").as_deref().unwrap_or("default"),
+                        std::env::var("ANTHROPIC_MODEL").as_deref().unwrap_or("deepseek-chat"),
+                    );
+                    Box::new(llm)
+                }
+            }
+        };
+    let pair_import = if let Some(pairs) = pairs {
+        Some(ir.apply_translation_pairs(pairs))
+    } else if stage == TranslateStage::Pages {
+        None
+    } else {
+        ir.apply_translation(provider.as_mut());
+        None
     };
-    ir.apply_translation(provider.as_mut());
     let cross_page_units = count_cross_page_units(&ir, &page_source_lines);
 
     // Phase C: clone every page with its text spliced out.
@@ -4332,6 +4557,57 @@ fn translate_dual_core(
         });
         clone_ids.push(cloned.page_id);
     }
+
+    // Map each clone to its 1-based page number in the output document.
+    // Padding pages are inserted after this point, so the staged artifacts
+    // and the written run agree on the numbering.
+    let page_ids: Vec<ObjectId> = document.page_iter().collect();
+    let out_pages: Vec<u32> = clone_ids
+        .iter()
+        .map(|clone| {
+            page_ids
+                .iter()
+                .position(|page| page == clone)
+                .map_or(0, |position| position as u32 + 1)
+        })
+        .collect();
+
+    if matches!(stage, TranslateStage::Pages | TranslateStage::Pairs) {
+        let units = build_stage_units(&ir, &page_meta, &out_pages);
+        let total_paragraphs: usize = ir.pages.iter().map(|page| page.paragraphs.len()).sum();
+        let translated = ir
+            .pages
+            .iter()
+            .flat_map(|page| &page.paragraphs)
+            .filter(|paragraph| paragraph.status == ParagraphStatus::Translated)
+            .count();
+        let report = DualTranslateReport {
+            pages: reports,
+            total_paragraphs,
+            translated,
+            overflowed: 0,
+            untranslated: total_paragraphs - translated,
+            padding_pairs: 0,
+            checks: Vec::new(),
+            warnings: precheck_warnings,
+            cross_page_units,
+            translation_pages_tagged: false,
+            stage: Some(stage.name().to_string()),
+            units: Some(units),
+            pair_import,
+            fits: None,
+        };
+        let mut output = Vec::new();
+        document
+            .save_to(&mut output)
+            .map_err(|error| WriteError::Serialize(error.to_string()))?;
+        return Ok((output, report));
+    }
+
+    // The output face is only needed from here on: the pages/pairs stages
+    // never typeset, so they do not require a --font.
+    let font = FontRef::new(font_data)
+        .map_err(|error| WriteError::Edit(format!("font parse failed: {error}")))?;
 
     // Phase D: typeset every translated paragraph against its region.
     // Overflow paragraphs queue a padding job: the pair inserted after this
@@ -4506,7 +4782,11 @@ fn translate_dual_core(
             let native_prose = options.layout == LayoutStrategy::Native
                 && !is_content
                 && !paragraph.cell;
-            let anchored = !paragraph.cell
+            // Explicit pairs carry no per-line alignment: line anchoring
+            // would repeat the paragraph target on every source line, so a
+            // paired run reflows the paragraph as a unit instead.
+            let anchored = pairs.is_none()
+                && !paragraph.cell
                 && !native_prose
                 && (paragraph.line_anchored || force_anchored || rotated)
                 && !paragraph_lines.is_empty()
@@ -4767,6 +5047,76 @@ fn translate_dual_core(
         page_placed_original.push(placed_tokens);
         typeset.push(page_out);
         verbatim_flags.push(page_verbatim);
+    }
+
+    if stage == TranslateStage::Inspect {
+        let mut fits = Vec::with_capacity(
+            ir.pages.iter().map(|page| page.paragraphs.len()).sum(),
+        );
+        let mut overflowed = 0usize;
+        for ((page, page_out), out_page) in ir.pages.iter().zip(&typeset).zip(&out_pages) {
+            for (paragraph, entry) in page.paragraphs.iter().zip(page_out) {
+                let (output, _, id, _, _, _, bold, _) = entry;
+                let first = output.as_ref().and_then(|output| output.lines.first());
+                if output.as_ref().is_some_and(|output| output.overflow) {
+                    overflowed += 1;
+                }
+                fits.push(StageFit {
+                    page: page.index,
+                    out_page: *out_page,
+                    id: *id,
+                    class: class_name(paragraph.class),
+                    region_pt: [
+                        paragraph.region.left as f64 / 1_000_000.0,
+                        paragraph.region.bottom as f64 / 1_000_000.0,
+                        paragraph.region.right as f64 / 1_000_000.0,
+                        paragraph.region.top as f64 / 1_000_000.0,
+                    ],
+                    size_pt: paragraph.size_pt,
+                    scale: output.as_ref().map_or(0.0, |output| output.scale),
+                    lines: output.as_ref().map_or(0, |output| output.placed_lines),
+                    overflow: output.as_ref().is_some_and(|output| output.overflow),
+                    family: first.map_or(0, |line| line.family),
+                    bold: first.map_or(*bold, |line| line.bold),
+                    italic: first.is_some_and(|line| line.italic),
+                    rotation_deg: first.map_or(0, |line| line.rotation_deg),
+                    texts: output
+                        .as_ref()
+                        .map(|output| output.lines.iter().map(|line| line.text.clone()).collect())
+                        .unwrap_or_default(),
+                });
+            }
+        }
+        let total_paragraphs = fits.len();
+        // Report the import verdict, not the verbatim re-emission: an
+        // untranslated paragraph still has placed source lines.
+        let translated = ir
+            .pages
+            .iter()
+            .flat_map(|page| &page.paragraphs)
+            .filter(|paragraph| paragraph.status == ParagraphStatus::Translated)
+            .count();
+        let report = DualTranslateReport {
+            pages: reports,
+            total_paragraphs,
+            translated,
+            overflowed,
+            untranslated: total_paragraphs - translated,
+            padding_pairs: 0,
+            checks: Vec::new(),
+            warnings: precheck_warnings,
+            cross_page_units,
+            translation_pages_tagged: false,
+            stage: Some(stage.name().to_string()),
+            units: None,
+            pair_import,
+            fits: Some(fits),
+        };
+        let mut output = Vec::new();
+        document
+            .save_to(&mut output)
+            .map_err(|error| WriteError::Serialize(error.to_string()))?;
+        return Ok((output, report));
     }
 
     // Phase E: embed the output font(s), then append cover+text ops per
@@ -6402,7 +6752,15 @@ mod tests {
         for line in &lines {
             let width: f64 = line.chars().map(|ch| widths.width(ch, 10.0)).sum();
             assert!(width <= 24.0 + 1e-6, "line {line:?} exceeds the region");
+            // Adjacent CJK characters are separate wrap tokens but must not
+            // gain a space: the source had none.
+            assert!(!line.contains(' '), "CJK gained a space: {line:?}");
         }
+        // The source's own whitespace survives a CJK/Latin join.
+        let lines = wrap_lines(&mut widths, "中文 test", 200.0, 10.0);
+        assert_eq!(lines, vec!["中文 test".to_string()]);
+        let lines = wrap_lines(&mut widths, "你好 世界", 200.0, 10.0);
+        assert_eq!(lines, vec!["你好 世界".to_string()]);
     }
 
     #[test]
