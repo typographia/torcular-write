@@ -4082,6 +4082,7 @@ pub fn translate_dual_staged(
         font_data,
         None,
         None,
+        None,
         options,
         1,
         TranslateMock::Zh,
@@ -4174,16 +4175,15 @@ pub fn translate_dual_with_bold(
     seed: u64,
     mock: TranslateMock,
 ) -> Result<(Vec<u8>, DualTranslateReport), WriteError> {
-    translate_dual_core(
+    translate_dual_with_layout(
         input,
         font_data,
         bold_font_data,
         None,
+        None,
         options,
         seed,
         mock,
-        TranslateStage::Write,
-        None,
     )
 }
 
@@ -4201,11 +4201,41 @@ pub fn translate_dual_with_grid(
     seed: u64,
     mock: TranslateMock,
 ) -> Result<(Vec<u8>, DualTranslateReport), WriteError> {
-    translate_dual_core(
+    translate_dual_with_layout(
         input,
         font_data,
         bold_font_data,
         Some(grids),
+        None,
+        options,
+        seed,
+        mock,
+    )
+}
+
+/// `translate_dual` with explicit table grids AND/OR an external layout
+/// analysis (PP-Structure/PP-OCR, SLANet, ...).
+///
+/// The analysis is applied before grids and units are derived: its labels
+/// override the paragraph classes, its reading order re-sorts the page, and
+/// its tables join the grid priority list (explicit grids, then analyzed
+/// tables, then vector rules).  See `torcular_docmodel::analysis`.
+pub fn translate_dual_with_layout(
+    input: &PdfFile,
+    font_data: &[u8],
+    bold_font_data: Option<&[u8]>,
+    grids: Option<&[Vec<torcular_docmodel::TableGrid>]>,
+    analysis: Option<&torcular_docmodel::LayoutAnalysis>,
+    options: &TypesetOptions,
+    seed: u64,
+    mock: TranslateMock,
+) -> Result<(Vec<u8>, DualTranslateReport), WriteError> {
+    translate_dual_core(
+        input,
+        font_data,
+        bold_font_data,
+        grids,
+        analysis,
         options,
         seed,
         mock,
@@ -4293,6 +4323,7 @@ fn translate_dual_core(
     font_data: &[u8],
     bold_font_data: Option<&[u8]>,
     grids: Option<&[Vec<torcular_docmodel::TableGrid>]>,
+    analysis: Option<&torcular_docmodel::LayoutAnalysis>,
     options: &TypesetOptions,
     seed: u64,
     mock: TranslateMock,
@@ -4338,15 +4369,34 @@ fn translate_dual_core(
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let (paragraphs, source_lines) = build_source_paragraphs(&layout, height_pt);
+        let size = [page.page_box.crop.right, page.page_box.crop.top];
+        let mut page_source = SourcePage {
+            index: page.index,
+            size,
+            paragraphs,
+            lines: source_lines,
+        };
+        // External analysis (PP-Structure/PP-OCR, ...) is applied before any
+        // grid or unit is derived: its labels replace the size/position
+        // heuristics and its reading order re-sorts the paragraphs.
+        let analyzed = analysis.and_then(|analysis| analysis.page(page.index));
+        if let Some(analyzed) = analyzed {
+            analyzed.apply(&mut page_source);
+        }
+        let paragraphs = &page_source.paragraphs;
+        let source_lines = &page_source.lines;
         // Table structure is DETERMINISTIC in a born-digital PDF: the page
         // draws the grid as vector rules, so a ruled table's cells are
-        // recoverable without a structure model.  An explicit grid (the
-        // SLANet path) wins when supplied; otherwise derive one per
-        // table-shaped paragraph from the rules that cross its region.
+        // recoverable without a structure model.  Priority: an explicit grid
+        // (SLANet path), then the analyzer's tables, then the rules.
         let rules = page_rules(&display_list);
-        let mut combined_grids: Vec<TableGrid> = page_grids.to_vec();
+        let mut combined_grids: Vec<TableGrid> = if page_grids.is_empty() {
+            analyzed.map(torcular_docmodel::AnalyzedPage::table_grids).unwrap_or_default()
+        } else {
+            page_grids.to_vec()
+        };
         if combined_grids.is_empty() && !rules.is_empty() {
-            for (paragraph, lines) in paragraphs.iter().zip(&source_lines) {
+            for (paragraph, lines) in paragraphs.iter().zip(source_lines) {
                 if lines.len() < 2 {
                     continue;
                 }
@@ -4375,16 +4425,7 @@ fn translate_dual_core(
             }
         }
         page_grid_sets.push(combined_grids);
-        let size = [
-            page.page_box.crop.right,
-            page.page_box.crop.top,
-        ];
-        pages.push(SourcePage {
-            index: page.index,
-            size,
-            paragraphs,
-            lines: source_lines,
-        });
+        pages.push(page_source);
         let region_pt = [
             page.page_box.crop.left as f64 / 1_000_000.0,
             page.page_box.crop.bottom as f64 / 1_000_000.0,
