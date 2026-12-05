@@ -3846,7 +3846,6 @@ pub struct AssociationRecord {
 #[derive(Clone, Debug)]
 struct PaddingJob {
     src_page: u32,
-    paragraph_id: u32,
     /// Index into TransDoc.pairs.
     pair: usize,
     /// The continuation shown on the LEFT padding page: the paragraph's own
@@ -4429,14 +4428,6 @@ fn translate_dual_core(
         .iter()
         .map(|unit| (unit.id, unit.word_slots.clone()))
         .collect();
-    // Cell identity also lives on the unit now; the write pass keys off it
-    // instead of the legacy paragraph flag.
-    let cell_units: std::collections::HashSet<u32> = trans
-        .units
-        .iter()
-        .filter(|unit| unit.cell.is_some())
-        .map(|unit| unit.id)
-        .collect();
 
     // Document-level prechecks (BabelDOC parity): a scanned PDF carries no
     // extractable text and would produce an empty clone pair per page; a
@@ -4624,60 +4615,73 @@ fn translate_dual_core(
     let mut page_placed_original: Vec<Vec<String>> = Vec::new();
     let mut all_texts: Vec<String> = Vec::new();
     let mut padding_jobs: Vec<PaddingJob> = Vec::new();
+    // Snapshot the units per page for the render loop; the loop appends
+    // overflow continuation units to the document, so it cannot hold
+    // references into it.
+    let units_by_page: Vec<Vec<torcular_docmodel::TransUnit>> = ir
+        .pages
+        .iter()
+        .map(|page| {
+            trans
+                .units
+                .iter()
+                .filter(|unit| unit.page == page.index)
+                .cloned()
+                .collect()
+        })
+        .collect();
     for (page_position, (page, (_, page_region))) in
         ir.pages.iter().zip(&page_meta).enumerate()
     {
         let mut page_out = Vec::new();
         let mut page_verbatim = Vec::new();
 
-        for (paragraph_position, paragraph) in page.paragraphs.iter().enumerate() {
-            let _ = paragraph_position;
+        // Render from the units: the split gave every paragraph one unit in
+        // the same order, and continuation units are appended after this
+        // snapshot.  Paragraphs are no longer consulted here.
+        for (paragraph_position, unit) in units_by_page[page_position].iter().enumerate() {
             page_verbatim.push(false);
             let paragraph_lines = page_source_lines
                 .get(page_position)
                 .and_then(|lines| lines.get(paragraph_position).cloned())
                 .unwrap_or_default();
             // Word-slot geometry lives on the Trans unit (copied from the
-            // legacy line when the unit was built), keyed by paragraph id.
+            // legacy line when the unit was built).
             let paragraph_slots = unit_word_slots
-                .get(&(paragraph.id as u32))
+                .get(&unit.id)
                 .map(Vec::as_slice)
                 .unwrap_or(&[]);
-            let is_cell = cell_units.contains(&paragraph.id);
+            let is_cell = unit.cell.is_some();
             // Clamp the region into the page box: mis-grouped columns can
             // produce regions that stick out, and glyphs placed outside the
             // page are dropped by readers and by the readback extractor.
             let page_w = page.size[0] as f64 / 1_000_000.0;
             let page_h = page.size[1] as f64 / 1_000_000.0;
             let clamp_axis = |value: f64, low: f64, high: f64| value.clamp(low, high);
+            let rect = unit.constraints.rect;
+            let left = clamp_axis(rect.left, 0.0, page_w);
+            let bottom = clamp_axis(rect.bottom, 0.0, page_h);
+            let right = clamp_axis(rect.right, 0.0, page_w);
+            let top = clamp_axis(rect.top, 0.0, page_h);
             let clamped_region = torcular_layout::Rect {
-                left: clamp_axis(paragraph.region.left as f64 / 1_000_000.0, 0.0, page_w)
-                    .mul_add(1_000_000.0, 0.0) as i64,
-                bottom: clamp_axis(paragraph.region.bottom as f64 / 1_000_000.0, 0.0, page_h)
-                    .mul_add(1_000_000.0, 0.0) as i64,
-                right: clamp_axis(paragraph.region.right as f64 / 1_000_000.0, 0.0, page_w)
-                    .mul_add(1_000_000.0, 0.0) as i64,
-                top: clamp_axis(paragraph.region.top as f64 / 1_000_000.0, 0.0, page_h)
-                    .mul_add(1_000_000.0, 0.0) as i64,
+                left: (left * 1_000_000.0) as i64,
+                bottom: (bottom * 1_000_000.0) as i64,
+                right: (right * 1_000_000.0) as i64,
+                top: (top * 1_000_000.0) as i64,
             };
-            let region_pt = [
-                clamped_region.left as f64 / 1_000_000.0,
-                clamped_region.bottom as f64 / 1_000_000.0,
-                clamped_region.right as f64 / 1_000_000.0,
-                clamped_region.top as f64 / 1_000_000.0,
-            ];
-            let Some(translation) = &paragraph.translation else {
+            let region_pt = [left, bottom, right, top];
+            let Some(target) = &unit.target else {
                 // Untranslated: re-emit the source lines verbatim at their
                 // anchors (content preservation), skipping the leak check
                 // by carrying an empty source_text.  Vertical-line
                 // paragraphs cannot take horizontal anchors (their
                 // SourceLine "baseline" is an x-projection) and stay empty
                 // — the reflow path has no source to re-wrap either.
-                let verbatim = if !paragraph_lines.is_empty() && !paragraph.has_vertical_line {
+                let verbatim = if !paragraph_lines.is_empty() && !unit.vertical {
                     Some(line_anchored_output(
                         &font,
                         &mut IdentityProvider,
-                        paragraph.id,
+                        unit.id,
                         &paragraph_lines,
                         paragraph_slots,
                         region_pt[2],
@@ -4710,7 +4714,7 @@ fn translate_dual_core(
                     Some(output) => page_out.push((
                         Some(output),
                         clamped_region,
-                        paragraph.id,
+                        unit.id,
                         String::new(),
                         Vec::new(),
                         true,
@@ -4720,7 +4724,7 @@ fn translate_dual_core(
                     None => page_out.push((
                         None,
                         clamped_region,
-                        paragraph.id,
+                        unit.id,
                         String::new(),
                         Vec::new(),
                         false,
@@ -4733,8 +4737,8 @@ fn translate_dual_core(
             // Drop characters the output font cannot map: unmapped chars
             // draw as gid 0 (no ToUnicode entry), which readers and the
             // readback extractor drop — sometimes the whole line.
-            let text: String = translation
-                .translatable_text()
+            let text: String = target
+                .plain
                 .chars()
                 .filter(|ch| *ch == ' ' || font.charmap().map(*ch).is_some())
                 .collect();
@@ -4750,7 +4754,7 @@ fn translate_dual_core(
             // Only the saturation mock (Shift) guarantees equal-length
             // translations; the LLM produces variable-length text.
             let force_anchored = matches!(mock, TranslateMock::Shift)
-                && !paragraph.has_vertical_line;
+                && !unit.vertical;
             // Cell paragraphs must re-flow inside their cell box: line
             // anchoring would emit each source line separately and break
             // the cell's translation unit.
@@ -4782,9 +4786,9 @@ fn translate_dual_core(
             let anchored = pairs.is_none()
                 && !is_cell
                 && !native_prose
-                && (paragraph.line_anchored || force_anchored || rotated)
+                && (unit.line_anchored || force_anchored || rotated)
                 && !paragraph_lines.is_empty()
-                && !paragraph.has_vertical_line;
+                && !unit.vertical;
             // NATIVE mode: prose paragraphs get an expanded region —
             // from the paragraph's top to the page bottom — so the
             // re-flowed text can use as many lines as it needs at the
@@ -4806,7 +4810,7 @@ fn translate_dual_core(
                     line_anchored_output(
                         &font,
                         provider.as_mut(),
-                        paragraph.id,
+                        unit.id,
                         &paragraph_lines,
                         paragraph_slots,
                         region_pt[2],
@@ -4825,7 +4829,7 @@ fn translate_dual_core(
                         line_anchored_output(
                             &font,
                             provider.as_mut(),
-                            paragraph.id,
+                            unit.id,
                             &paragraph_lines,
                             paragraph_slots,
                             region_pt[2],
@@ -4858,7 +4862,7 @@ fn translate_dual_core(
                         .map(|line| font_name_is_bold(&line.font))
                         .unwrap_or(false);
                     let mut reflow_options = *options;
-                    if let Some(pitch) = source_line_pitch(&paragraph_lines, paragraph.size_pt)
+                    if let Some(pitch) = source_line_pitch(&paragraph_lines, unit.size)
                     {
                         reflow_options.line_skip = pitch;
                     }
@@ -4867,7 +4871,7 @@ fn translate_dual_core(
                             &font,
                             &text,
                             region_pt,
-                            paragraph.size_pt,
+                            unit.size,
                             &effective_options(&reflow_options),
                             cell_fill,
                             cell_italic,
@@ -4878,7 +4882,7 @@ fn translate_dual_core(
                 }
             } else {
                 let mut reflow_options = *options;
-                if let Some(pitch) = source_line_pitch(&paragraph_lines, paragraph.size_pt)
+                if let Some(pitch) = source_line_pitch(&paragraph_lines, unit.size)
                 {
                     reflow_options.line_skip = pitch;
                 }
@@ -4887,7 +4891,7 @@ fn translate_dual_core(
                         &font,
                         &text,
                         effective_region,
-                        paragraph.size_pt,
+                        unit.size,
                         &effective_options(&reflow_options),
                     ),
                     false,
@@ -4919,11 +4923,11 @@ fn translate_dual_core(
                 // them with the job (kept ASCII-safe as well).
                 let left_label = format!(
                     "[ Original (continued) - p{} para {} ]",
-                    page.index, paragraph.id
+                    page.index, unit.id
                 );
                 let right_label = format!(
                     "[ Translation (continued) - p{} para {} ]",
-                    page.index, paragraph.id
+                    page.index, unit.id
                 );
                 all_texts.push(left_label.clone());
                 all_texts.push(right_label.clone());
@@ -4931,7 +4935,7 @@ fn translate_dual_core(
                     eprintln!(
                         "PADJOB src p{} para {} tail_lines {} body_chars {} psl_pages {} psl_paras {} pline0 {:?}",
                         page.index,
-                        paragraph.id,
+                        unit.id,
                         source_tail.len(),
                         text.chars().count(),
                         page_source_lines.len(),
@@ -4948,7 +4952,7 @@ fn translate_dual_core(
                 // document.  The writer keeps only the rich source tail.
                 if trans
                     .push_overflow_continuation(
-                        paragraph.id,
+                        unit.id,
                         page.index,
                         source_tail.iter().map(|line| line.text.clone()).collect(),
                         output.remainder_lines.clone(),
@@ -4959,7 +4963,6 @@ fn translate_dual_core(
                 {
                     padding_jobs.push(PaddingJob {
                         src_page: page.index,
-                        paragraph_id: paragraph.id,
                         pair: trans.pairs.len() - 1,
                         source_tail,
                     });
@@ -4975,8 +4978,8 @@ fn translate_dual_core(
             page_out.push((
                 Some(output),
                 clamped_region,
-                paragraph.id,
-                paragraph.text.translatable_text(),
+                unit.id,
+                unit.source.plain.clone(),
                 paragraph_lines,
                 line_anchored,
                 bold,

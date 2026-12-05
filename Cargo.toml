@@ -14,7 +14,7 @@ torcular-content = { git = "https://github.com/typographia/torcular-content.git"
 torcular-layout = { git = "https://github.com/typographia/torcular-layout.git", rev = "8d8699ff0f324e2d8f78aaa3f612d7f048ec8fe7" }
 torcular-js = { git = "https://github.com/typographia/torcular-js.git", rev = "6b4b4bc8e927eb969c9350b2c48a6b8a4ee078d8" }
 torcular-xfa = { git = "https://github.com/typographia/torcular-xfa.git", rev = "31297c4738c6ac03f93a17e99756b639b22ce967" }
-torcular-docmodel = { git = "https://github.com/typographia/torcular-docmodel.git", rev = "982188c55111614d40a58748bcdb1d4cb73d5b30", features = ["translation-doc-ir"] }
+torcular-docmodel = { git = "https://github.com/typographia/torcular-docmodel.git", rev = "7a19612c20a65e74799ec343a5fd5c7499ef7dba", features = ["translation-doc-ir"] }
 skrifa = "0.45"
 rustybuzz = "0.20.1"
 subsetter = "0.2"
