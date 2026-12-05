@@ -1062,6 +1062,7 @@ use torcular_docmodel::doc_ir::{
     PageRules, ParagraphStatus, PerturbationProvider, SemClass, SourceLine, TableGrid,
     TranslationProvider,
 };
+use torcular_docmodel::{TransDoc, TransUnit, UnitKind, UnitStatus};
 
 /// Greedy typesetting options (v1: no justification, no hyphenation).
 #[derive(Clone, Copy, Debug)]
@@ -4305,6 +4306,7 @@ fn build_stage_units(
     page_meta: &[(ObjectId, [f64; 4])],
     out_pages: &[u32],
 ) -> Vec<StagePage> {
+    let trans = TransDoc::from_doc_ir(ir);
     ir.pages
         .iter()
         .zip(page_meta)
@@ -4313,36 +4315,61 @@ fn build_stage_units(
             page: page.index,
             out_page: *out_page,
             box_pt: *region,
-            units: page
-                .paragraphs
+            units: trans
+                .units
                 .iter()
-                .map(|paragraph| StageUnit {
-                    id: paragraph.id,
-                    class: class_name(paragraph.class),
-                    region_pt: [
-                        paragraph.region.left as f64 / 1_000_000.0,
-                        paragraph.region.bottom as f64 / 1_000_000.0,
-                        paragraph.region.right as f64 / 1_000_000.0,
-                        paragraph.region.top as f64 / 1_000_000.0,
-                    ],
-                    size_pt: paragraph.size_pt,
-                    status: status_name(paragraph.status),
-                    source: paragraph.text.translatable_text(),
-                    target: paragraph
-                        .translation
-                        .as_ref()
-                        .map(|translation| translation.translatable_text())
-                        .unwrap_or_default(),
-                    placeholders: paragraph
-                        .text
-                        .segments
-                        .iter()
-                        .filter(|segment| matches!(segment, torcular_docmodel::doc_ir::Seg::Placeholder(_)))
-                        .count(),
-                })
+                .filter(|unit| unit.page == page.index)
+                .map(stage_unit)
                 .collect(),
         })
         .collect()
+}
+
+fn stage_unit(unit: &TransUnit) -> StageUnit {
+    let rect = unit.constraints.rect;
+    StageUnit {
+        id: unit.id,
+        class: unit_class_name(unit.kind),
+        region_pt: [rect.left, rect.bottom, rect.right, rect.top],
+        size_pt: unit.size,
+        status: unit_status_name(unit.status),
+        source: unit.source.plain.clone(),
+        target: unit
+            .target
+            .as_ref()
+            .map_or_else(String::new, |target| target.plain.clone()),
+        placeholders: unit.source.placeholders.len(),
+    }
+}
+
+fn unit_class_name(kind: UnitKind) -> String {
+    match kind {
+        UnitKind::Paragraph => "body",
+        UnitKind::Heading => "heading",
+        UnitKind::Caption => "caption",
+        UnitKind::Footnote => "footnote",
+        UnitKind::Reference => "reference",
+        UnitKind::ListItem => "list_item",
+        UnitKind::TableCell => "table",
+        UnitKind::Formula => "formula",
+        UnitKind::Code => "code",
+        UnitKind::Header => "header",
+        UnitKind::Footer => "footer",
+        UnitKind::PageNumber => "page_number",
+        UnitKind::Other => "abandon",
+    }
+    .to_string()
+}
+
+fn unit_status_name(status: UnitStatus) -> String {
+    match status {
+        UnitStatus::Pending => "pending",
+        UnitStatus::Translated => "translated",
+        UnitStatus::Reviewed => "reviewed",
+        UnitStatus::Failed => "failed",
+        UnitStatus::Skipped => "untranslated",
+    }
+    .to_string()
 }
 
 fn translate_dual_core(
