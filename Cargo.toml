@@ -11,10 +11,10 @@ rust-version = "1.88"
 unicode-normalization = "0.1.25"
 torcular-syntax = { git = "https://github.com/typographia/torcular-syntax.git", rev = "32d00380acef207583580c6649ad647c29be82ed" }
 torcular-content = { git = "https://github.com/typographia/torcular-content.git", rev = "821f323bf648e3041ced5e6ada6101a5e236e25c" }
-torcular-layout = { git = "https://github.com/typographia/torcular-layout.git", rev = "52e56abdbf2080bb8de2e64727b91dd6e46291fd", features = ["translation-doc-ir"] }
+torcular-layout = { git = "https://github.com/typographia/torcular-layout.git", rev = "8d8699ff0f324e2d8f78aaa3f612d7f048ec8fe7" }
 torcular-js = { git = "https://github.com/typographia/torcular-js.git", rev = "6b4b4bc8e927eb969c9350b2c48a6b8a4ee078d8" }
 torcular-xfa = { git = "https://github.com/typographia/torcular-xfa.git", rev = "31297c4738c6ac03f93a17e99756b639b22ce967" }
-torcular-docmodel = { git = "https://github.com/typographia/torcular-docmodel.git", rev = "6cf4023f5ee5abb9ae877a2b635477d61cec5ca2", optional = true }
+torcular-docmodel = { git = "https://github.com/typographia/torcular-docmodel.git", rev = "7e81c7362e4cb52f19bdd16810cf09c39c5fddf3", features = ["translation-doc-ir"] }
 skrifa = "0.45"
 rustybuzz = "0.20.1"
 subsetter = "0.2"
@@ -33,7 +33,7 @@ image-gif = ["torcular-content/image-gif", "dep:flate2"]
 image-tiff = ["torcular-content/image-tiff", "dep:flate2"]
 image-http-reqwest = ["dep:reqwest"]
 # Consume the derived TransDoc/placement overlay bridge.
-docmodel = ["dep:torcular-docmodel"]
+docmodel = []
 
 [dev-dependencies]
 torcular-render = { git = "https://github.com/typographia/torcular-render.git", rev = "0c6f1f7293d061487af0243408c4a970d592c8fc" }
