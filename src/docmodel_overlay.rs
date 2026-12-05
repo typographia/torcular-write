@@ -7,19 +7,10 @@
 //! annotations and every non-text operator.
 
 use crate::{OverlayText, PdfWriter, WriteError, WriteMode};
-use torcular_docmodel::{TaggedText, TransDoc, UnitId};
+use torcular_docmodel::{TaggedText, TransDoc};
 use torcular_syntax::PdfFile;
 
-/// A typeset placement for one translation unit.  Coordinates are PDF page
-/// points with a y-up baseline; size is the output font size in points.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct UnitPlacement {
-    pub unit: UnitId,
-    pub page: u32,
-    pub x: f32,
-    pub y: f32,
-    pub size: f32,
-}
+pub use torcular_docmodel::placement::UnitPlacement;
 
 /// Convert translated units to writer overlay items.
 ///
@@ -37,6 +28,24 @@ pub fn overlays_from_transdoc(trans: &TransDoc, placements: &[UnitPlacement]) ->
             continue;
         }
         let placement = placements.iter().find(|item| item.unit == unit.id);
+        let mcid = unit.provenance.iter().find_map(|source| source.mcid);
+        if let Some(placement) = placement {
+            if !placement.lines.is_empty() {
+                for (index, line) in placement.lines.iter().enumerate() {
+                    items.push(OverlayText {
+                        page: placement.page,
+                        x: line.x,
+                        y: line.y,
+                        size: line.size,
+                        text: line.text.clone(),
+                        cover: None,
+                        shaped: false,
+                        mcid: if index == 0 { mcid } else { None },
+                    });
+                }
+                continue;
+            }
+        }
         let size = placement
             .map(|item| item.size)
             .filter(|size| *size > 0.0)
@@ -51,7 +60,6 @@ pub fn overlays_from_transdoc(trans: &TransDoc, placements: &[UnitPlacement]) ->
             },
             |item| (item.page, item.x, item.y),
         );
-        let mcid = unit.provenance.iter().find_map(|source| source.mcid);
         items.push(OverlayText {
             page,
             x,

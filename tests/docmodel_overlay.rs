@@ -5,6 +5,7 @@ use torcular_docmodel::{
     TransUnit, UnitKind, UnitStatus,
 };
 use torcular_write::docmodel_overlay::{overlays_from_transdoc, UnitPlacement};
+use torcular_docmodel::LinePlacement;
 
 fn unit(id: u32, target: Option<TaggedText>, mcid: Option<u32>) -> TransUnit {
     TransUnit {
@@ -68,6 +69,7 @@ fn translated_units_become_overlay_items_and_placements_override_geometry() {
             x: 22.0,
             y: 33.0,
             size: 9.0,
+            lines: Vec::new(),
         }],
     );
     assert_eq!(placed[0].page, 4);
@@ -75,3 +77,49 @@ fn translated_units_become_overlay_items_and_placements_override_geometry() {
     assert_eq!(placed[0].y, 33.0);
     assert_eq!(placed[0].size, 9.0);
 }
+
+#[test]
+fn line_placements_emit_one_overlay_per_line() {
+    let trans = TransDoc {
+        units: vec![unit(
+            1,
+            Some(TaggedText {
+                plain: "AB".into(),
+                ..TaggedText::default()
+            }),
+            Some(7),
+        )],
+        target_language: Some("zh".into()),
+    };
+    let placed = overlays_from_transdoc(
+        &trans,
+        &[UnitPlacement {
+            unit: 1,
+            page: 4,
+            x: 0.0,
+            y: 0.0,
+            size: 9.0,
+            lines: vec![
+                LinePlacement {
+                    text: "A".into(),
+                    x: 10.0,
+                    y: 30.0,
+                    size: 9.0,
+                },
+                LinePlacement {
+                    text: "B".into(),
+                    x: 10.0,
+                    y: 20.0,
+                    size: 9.0,
+                },
+            ],
+        }],
+    );
+    assert_eq!(placed.len(), 2);
+    assert_eq!(placed[0].text, "A");
+    assert_eq!(placed[1].text, "B");
+    assert_eq!(placed[0].mcid, Some(7));
+    assert_eq!(placed[1].mcid, None);
+    assert_eq!(placed[1].y, 20.0);
+}
+
