@@ -1058,8 +1058,7 @@ use skrifa::{FontRef, GlyphId, MetadataProvider};
 use torcular_content::interp::page_rules;
 use torcular_content::{document_info, Interpreter};
 use torcular_docmodel::doc_ir::{
-    apply_cell_grids_tracked, build_paragraphs, build_paragraphs_full, grid_from_rules_and_text,
-    CellSlotAssignment, DocIr,
+    build_paragraphs, build_paragraphs_full, grid_from_rules_and_text, DocIr,
     PageRules, ParagraphStatus, PerturbationProvider, SemClass, SourceLine, TableGrid,
     TranslationProvider,
 };
@@ -4417,9 +4416,8 @@ fn translate_dual_core(
     let mut ir = DocIr::default();
     let mut page_meta: Vec<(ObjectId, [f64; 4])> = Vec::new();
     let mut page_source_lines: Vec<Vec<Vec<SourceLine>>> = Vec::new();
-    // The Trans layer owns the grids and the cell slots from here on.
+    // The Trans layer owns the grids from here on.
     let mut page_grid_sets: Vec<Vec<TableGrid>> = Vec::new();
-    let mut cell_assignments: Vec<CellSlotAssignment> = Vec::new();
     for page in &info.pages {
         let mut interpreter = Interpreter::for_page(
             &document,
@@ -4475,21 +4473,6 @@ fn translate_dual_core(
                 );
             }
         }
-        let (paragraphs, source_lines) = if combined_grids.is_empty() {
-            (paragraphs, source_lines)
-        } else {
-            let mut placeholders = 0;
-            let ((paragraphs, source_lines), slots) = apply_cell_grids_tracked(
-                &combined_grids,
-                paragraphs,
-                source_lines,
-                &mut placeholders,
-            );
-            // The synthesized cell paragraphs announce their grid slot to the
-            // Trans layer, which is where the write pass reads it from.
-            cell_assignments.extend(slots);
-            (paragraphs, source_lines)
-        };
         page_grid_sets.push(combined_grids);
         let size = [
             page.page_box.crop.right,
@@ -4510,15 +4493,17 @@ fn translate_dual_core(
         page_source_lines.push(source_lines);
     }
 
-    // The Trans layer owns the per-line word slots from here on: copy them
-    // out of the source lines once, keyed by paragraph id, so the typeset
-    // path reads slot geometry from the unit rather than the legacy line.
-    let trans = TransDoc::from_doc_ir_with_lines_and_grids(
-        &ir,
-        &page_source_lines,
-        &page_grid_sets,
-        &cell_assignments,
-    );
+    // The Trans layer performs the cell split: split_cell_units authors one
+    // unit per cell (and one for the residual runs) and hands back the split
+    // paragraphs plus the realigned source lines.  The write pass consumes
+    // the paragraphs for their line-rich SourceLine payload; cell identity,
+    // word slots and grid slots come from the units.
+    let split = TransDoc::split_cell_units(&ir, &page_source_lines, &page_grid_sets);
+    let trans = split.doc;
+    let page_source_lines = split.lines;
+    for (page, paragraphs) in ir.pages.iter_mut().zip(split.paragraphs) {
+        page.paragraphs = paragraphs;
+    }
     let unit_word_slots: std::collections::HashMap<
         u32,
         &[Vec<torcular_docmodel::translate::WordSlot>],
