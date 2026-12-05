@@ -1057,9 +1057,7 @@ use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, GlyphId, MetadataProvider};
 use torcular_content::interp::page_rules;
 use torcular_content::{document_info, Interpreter};
-use torcular_docmodel::{
-    build_source_paragraphs, grid_from_rules_and_text, SemClass, SourceLine, SourcePage, TableGrid,
-};
+use torcular_docmodel::{build_source_paragraphs, SourceLine, SourcePage, TableGrid};
 use torcular_docmodel::{PerturbationProvider, TransDoc, TransUnit, UnitKind, UnitStatus};
 
 /// Greedy typesetting options (v1: no justification, no hyphenation).
@@ -4376,41 +4374,34 @@ fn translate_dual_core(
             paragraphs,
             lines: source_lines,
         };
-        // External analysis (PP-Structure/PP-OCR, ...) is applied before any
-        // grid or unit is derived: its labels replace the size/position
-        // heuristics and its reading order re-sorts the paragraphs.
-        let analyzed = analysis.and_then(|analysis| analysis.page(page.index));
-        if let Some(analyzed) = analyzed {
-            analyzed.apply(&mut page_source);
-        }
-        let paragraphs = &page_source.paragraphs;
-        let source_lines = &page_source.lines;
-        // Table structure is DETERMINISTIC in a born-digital PDF: the page
-        // draws the grid as vector rules, so a ruled table's cells are
-        // recoverable without a structure model.  Priority: an explicit grid
-        // (SLANet path), then the analyzer's tables, then the rules.
+        // Both producers share one analysis shape.  The heuristic analyzer
+        // (the engine's own label/order/rules reading) is the fallback; an
+        // external detector's page replaces its regions and, when the
+        // detector carries tables, those tables win.  Heuristic tables still
+        // fill in when the detector only labeled regions.
         let rules = page_rules(&display_list);
-        let mut combined_grids: Vec<TableGrid> = if page_grids.is_empty() {
-            analyzed.map(torcular_docmodel::AnalyzedPage::table_grids).unwrap_or_default()
+        let heuristic =
+            torcular_docmodel::analysis::heuristic::analyze_page(&page_source, &rules);
+        let analyzed = match analysis.and_then(|analysis| analysis.page(page.index)) {
+            Some(external) => {
+                let mut combined = external.clone();
+                if combined.tables.is_empty() {
+                    combined.tables = heuristic.tables;
+                }
+                combined
+            }
+            None => heuristic,
+        };
+        // Applied before grids or units exist: labels replace the engine's
+        // guesses and the reading order re-sorts the page.
+        analyzed.apply(&mut page_source);
+        // Priority: explicit grid (SLANet), then analyzed tables (external or
+        // heuristic rules).
+        let combined_grids: Vec<TableGrid> = if page_grids.is_empty() {
+            analyzed.table_grids()
         } else {
             page_grids.to_vec()
         };
-        if combined_grids.is_empty() && !rules.is_empty() {
-            for (paragraph, lines) in paragraphs.iter().zip(source_lines) {
-                if lines.len() < 2 {
-                    continue;
-                }
-                if matches!(
-                    paragraph.class,
-                    SemClass::Abandon | SemClass::Formula | SemClass::Header | SemClass::Footer
-                ) {
-                    continue;
-                }
-                if let Some(grid) = grid_from_rules_and_text(paragraph.region, &rules, lines) {
-                    combined_grids.push(grid);
-                }
-            }
-        }
         if std::env::var_os("TORCULAR_DEBUG_GRID").is_some() && !combined_grids.is_empty() {
             for grid in &combined_grids {
                 eprintln!(
@@ -7403,6 +7394,7 @@ mod tests {
         let input = PdfFile::from_bytes(bytes);
 
         let analysis = LayoutAnalysis {
+            producer: Some("test-detector".into()),
             pages: vec![AnalyzedPage {
                 page: Some(1),
                 regions: Vec::new(),
