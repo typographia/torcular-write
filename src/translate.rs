@@ -1058,8 +1058,7 @@ use skrifa::{FontRef, GlyphId, MetadataProvider};
 use torcular_content::interp::page_rules;
 use torcular_content::{document_info, Interpreter};
 use torcular_docmodel::doc_ir::{
-    build_paragraphs_full, grid_from_rules_and_text, DocIr, ParagraphStatus, SemClass,
-    SourceLine, TableGrid,
+    build_paragraphs_full, grid_from_rules_and_text, DocIr, SemClass, SourceLine, TableGrid,
 };
 use torcular_docmodel::{PerturbationProvider, TransDoc, TransUnit, UnitKind, UnitStatus};
 
@@ -4230,11 +4229,11 @@ pub fn translate_dual_with_grid(
 /// source, imported target and region, so an external translator can fill
 /// targets keyed by paragraph id.
 fn build_stage_units(
+    trans: &TransDoc,
     ir: &DocIr,
     page_meta: &[(ObjectId, [f64; 4])],
     out_pages: &[u32],
 ) -> Vec<StagePage> {
-    let trans = TransDoc::from_doc_ir(ir);
     ir.pages
         .iter()
         .zip(page_meta)
@@ -4504,17 +4503,14 @@ fn translate_dual_core(
             }
         };
     let pair_import = if let Some(pairs) = pairs {
-        Some(ir.apply_translation_pairs(pairs))
+        Some(trans.import_targets(pairs))
     } else if stage == TranslateStage::Pages {
         None
     } else {
-        ir.apply_translation(provider.as_mut());
+        trans.translate(provider.as_mut());
         None
     };
-    // Units own the continuation links now; refresh their targets from the
-    // paragraphs (still the translation carrier) and let the Trans layer
-    // detect the cross-page joins.
-    trans.sync_targets(&ir);
+    // Units own the translations and the continuation links now.
     let cross_page_units = trans.link_cross_page_continuations();
 
     // Phase C: clone every page with its text spliced out.
@@ -4550,13 +4546,12 @@ fn translate_dual_core(
         .collect();
 
     if matches!(stage, TranslateStage::Pages | TranslateStage::Pairs) {
-        let units = build_stage_units(&ir, &page_meta, &out_pages);
+        let units = build_stage_units(&trans, &ir, &page_meta, &out_pages);
         let total_paragraphs: usize = ir.pages.iter().map(|page| page.paragraphs.len()).sum();
-        let translated = ir
-            .pages
+        let translated = trans
+            .units
             .iter()
-            .flat_map(|page| &page.paragraphs)
-            .filter(|paragraph| paragraph.status == ParagraphStatus::Translated)
+            .filter(|unit| unit.target.is_some())
             .count();
         let report = DualTranslateReport {
             pages: reports,
@@ -5066,8 +5061,10 @@ fn translate_dual_core(
             ir.pages.iter().map(|page| page.paragraphs.len()).sum(),
         );
         let mut overflowed = 0usize;
-        for ((page, page_out), out_page) in ir.pages.iter().zip(&typeset).zip(&out_pages) {
-            for (paragraph, entry) in page.paragraphs.iter().zip(page_out) {
+        for (index, ((page, page_out), out_page)) in
+            ir.pages.iter().zip(&typeset).zip(&out_pages).enumerate()
+        {
+            for (unit, entry) in units_by_page[index].iter().zip(page_out) {
                 let (output, _, id, _, _, _, bold, _) = entry;
                 let first = output.as_ref().and_then(|output| output.lines.first());
                 if output.as_ref().is_some_and(|output| output.overflow) {
@@ -5077,14 +5074,14 @@ fn translate_dual_core(
                     page: page.index,
                     out_page: *out_page,
                     id: *id,
-                    class: class_name(paragraph.class),
+                    class: unit_class_name(unit.kind),
                     region_pt: [
-                        paragraph.region.left as f64 / 1_000_000.0,
-                        paragraph.region.bottom as f64 / 1_000_000.0,
-                        paragraph.region.right as f64 / 1_000_000.0,
-                        paragraph.region.top as f64 / 1_000_000.0,
+                        unit.constraints.rect.left,
+                        unit.constraints.rect.bottom,
+                        unit.constraints.rect.right,
+                        unit.constraints.rect.top,
                     ],
-                    size_pt: paragraph.size_pt,
+                    size_pt: unit.size,
                     scale: output.as_ref().map_or(0.0, |output| output.scale),
                     lines: output.as_ref().map_or(0, |output| output.placed_lines),
                     overflow: output.as_ref().is_some_and(|output| output.overflow),
@@ -5102,11 +5099,10 @@ fn translate_dual_core(
         let total_paragraphs = fits.len();
         // Report the import verdict, not the verbatim re-emission: an
         // untranslated paragraph still has placed source lines.
-        let translated = ir
-            .pages
+        let translated = units_by_page
             .iter()
-            .flat_map(|page| &page.paragraphs)
-            .filter(|paragraph| paragraph.status == ParagraphStatus::Translated)
+            .flatten()
+            .filter(|unit| unit.target.is_some())
             .count();
         let report = DualTranslateReport {
             pages: reports,
@@ -6060,14 +6056,13 @@ fn translate_dual_core(
         let mut check_iter = 0usize;
         for (index, page) in ir.pages.iter().enumerate() {
             let clone_page_number = (2 * (index + 1) + 2 * accumulated) as u32;
-            let pt = 1_000_000.0;
-            for (paragraph_position, paragraph) in page.paragraphs.iter().enumerate() {
+            for (paragraph_position, unit) in units_by_page[index].iter().enumerate() {
                 let verbatim = verbatim_flags
                     .get(index)
                     .and_then(|flags| flags.get(paragraph_position).copied())
                     .unwrap_or(false);
-                let status = match paragraph.status {
-                    ParagraphStatus::Translated => {
+                let status = match unit.status {
+                    UnitStatus::Translated | UnitStatus::Reviewed => {
                         // The checks vec advances over every paragraph that
                         // pushed a check — translated AND verbatim
                         // re-emitted — in the same order.
@@ -6078,8 +6073,7 @@ fn translate_dual_core(
                         }
                         "translated"
                     }
-                    ParagraphStatus::OverflowContinued => "overflow_continued",
-                    ParagraphStatus::Untranslated | ParagraphStatus::Pending => {
+                    UnitStatus::Pending | UnitStatus::Skipped | UnitStatus::Failed => {
                         if verbatim {
                             let check = checks.get_mut(check_iter);
                             check_iter += 1;
@@ -6090,25 +6084,21 @@ fn translate_dual_core(
                         "untranslated"
                     }
                 };
+                let region = [
+                    unit.constraints.rect.left,
+                    unit.constraints.rect.bottom,
+                    unit.constraints.rect.right,
+                    unit.constraints.rect.top,
+                ];
                 associations.push(AssociationRecord {
-                    paragraph: paragraph.id,
+                    paragraph: unit.id,
                     src_page: page.index,
-                    src_region: [
-                        paragraph.region.left as f64 / pt,
-                        paragraph.region.bottom as f64 / pt,
-                        paragraph.region.right as f64 / pt,
-                        paragraph.region.top as f64 / pt,
-                    ],
+                    src_region: region,
                     out_page: clone_page_number,
-                    out_region: [
-                        paragraph.region.left as f64 / pt,
-                        paragraph.region.bottom as f64 / pt,
-                        paragraph.region.right as f64 / pt,
-                        paragraph.region.top as f64 / pt,
-                    ],
+                    out_region: region,
                     status: status.to_string(),
-                    class: format!("{:?}", paragraph.class).to_lowercase(),
-                    scale: paragraph.fit.map(|fit| fit.scale).unwrap_or(0.0),
+                    class: unit_class_name(unit.kind),
+                    scale: 0.0,
                 });
             }
             accumulated += jobs_per_page.get(&page.index).copied().unwrap_or(0);
