@@ -1058,11 +1058,10 @@ use skrifa::{FontRef, GlyphId, MetadataProvider};
 use torcular_content::interp::page_rules;
 use torcular_content::{document_info, Interpreter};
 use torcular_docmodel::doc_ir::{
-    build_paragraphs, build_paragraphs_full, grid_from_rules_and_text, DocIr,
-    PageRules, ParagraphStatus, PerturbationProvider, SemClass, SourceLine, TableGrid,
-    TranslationProvider,
+    build_paragraphs_full, grid_from_rules_and_text, DocIr, ParagraphStatus, SemClass,
+    SourceLine, TableGrid,
 };
-use torcular_docmodel::{TransDoc, TransUnit, UnitKind, UnitStatus};
+use torcular_docmodel::{PerturbationProvider, TransDoc, TransUnit, UnitKind, UnitStatus};
 
 /// Greedy typesetting options (v1: no justification, no hyphenation).
 #[derive(Clone, Copy, Debug)]
@@ -1747,7 +1746,7 @@ pub fn typeset_paragraph(
 /// policy skips, formula-only paragraphs) re-emit their source lines
 /// verbatim — the clone must never lose content it carried.
 struct IdentityProvider;
-impl torcular_docmodel::doc_ir::TranslationProvider for IdentityProvider {
+impl torcular_docmodel::TranslationProvider for IdentityProvider {
     fn translate(&mut self, _paragraph_id: u32, text: &str) -> String {
         text.to_string()
     }
@@ -2395,7 +2394,7 @@ fn strip_style_tags(text: &str) -> String {
 }
 
 fn translate_protected(
-    provider: &mut dyn torcular_docmodel::doc_ir::TranslationProvider,
+    provider: &mut dyn torcular_docmodel::TranslationProvider,
     key: u32,
     text: &str,
     extra_spans: &[(u32, u32)],
@@ -2849,7 +2848,7 @@ fn text_matrix_part(hscale: f64, shear: f64, rotation_deg: i32) -> (f64, f64, f6
 
 fn line_anchored_output(
     font: &FontRef<'_>,
-    provider: &mut dyn torcular_docmodel::doc_ir::TranslationProvider,
+    provider: &mut dyn torcular_docmodel::TranslationProvider,
     paragraph_id: u32,
     lines: &[torcular_docmodel::doc_ir::SourceLine],
     word_slots: &[Vec<torcular_docmodel::translate::WordSlot>],
@@ -4491,14 +4490,14 @@ fn translate_dual_core(
     // Phase B: import explicit pairs (staged chain) or run the mock
     // provider.  The `Pages` stage stops before translation so its unit
     // inventory is source-only.
-    let mut provider: Box<dyn torcular_docmodel::doc_ir::TranslationProvider> =
+    let mut provider: Box<dyn torcular_docmodel::TranslationProvider> =
         if pairs.is_some() || stage == TranslateStage::Pages {
             Box::new(IdentityProvider)
         } else {
             match mock {
-                TranslateMock::Zh => Box::new(torcular_docmodel::doc_ir::MockZhProvider::default()),
+                TranslateMock::Zh => Box::new(torcular_docmodel::MockZhProvider::default()),
                 TranslateMock::Perturb => Box::new(PerturbationProvider::new(seed, 15, 60)),
-                TranslateMock::Shift => Box::new(torcular_docmodel::doc_ir::ShiftMockProvider::default()),
+                TranslateMock::Shift => Box::new(torcular_docmodel::ShiftMockProvider::default()),
                 TranslateMock::Llm => {
                     let lang_out =
                         std::env::var("TARGET_LANG").unwrap_or_else(|_| "Chinese".to_string());
@@ -6137,7 +6136,7 @@ fn translate_dual_core(
         let mut title_key: u32 = 0xE000_0000;
         fn add_outline_items(
             document: &mut torcular_syntax::lopdf::Document,
-            provider: &mut dyn torcular_docmodel::doc_ir::TranslationProvider,
+            provider: &mut dyn torcular_docmodel::TranslationProvider,
             items: &[torcular_content::OutlineItem],
             clone_ids: &[ObjectId],
             parent: Option<u32>,

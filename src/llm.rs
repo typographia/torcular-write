@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 
-use torcular_docmodel::doc_ir::TranslationProvider;
+use torcular_docmodel::TranslationProvider;
 
 /// System prompt for the translation task.  The structured tags the
 /// writer produces (`<style>`, `<code>`) and the protected tokens
