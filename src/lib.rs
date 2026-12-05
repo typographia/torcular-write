@@ -3350,7 +3350,7 @@ mod tests {
     }
 
     fn bundled_fallback_font() -> &'static [u8] {
-        include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf")
+        include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf")
     }
 
     #[test]
@@ -3711,7 +3711,7 @@ mod tests {
     }
 
     fn liga_font() -> &'static [u8] {
-        include_bytes!("../../torcular-content/data/fonts/test/noto-serif-fi-liga-subset.otf")
+        include_bytes!("../tests/assets/fonts/noto-serif-fi-liga-subset.otf")
     }
 
     /// The appended overlay stream: everything after the last `Tm`.
@@ -3867,7 +3867,7 @@ mod tests {
         // The Arabic fixture has joined glyphs, but the run is right-to-left:
         // the guard declines and the bytes equal the unshaped writer's.
         let arabic =
-            include_bytes!("../../torcular-content/data/fonts/test/noto-arabic-subset.ttf");
+            include_bytes!("../tests/assets/fonts/noto-arabic-subset.ttf");
         let shaped = overlay_with_font_data("السلام", true, arabic);
         let unshaped = overlay_with_font_data("السلام", false, arabic);
         assert_eq!(shaped, unshaped, "guarded run must keep the unshaped bytes");

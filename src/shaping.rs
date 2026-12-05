@@ -271,13 +271,13 @@ mod tests {
     use super::*;
 
     fn liberation_sans() -> &'static [u8] {
-        include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf")
+        include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf")
     }
 
     /// Noto Sans Arabic, subset to the letters of "السلام" with GSUB intact so
     /// the joining forms survive (rebuild recipe in the fixture README).
     fn arabic() -> &'static [u8] {
-        include_bytes!("../../torcular-content/data/fonts/test/noto-arabic-subset.ttf")
+        include_bytes!("../tests/assets/fonts/noto-arabic-subset.ttf")
     }
 
     #[test]
@@ -340,7 +340,7 @@ mod tests {
     /// recipe in the fixture README).  A ligature run must not be written as
     /// one adjustment per character.
     fn noto_fi_liga() -> &'static [u8] {
-        include_bytes!("../../torcular-content/data/fonts/test/noto-serif-fi-liga-subset.otf")
+        include_bytes!("../tests/assets/fonts/noto-serif-fi-liga-subset.otf")
     }
 
     #[test]

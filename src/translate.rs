@@ -1178,11 +1178,11 @@ pub fn detect_script(text: &str) -> TargetScript {
 /// Latin text; CJK target text falls back to the main face (the companions
 /// do not map it).
 const COMPANION_SANS: &[u8] =
-    include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+    include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
 const COMPANION_SERIF: &[u8] =
-    include_bytes!("../../torcular-content/data/fonts/LiberationSerif-Regular.ttf");
+    include_bytes!("../tests/assets/fonts/LiberationSerif-Regular.ttf");
 const COMPANION_MONO: &[u8] =
-    include_bytes!("../../torcular-content/data/fonts/LiberationMono-Regular.ttf");
+    include_bytes!("../tests/assets/fonts/LiberationMono-Regular.ttf");
 
 struct CompanionFace {
     font_id: ObjectId,
@@ -6718,7 +6718,7 @@ mod tests {
     #[test]
     fn typesetting_scales_down_and_clips_overflow() {
         let font_data =
-            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let font = FontRef::new(font_data).expect("font");
         let options = TypesetOptions::default();
 
@@ -6742,7 +6742,7 @@ mod tests {
     #[test]
     fn wrap_breaks_cjk_per_character() {
         let font_data =
-            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let font = FontRef::new(font_data).expect("font");
         let mut widths = WidthCache::new(&font);
         // 5 CJK chars at 10 pt in a 25 pt-wide region: at most 2 per line
@@ -6766,7 +6766,7 @@ mod tests {
     #[test]
     fn bookmarks_migrate_to_the_translated_clone_pages() {
         let font_data =
-            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let mut document = Document::new();
         let font_id = document.add_object(Object::Dictionary(dictionary! {
             "Type" => Object::Name("Font".into()),
@@ -6872,7 +6872,7 @@ mod tests {
     #[test]
     fn wrap_respects_kinsoku_for_cjk_text() {
         let font_data =
-            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let font = FontRef::new(font_data).expect("font");
         let mut widths = WidthCache::new(&font);
         // Narrow region forces several breaks; no line may begin with a
@@ -6895,7 +6895,7 @@ mod tests {
     #[test]
     fn verify_gate_passes_on_good_output_and_fails_on_tampered() {
         let font_data =
-            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         // Reuse the canonical one-page fixture by building it here.
         let mut document = Document::new();
         let font_ref = document.add_object(Object::Dictionary(dictionary! {
@@ -6989,7 +6989,7 @@ mod tests {
     #[test]
     fn inline_style_spans_keep_italic_within_a_translated_line() {
         let font_data =
-            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let mut document = Document::new();
         let regular = document.add_object(Object::Dictionary(dictionary! {
             "Type" => Object::Name("Font".into()),
@@ -7066,7 +7066,7 @@ mod tests {
         use torcular_layout::doc_ir::SourceRun;
         use torcular_layout::SourceLine;
         let font_data =
-            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let font = FontRef::new(font_data).expect("font");
         let slot = |text: &str, y: f64| SourceLine {
             text: text.to_string(),
@@ -7114,7 +7114,7 @@ mod tests {
     #[test]
     fn cell_grid_splits_a_table_into_cell_paragraphs() {
         let font_data =
-            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let mut document = Document::new();
         let font_ref = document.add_object(Object::Dictionary(dictionary! {
             "Type" => Object::Name("Font".into()),
@@ -7254,7 +7254,7 @@ mod tests {
     #[test]
     fn italic_source_line_gets_synthetic_oblique_shear() {
         let font_data =
-            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let build = |base_font: &str| {
             let mut document = Document::new();
             let font_ref = document.add_object(Object::Dictionary(dictionary! {
@@ -7326,7 +7326,7 @@ mod tests {
     #[test]
     fn association_file_embeds_and_drives_mono_conversion() {
         let font_data =
-            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let mut document = Document::new();
         let font_ref = document.add_object(Object::Dictionary(dictionary! {
             "Type" => Object::Name("Font".into()),
@@ -7410,7 +7410,7 @@ mod tests {
     #[test]
     fn dual_to_mono_drops_dangling_structure_tree() {
         let font_data =
-            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let mut document = Document::new();
         let font_ref = document.add_object(Object::Dictionary(dictionary! {
             "Type" => Object::Name("Font".into()),
@@ -7521,7 +7521,7 @@ mod tests {
         let input = PdfFile::from_bytes(bytes);
 
         let font_data =
-            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let options = TypesetOptions { line_skip: 1.5, scale_floor: 1.0, usable_height: 0.1, ..Default::default() };
         let (output, report) = translate_dual(&input, font_data, &options, 11, TranslateMock::Perturb).expect("dual");
         let _ = std::fs::write("/tmp/dual_overflow.pdf", &output);
@@ -7600,7 +7600,7 @@ mod tests {
         let input = PdfFile::from_bytes(bytes);
 
         let font_data =
-            include_bytes!("../../torcular-content/data/fonts/LiberationSans-Regular.ttf");
+            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let (output, report) =
             translate_dual(&input, font_data, &TypesetOptions::default(), 7, TranslateMock::Perturb)
                 .expect("dual translate");
@@ -8237,7 +8237,7 @@ mod pdf_native_tests {
         // companion's encodable check passes for Russian text, so the
         // serif companion face is used (not the CJK main font).
         let font_data =
-            include_bytes!("../../torcular-content/data/fonts/LiberationSerif-Regular.ttf");
+            include_bytes!("../tests/assets/fonts/LiberationSerif-Regular.ttf");
         let font = FontRef::new(font_data).expect("font");
         for ch in "РусскийтекстЁё".chars() {
             assert!(
@@ -8254,7 +8254,7 @@ mod pdf_native_tests {
         // Liberation companions do NOT carry CJK: kana and hangul fail
         // the encodable check and the main --font face handles them.
         let font_data =
-            include_bytes!("../../torcular-content/data/fonts/LiberationSerif-Regular.ttf");
+            include_bytes!("../tests/assets/fonts/LiberationSerif-Regular.ttf");
         let font = FontRef::new(font_data).expect("font");
         for ch in "あいうえおアイウエオ".chars() {
             assert!(

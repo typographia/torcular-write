@@ -3563,7 +3563,7 @@ mod tests {
     /// A 2-glyph CJK face (U+65E5, U+672C) from the renderer's test fixtures;
     /// using it keeps the unit test independent of installed system fonts.
     const TEST_CJK_FONT: &[u8] =
-        include_bytes!("../../torcular-content/data/fonts/test/droid-fallback-subset.ttf");
+        include_bytes!("../tests/assets/fonts/droid-fallback-subset.ttf");
 
     fn free_text_dict(contents: &str) -> Dictionary {
         dictionary! {
@@ -3710,7 +3710,7 @@ mod tests {
             }],
             &FontSearch::default(),
             Some(include_bytes!(
-                "../../torcular-content/data/fonts/LiberationSans-Regular.ttf"
+                "../tests/assets/fonts/LiberationSans-Regular.ttf"
             )),
         )
         .unwrap();
@@ -3792,7 +3792,7 @@ mod tests {
 #[cfg(test)]
 mod widget_tests {
     const TEST_CJK_FONT: &[u8] =
-        include_bytes!("../../torcular-content/data/fonts/test/droid-fallback-subset.ttf");
+        include_bytes!("../tests/assets/fonts/droid-fallback-subset.ttf");
     use super::*;
 
     fn literal(text: &str) -> Object {

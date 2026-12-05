@@ -2872,7 +2872,7 @@ mod tests {
     #[cfg(feature = "image-bmp")]
     #[test]
     fn inline_bmp_becomes_a_flate_image_xobject() {
-        let data = include_bytes!("../../torcular-content/tests/fixtures/xfa_image/rgb24.bmp");
+        let data = include_bytes!("../tests/assets/xfa_image/rgb24.bmp");
         let input = build(&png_template("image/bmp", &base64(data)), 1, 0);
         let (output, report) = write(&input, XfaWriteOptions::default());
         assert!(
@@ -2902,7 +2902,7 @@ mod tests {
     #[cfg(feature = "image-gif")]
     #[test]
     fn inline_gif_moves_transparency_into_an_smask() {
-        let data = include_bytes!("../../torcular-content/tests/fixtures/xfa_image/rgb.gif");
+        let data = include_bytes!("../tests/assets/xfa_image/rgb.gif");
         let input = build(&png_template("image/gif", &base64(data)), 1, 0);
         let (output, report) = write(&input, XfaWriteOptions::default());
         assert!(
@@ -2927,7 +2927,7 @@ mod tests {
     #[cfg(feature = "image-tiff")]
     #[test]
     fn inline_palette_tiff_expands_to_rgb() {
-        let data = include_bytes!("../../torcular-content/tests/fixtures/xfa_image/palette.tif");
+        let data = include_bytes!("../tests/assets/xfa_image/palette.tif");
         let input = build(&png_template("image/tiff", &base64(data)), 1, 0);
         let (output, report) = write(&input, XfaWriteOptions::default());
         assert!(
