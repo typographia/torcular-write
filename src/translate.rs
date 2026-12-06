@@ -7385,6 +7385,84 @@ mod tests {
         let _ = placed;
     }
 
+    /// The staged inventory must show synthesized OCR paragraphs in the
+    /// analysis's reading order.
+    #[test]
+    fn staged_ocr_regions_inventory_in_analysis_order() {
+        use torcular_docmodel::{AnalyzedLine, AnalyzedPage, AnalyzedRegion, LayoutAnalysis};
+
+        let font_data =
+            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let mut document = Document::new();
+        let content = b"0 0 1 rg 40 480 480 200 re f";
+        let content_id = document.add_object(Stream::new(Dictionary::new(), content.to_vec()));
+        let page_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Page".into()),
+            "MediaBox" => Object::Array(vec![Object::Integer(0), Object::Integer(0), Object::Integer(612), Object::Integer(792)]),
+            "Contents" => Object::Reference(content_id),
+        }));
+        let kids_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Pages".into()),
+            "Kids" => Object::Array(vec![Object::Reference(page_id)]),
+            "Count" => Object::Integer(1),
+        }));
+        let catalog_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Catalog".into()),
+            "Pages" => Object::Reference(kids_id),
+        }));
+        document.trailer.set("Root", catalog_id);
+        if let Ok(dict) = document.get_dictionary_mut(page_id) {
+            dict.set("Parent", Object::Reference(kids_id));
+        }
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("save");
+        let input = PdfFile::from_bytes(bytes);
+
+        let region = |text: &str, bbox: [f64; 4], order: u32| AnalyzedRegion {
+            label: "text".into(),
+            bbox,
+            order: Some(order),
+            confidence: None,
+            lines: vec![AnalyzedLine {
+                bbox,
+                text: text.into(),
+            }],
+        };
+        let analysis = LayoutAnalysis {
+            producer: Some("ppocr".into()),
+            pages: vec![AnalyzedPage {
+                page: Some(1),
+                regions: vec![
+                    region("Top block", [72.0, 620.0, 480.0, 660.0], 1),
+                    region("Bottom block", [72.0, 500.0, 480.0, 540.0], 0),
+                ],
+                tables: Vec::new(),
+            }],
+        };
+        let (_, report) = translate_dual_staged_with_analysis(
+            &input,
+            font_data,
+            &TypesetOptions::default(),
+            TranslateStage::Pages,
+            None,
+            Some(&analysis),
+        )
+        .expect("staged ocr");
+        let units = report.units.expect("units");
+        assert_eq!(units.len(), 1);
+        let sources: Vec<&str> = units[0]
+            .units
+            .iter()
+            .map(|unit| unit.source.as_str())
+            .collect();
+        assert_eq!(
+            sources,
+            vec!["Bottom block", "Top block"],
+            "reading order comes from the analysis"
+        );
+        assert!(units[0].units.iter().all(|unit| unit.class == "body"));
+    }
+
     /// A scanned page (no extractable text) becomes translatable when the
     /// analysis carries OCR lines for its regions.
     #[test]
