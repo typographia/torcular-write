@@ -7385,6 +7385,109 @@ mod tests {
         let _ = placed;
     }
 
+    /// A scanned page (no extractable text) becomes translatable when the
+    /// analysis carries OCR lines for its regions.
+    #[test]
+    fn ocr_analysis_translates_a_textless_page() {
+        use torcular_docmodel::{AnalyzedLine, AnalyzedPage, AnalyzedRegion, LayoutAnalysis};
+
+        let font_data =
+            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let mut document = Document::new();
+        let content = b"0 0 1 rg 40 560 480 120 re f";
+        let content_id = document.add_object(Stream::new(Dictionary::new(), content.to_vec()));
+        let page_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Page".into()),
+            "MediaBox" => Object::Array(vec![Object::Integer(0), Object::Integer(0), Object::Integer(612), Object::Integer(792)]),
+            "Contents" => Object::Reference(content_id),
+        }));
+        let kids_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Pages".into()),
+            "Kids" => Object::Array(vec![Object::Reference(page_id)]),
+            "Count" => Object::Integer(1),
+        }));
+        let catalog_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Catalog".into()),
+            "Pages" => Object::Reference(kids_id),
+        }));
+        document.trailer.set("Root", catalog_id);
+        if let Ok(dict) = document.get_dictionary_mut(page_id) {
+            dict.set("Parent", Object::Reference(kids_id));
+        }
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("save");
+        let input = PdfFile::from_bytes(bytes);
+
+        let analysis = LayoutAnalysis {
+            producer: Some("ppocr".into()),
+            pages: vec![AnalyzedPage {
+                page: Some(1),
+                regions: vec![AnalyzedRegion {
+                    label: "text".into(),
+                    bbox: [72.0, 600.0, 480.0, 660.0],
+                    order: Some(0),
+                    confidence: Some(0.9),
+                    lines: vec![
+                        AnalyzedLine {
+                            bbox: [72.0, 628.0, 480.0, 648.0],
+                            text: "Hello OCR world".into(),
+                        },
+                        AnalyzedLine {
+                            bbox: [72.0, 600.0, 320.0, 620.0],
+                            text: "second line".into(),
+                        },
+                    ],
+                }],
+                tables: Vec::new(),
+            }],
+        };
+        let options = TypesetOptions::default();
+        let (output, report) = translate_dual_with_layout(
+            &input,
+            font_data,
+            None,
+            None,
+            Some(&analysis),
+            &options,
+            7,
+            TranslateMock::Shift,
+        )
+        .expect("ocr dual");
+        assert!(report.translated >= 1, "OCR lines must be translated");
+        assert!(
+            report
+                .warnings
+                .iter()
+                .all(|warning| !warning.starts_with("scanned document")),
+            "the OCR-filled page is no longer textless: {:?}",
+            report.warnings
+        );
+        assert!(
+            verify_dual(&output, &report).expect("verify runs").passed,
+            "OCR output must verify"
+        );
+
+        let out_document = Document::load_mem(&output).expect("parse");
+        let clone_id = out_document.page_iter().nth(1).expect("clone page");
+        let clone_text = {
+            let mut interpreter = torcular_content::Interpreter::for_page(
+                &out_document,
+                clone_id,
+                1,
+                Default::default(),
+            );
+            interpreter.run_page(&out_document, clone_id).expect("run");
+            interpreter
+                .finish()
+                .blocks
+                .iter()
+                .flat_map(|block| block.lines.iter().map(|line| line.text.clone()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(clone_text.contains("Ifmmp"), "shifted OCR text: {clone_text:?}");
+    }
+
     /// The heuristic analyzer alone (no --cell-grid, no --analysis) must
     /// find the vector-rule table and drive the pipeline end to end.
     #[test]
