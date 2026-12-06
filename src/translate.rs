@@ -3977,6 +3977,10 @@ pub struct DualTranslateReport {
     /// cross_page tracker).
     #[serde(default)]
     pub cross_page_units: usize,
+    /// Table grids derived by the analysis seam (heuristic rules or an
+    /// external detector) rather than supplied explicitly.
+    #[serde(default)]
+    pub auto_grids: usize,
     /// Cloned translation pages carry no tags: `clone_page_without_text`
     /// deliberately drops `/StructParents`, and the mono conversion removes
     /// the source pages that owned the structure tree.  Reported explicitly
@@ -4348,6 +4352,7 @@ fn translate_dual_core(
     let mut page_meta: Vec<(ObjectId, [f64; 4])> = Vec::new();
     // The Trans layer owns the grids from here on.
     let mut page_grid_sets: Vec<Vec<TableGrid>> = Vec::new();
+    let mut auto_grids = 0usize;
     for page in &info.pages {
         let mut interpreter = Interpreter::for_page(
             &document,
@@ -4398,7 +4403,9 @@ fn translate_dual_core(
         // Priority: explicit grid (SLANet), then analyzed tables (external or
         // heuristic rules).
         let combined_grids: Vec<TableGrid> = if page_grids.is_empty() {
-            analyzed.table_grids()
+            let grids = analyzed.table_grids();
+            auto_grids += grids.len();
+            grids
         } else {
             page_grids.to_vec()
         };
@@ -4590,6 +4597,7 @@ fn translate_dual_core(
             checks: Vec::new(),
             warnings: precheck_warnings,
             cross_page_units,
+            auto_grids,
             translation_pages_tagged: false,
             stage: Some(stage.name().to_string()),
             units: Some(units),
@@ -5140,6 +5148,7 @@ fn translate_dual_core(
             checks: Vec::new(),
             warnings: precheck_warnings,
             cross_page_units,
+            auto_grids,
             translation_pages_tagged: false,
             stage: Some(stage.name().to_string()),
             units: None,
@@ -5236,6 +5245,7 @@ fn translate_dual_core(
     let mut report = DualTranslateReport {
         warnings: precheck_warnings,
         cross_page_units,
+        auto_grids,
         translation_pages_tagged: false,
         ..DualTranslateReport::default()
     };
@@ -7347,6 +7357,84 @@ mod tests {
         assert!(clone_text.contains("Pvst"), "second cell line: {clone_text:?}");
         assert!(clone_text.contains("Tdpsf"), "right cell text: {clone_text:?}");
         let _ = placed;
+    }
+
+    /// The heuristic analyzer alone (no --cell-grid, no --analysis) must
+    /// find the vector-rule table and drive the pipeline end to end.
+    #[test]
+    fn heuristic_rule_grid_runs_without_external_input() {
+        let font_data =
+            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let mut document = Document::new();
+        let font_ref = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Font".into()),
+            "Subtype" => Object::Name("Type1".into()),
+            "BaseFont" => Object::Name("Helvetica".into()),
+            "Encoding" => Object::Name("WinAnsiEncoding".into()),
+        }));
+        let content = b"BT /F1 12 Tf 78 505 Td (Model) Tj ET\n\
+                        BT /F1 12 Tf 430 505 Td (Scorecard) Tj ET\n\
+                        BT /F1 12 Tf 78 485 Td (Ours) Tj ET\n\
+                        BT /F1 12 Tf 430 485 Td (Ninetyfive) Tj ET\n\
+                        0.5 w 80 483 m 80 516 l 300 483 m 300 516 l 458 483 m 458 516 l S\n\
+                        0.5 w 80 484 m 480 484 l 80 496 m 480 496 l 80 508 m 480 508 l S";
+        let content_id = document.add_object(Stream::new(Dictionary::new(), content.to_vec()));
+        let page_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Page".into()),
+            "MediaBox" => Object::Array(vec![Object::Integer(0), Object::Integer(0), Object::Integer(612), Object::Integer(792)]),
+            "Resources" => Object::Dictionary(dictionary! { "Font" => Object::Dictionary(dictionary! { "F1" => Object::Reference(font_ref) }) }),
+            "Contents" => Object::Reference(content_id),
+        }));
+        let kids_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Pages".into()),
+            "Kids" => Object::Array(vec![Object::Reference(page_id)]),
+            "Count" => Object::Integer(1),
+        }));
+        let catalog_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Catalog".into()),
+            "Pages" => Object::Reference(kids_id),
+        }));
+        document.trailer.set("Root", catalog_id);
+        if let Ok(dict) = document.get_dictionary_mut(page_id) {
+            dict.set("Parent", Object::Reference(kids_id));
+        }
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("save");
+        let input = PdfFile::from_bytes(bytes);
+
+        let options = TypesetOptions::default();
+        let (output, report) =
+            translate_dual(&input, font_data, &options, 7, TranslateMock::Shift)
+                .expect("heuristic dual");
+        assert!(
+            verify_dual(&output, &report).expect("verify runs").passed,
+            "heuristic rule-grid output must verify"
+        );
+        assert!(
+            report.auto_grids >= 1,
+            "the heuristic analyzer must detect the vector-rule table"
+        );
+
+        let out_document = Document::load_mem(&output).expect("parse");
+        let clone_id = out_document.page_iter().nth(1).expect("clone page");
+        let clone_text = {
+            let mut interpreter = torcular_content::Interpreter::for_page(
+                &out_document,
+                clone_id,
+                1,
+                Default::default(),
+            );
+            interpreter.run_page(&out_document, clone_id).expect("run");
+            interpreter
+                .finish()
+                .blocks
+                .iter()
+                .flat_map(|block| block.lines.iter().map(|line| line.text.clone()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(clone_text.contains("Npefm"), "shifted left cell: {clone_text:?}");
+        assert!(clone_text.contains("Pvst"), "shifted second left cell: {clone_text:?}");
     }
 
     /// The table fixture again, but the cells come from an external layout
