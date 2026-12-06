@@ -4079,12 +4079,33 @@ pub fn translate_dual_staged(
     stage: TranslateStage,
     pairs: Option<&[torcular_docmodel::TargetPair]>,
 ) -> Result<(Vec<u8>, DualTranslateReport), WriteError> {
+    translate_dual_staged_with_analysis(
+        input,
+        font_data,
+        options,
+        stage,
+        pairs,
+        None,
+    )
+}
+
+/// The staged chain with an optional external layout analysis: the pages
+/// and pairs stages then inventory units with the detector's labels, order
+/// and table cells.
+pub fn translate_dual_staged_with_analysis(
+    input: &PdfFile,
+    font_data: &[u8],
+    options: &TypesetOptions,
+    stage: TranslateStage,
+    pairs: Option<&[torcular_docmodel::TargetPair]>,
+    analysis: Option<&torcular_docmodel::LayoutAnalysis>,
+) -> Result<(Vec<u8>, DualTranslateReport), WriteError> {
     translate_dual_core(
         input,
         font_data,
         None,
         None,
-        None,
+        analysis,
         options,
         1,
         TranslateMock::Zh,
@@ -4390,6 +4411,11 @@ fn translate_dual_core(
         let analyzed = match analysis.and_then(|analysis| analysis.page(page.index)) {
             Some(external) => {
                 let mut combined = external.clone();
+                // A detector may only supply tables (or only regions): fill
+                // whichever half is missing from the heuristic reading.
+                if combined.regions.is_empty() {
+                    combined.regions = heuristic.regions;
+                }
                 if combined.tables.is_empty() {
                     combined.tables = heuristic.tables;
                 }
