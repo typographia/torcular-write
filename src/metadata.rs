@@ -135,7 +135,7 @@ fn info_dictionary_mut(document: &mut Document) -> &mut Dictionary {
 
 /// Encodes a PDF text string: ASCII stays a literal, everything else is
 /// UTF-16BE with a BOM in hexadecimal form.
-fn text_object(value: &str) -> Object {
+pub(crate) fn text_object(value: &str) -> Object {
     if value.is_ascii() {
         Object::String(
             PdfString::new(value.as_bytes().to_vec()),
