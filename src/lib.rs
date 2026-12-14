@@ -7,6 +7,7 @@
 pub mod docmodel_overlay;
 pub mod annotation;
 pub mod llm;
+pub mod pages;
 pub mod shaping;
 mod select;
 pub mod translate;
