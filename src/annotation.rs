@@ -8,6 +8,7 @@
 
 use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, MetadataProvider};
+use torcular_content::appearance::{escape_literal, wrap_text, wrap_text_measured};
 use torcular_content::interp::generate_text_field_appearance;
 use torcular_content::metadata::decode_pdf_string;
 use torcular_content::{Font, FontSearch};
@@ -373,44 +374,6 @@ fn generate_free_text_appearance_with_face(
     Ok(content.into_bytes())
 }
 
-/// Greedy wrap for measured text: split on spaces, and break a word that alone
-/// exceeds the line at character boundaries (CJK has no spaces to break at).
-fn wrap_text_measured(text: &str, fits: &mut impl FnMut(&str) -> bool) -> Vec<String> {
-    let mut lines = Vec::new();
-    for paragraph in text.split('\n') {
-        let mut current = String::new();
-        for word in paragraph.split(' ') {
-            let candidate = if current.is_empty() {
-                word.to_string()
-            } else {
-                format!("{current} {word}")
-            };
-            if fits(&candidate) || current.is_empty() && fits(word) {
-                current = candidate;
-                continue;
-            }
-            if !current.is_empty() {
-                lines.push(std::mem::take(&mut current));
-                if fits(word) {
-                    current = word.to_string();
-                    continue;
-                }
-            }
-            for ch in word.chars() {
-                let candidate = format!("{current}{ch}");
-                if current.is_empty() || fits(&candidate) {
-                    current.push(ch);
-                } else {
-                    lines.push(std::mem::take(&mut current));
-                    current.push(ch);
-                }
-            }
-        }
-        lines.push(current);
-    }
-    lines
-}
-
 /// Background and border of an appearance stream, shared by both text paths.
 fn appearance_background(spec: &FreeTextAnnotation, width: f32, height: f32) -> String {
     let mut content = String::new();
@@ -435,29 +398,6 @@ fn appearance_background(spec: &FreeTextAnnotation, width: f32, height: f32) -> 
         ));
     }
     content
-}
-
-/// Greedy word wrap driven by a caller-supplied width predicate.
-fn wrap_text(text: &str, fits: &mut impl FnMut(&str) -> bool) -> Vec<String> {
-    let mut lines = Vec::new();
-    for paragraph in text.split('\n') {
-        let mut current = String::new();
-        for word in paragraph.split(' ') {
-            let candidate = if current.is_empty() {
-                word.to_string()
-            } else {
-                format!("{current} {word}")
-            };
-            if fits(&candidate) || current.is_empty() {
-                current = candidate;
-            } else {
-                lines.push(std::mem::take(&mut current));
-                current = word.to_string();
-            }
-        }
-        lines.push(current);
-    }
-    lines
 }
 
 /// One Ink annotation to create.  Stroke points are in page-space points;
@@ -978,12 +918,6 @@ pub fn create_stamp_annotation(
     })
 }
 
-fn escape_literal(text: &str) -> String {
-    text.replace('\\', "\\\\")
-        .replace('(', "\\(")
-        .replace(')', "\\)")
-}
-
 /// Regenerates /AP appearances for widgets that carry a rich-text /RV value.
 ///
 /// Acrobat writes /RV for styled text fields and regenerates the appearance
@@ -1125,7 +1059,7 @@ fn rich_text_resources(document: &mut Document) -> Dictionary {
     resources.set("Font", Object::Dictionary(fonts));
     resources
 }
-fn page_object_id(document: &Document, page: u32) -> Result<ObjectId, String> {
+pub(crate) fn page_object_id(document: &Document, page: u32) -> Result<ObjectId, String> {
     let info =
         torcular_content::document_info(document).map_err(|error| format!("page tree: {error}"))?;
     info.pages
@@ -1135,7 +1069,7 @@ fn page_object_id(document: &Document, page: u32) -> Result<ObjectId, String> {
         .ok_or_else(|| format!("page {page} not found (1..={})", info.pages.len()))
 }
 
-fn attach_to_page(
+pub(crate) fn attach_to_page(
     document: &mut Document,
     page_id: ObjectId,
     annot_id: ObjectId,

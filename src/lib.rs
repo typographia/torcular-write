@@ -6,6 +6,7 @@
 #[cfg(feature = "docmodel")]
 pub mod docmodel_overlay;
 pub mod annotation;
+pub mod annot_model;
 pub mod llm;
 pub mod pages;
 pub mod shaping;
