@@ -1115,6 +1115,8 @@ pub(crate) fn attach_to_page(
 /// Applies an arbitrary document edit and writes the result through the same
 /// save path as the FreeText writer (incremental mode preserves the prefix
 /// and refuses signature-bearing inputs).
+// TODO(A3): route through EditTransaction.  The closure mutates the graph
+// directly, so it cannot be expressed as Edit values yet.
 pub fn write_with_edit(
     input: &PdfFile,
     incremental: bool,
@@ -1142,11 +1144,18 @@ pub fn write_with_annotations(
     let mut document = input
         .document()
         .map_err(|error| WriteError::Parse(error.to_string()))?;
-    let original = incremental.then(|| document.clone());
+    let base = incremental.then(|| document.clone());
     for spec in specs {
         create_free_text_annotation(&mut document, spec).map_err(crate::WriteError::Edit)?;
     }
-    crate::save_edited(input, original, document)
+    let mode = if incremental {
+        crate::edit::SaveMode::Incremental
+    } else {
+        crate::edit::SaveMode::Full
+    };
+    let transaction =
+        crate::edit::EditTransaction::from_file_with_base(&mut document, input, base);
+    transaction.save(mode).map_err(crate::WriteError::from)
 }
 
 /// Where an annotation dictionary lives.
@@ -2833,6 +2842,8 @@ pub fn update_widget_values(
 
 /// Applies choice/button edits and serialises the result with the same
 /// mode/signature rules as the other write paths.
+// TODO(A3): route through EditTransaction.  Widget values mutate the form
+// graph directly and the appearance generator is still its own pipeline.
 pub fn write_with_widget_values(
     input: &PdfFile,
     edits: &[WidgetValueEdit],
@@ -3125,6 +3136,35 @@ mod tests {
             rect: [72.0, 600.0, 300.0, 660.0],
             text: "translated text".to_string(),
             ..FreeTextAnnotation::default()
+        }
+    }
+
+    /// The pre-A3 implementation, kept for one commit to prove byte identity.
+    fn legacy_write_with_annotations(
+        input: &PdfFile,
+        specs: &[FreeTextAnnotation],
+        incremental: bool,
+    ) -> Result<Vec<u8>, crate::WriteError> {
+        if input.version.is_none() {
+            return Err(WriteError::NotPdf);
+        }
+        let mut document = input
+            .document()
+            .map_err(|error| WriteError::Parse(error.to_string()))?;
+        let original = incremental.then(|| document.clone());
+        for spec in specs {
+            create_free_text_annotation(&mut document, spec).map_err(crate::WriteError::Edit)?;
+        }
+        crate::save_edited(input, original, document)
+    }
+
+    #[test]
+    fn transaction_output_matches_the_legacy_annotation_writer() {
+        let input = sample_pdf();
+        for incremental in [false, true] {
+            let legacy = legacy_write_with_annotations(&input, &[spec()], incremental).unwrap();
+            let migrated = write_with_annotations(&input, &[spec()], incremental).unwrap();
+            assert_eq!(legacy, migrated, "incremental = {incremental}");
         }
     }
 

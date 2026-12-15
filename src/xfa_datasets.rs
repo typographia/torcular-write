@@ -15,6 +15,8 @@ use crate::{save_edited, WriteError, WriteMode};
 /// `edits` are the rewritten subset chosen by the caller; unmatched paths are
 /// reported before this point and must not be passed in.  The document is
 /// unchanged when no edit matches.
+// TODO(A3): route through EditTransaction.  XFA packet edits live in an
+// external layout pass before the save.
 pub fn write_with_dataset_edits(
     input: &PdfFile,
     edits: &[DatasetEdit],

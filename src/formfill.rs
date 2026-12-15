@@ -44,6 +44,8 @@ pub struct CalculationReport {
 /// When the AcroForm sets `/NeedAppearances`, every widget is re-baked from
 /// the stored value first and the flag is cleared
 /// (`EPDF_FORM_REPAIR_BAKE_APPEARANCES`, fpdfsdk/epdf_form.cpp:2090-2158).
+// TODO(A3): route through EditTransaction.  The form filler owns its field
+// walk, appearance baking and widget object creation.
 pub fn write_with_filled_form(
     input: &PdfFile,
     assignments: &[FieldValue],

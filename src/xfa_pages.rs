@@ -90,6 +90,8 @@ pub struct XfaWriteReport {
 
 /// Replays a dynamic-XFA template as a real N-page PDF, resolving outside
 /// image sources through the default [InlineImageProvider].
+// TODO(A3): route through EditTransaction.  XFA replay rebuilds the page tree
+// and embeds fonts/images in its own pipeline.
 pub fn write_xfa_pages(
     input: &PdfFile,
     search: &FontSearch,
@@ -100,6 +102,7 @@ pub fn write_xfa_pages(
 
 /// Replays a dynamic-XFA template as a real N-page PDF, asking `provider` for
 /// any image source the layout could not decode itself (href/usehref today).
+// TODO(A3): route through EditTransaction (see write_xfa_pages).
 pub fn write_xfa_pages_with_provider(
     input: &PdfFile,
     search: &FontSearch,

@@ -94,7 +94,7 @@ pub fn set_document_info(
     Ok(())
 }
 
-fn info_dictionary_mut(document: &mut Document) -> &mut Dictionary {
+pub(crate) fn info_dictionary_mut(document: &mut Document) -> &mut Dictionary {
     enum Slot {
         Reference(torcular_syntax::ObjectId),
         Inline,
@@ -297,7 +297,7 @@ fn iso_date(value: &str) -> String {
 }
 
 /// Runs `edit` against the parsed object graph and saves through the shared
-/// writer path (full rewrite, no incremental update).
+/// edit transaction (full rewrite, no incremental update).
 pub fn write_with_metadata(
     input: &PdfFile,
     edit: impl FnOnce(&mut Document) -> Result<(), WriteError>,
@@ -309,7 +309,10 @@ pub fn write_with_metadata(
         .document()
         .map_err(|error| WriteError::Parse(error.to_string()))?;
     edit(&mut document)?;
-    crate::save_edited(input, None, document)
+    let transaction = crate::edit::EditTransaction::from_file(&mut document, input);
+    transaction
+        .save(crate::edit::SaveMode::Full)
+        .map_err(WriteError::from)
 }
 
 /// Formats a PDF date: `D:YYYYMMDDHHmmSSZ` for UTC, `…±HH'mm'` otherwise.
@@ -501,6 +504,21 @@ mod tests {
     use torcular_syntax::lopdf::{dictionary, Document};
     use torcular_syntax::PdfFile;
 
+    /// The pre-A3 implementation, kept for one commit to prove byte identity.
+    fn legacy_write_with_metadata(
+        input: &PdfFile,
+        edit: impl FnOnce(&mut Document) -> Result<(), WriteError>,
+    ) -> Result<Vec<u8>, WriteError> {
+        if input.version.is_none() {
+            return Err(WriteError::NotPdf);
+        }
+        let mut document = input
+            .document()
+            .map_err(|error| WriteError::Parse(error.to_string()))?;
+        edit(&mut document)?;
+        crate::save_edited(input, None, document)
+    }
+
     fn empty_catalog(document: &mut Document) {
         let pages = document.add_object(dictionary! {
             "Type" => "Pages",
@@ -575,6 +593,26 @@ mod tests {
 
         // A write that does nothing must still be a readable file.
         assert!(document.catalog().is_ok());
+    }
+
+    #[test]
+    fn transaction_output_is_byte_identical_to_the_legacy_writer() {
+        let mut document = sample();
+        let file = saved(&mut document);
+        let edits = InfoEdits {
+            title: Some("Transaction title".to_string()),
+            author: Some("Author".to_string()),
+            ..InfoEdits::default()
+        };
+        let legacy = legacy_write_with_metadata(&file, |document| {
+            set_document_info(document, &edits)
+        })
+        .unwrap();
+        let migrated = write_with_metadata(&file, |document| {
+            set_document_info(document, &edits)
+        })
+        .unwrap();
+        assert_eq!(legacy, migrated);
     }
 
     #[test]

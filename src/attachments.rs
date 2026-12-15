@@ -20,6 +20,7 @@ use torcular_content::metadata::decode_pdf_string;
 use torcular_syntax::lopdf::{Dictionary, ObjectId, PdfString, Stream, StringFormat};
 use torcular_syntax::{Document, Object};
 
+use crate::edit::{Edit, EditTransaction};
 use crate::metadata::text_object;
 use crate::WriteError;
 
@@ -59,9 +60,15 @@ pub fn add_attachment(
     entries.retain(|(existing_key, value)| {
         existing_key != &key && entry_name(document, value, existing_key) != attachment.name
     });
-    let object = filespec_object(document, attachment, &key)?;
-    entries.push((key, object));
-    store_entries(document, &entries)
+    let (mut edits, filespec) = filespec_edits(document, attachment, &key)?;
+    entries.push((key, filespec));
+    edits.extend(name_tree_edits(document, &entries)?);
+
+    let mut transaction = EditTransaction::new(document);
+    for edit in edits {
+        transaction.apply(edit).map_err(WriteError::from)?;
+    }
+    transaction.finish().map_err(WriteError::from)
 }
 
 /// Removes every entry whose display name (or `/F`) equals `name`.  Returns
@@ -77,7 +84,12 @@ pub fn remove_attachment(document: &mut Document, name: &str) -> Result<bool, Wr
     if entries.len() == before {
         return Ok(false);
     }
-    store_entries(document, &entries)?;
+    let edits = name_tree_edits(document, &entries)?;
+    let mut transaction = EditTransaction::new(document);
+    for edit in edits {
+        transaction.apply(edit).map_err(WriteError::from)?;
+    }
+    transaction.finish().map_err(WriteError::from)?;
     Ok(true)
 }
 
@@ -97,11 +109,14 @@ pub fn list_attachments(document: &Document) -> Result<Vec<AttachmentSummary>, W
         .collect())
 }
 
-fn filespec_object(
+/// Builds the `/EmbeddedFile` stream and `/Filespec` dictionary as queued
+/// edits.  Ids are allocated in the same order the old direct writer used, so
+/// the saved object numbering is unchanged.
+fn filespec_edits(
     document: &mut Document,
     attachment: &Attachment,
     key: &[u8],
-) -> Result<Object, WriteError> {
+) -> Result<(Vec<Edit>, Object), WriteError> {
     let mut params = Dictionary::new();
     params.set("Size", Object::Integer(attachment.data.len() as i64));
     params.set(
@@ -126,7 +141,7 @@ fn filespec_object(
     }
     stream_dict.set("Filter", Object::Name("FlateDecode".into()));
     stream_dict.set("Params", Object::Dictionary(params.clone()));
-    let stream_id = document.add_object(Stream::new(stream_dict, compressed));
+    let stream_id = document.new_object_id();
 
     let mut ef = Dictionary::new();
     ef.set("F", Object::Reference(stream_id));
@@ -141,8 +156,19 @@ fn filespec_object(
     }
     spec.set("EF", Object::Dictionary(ef));
     spec.set("Params", Object::Dictionary(params));
+    let spec_id = document.new_object_id();
 
-    Ok(Object::Reference(document.add_object(spec)))
+    let edits = vec![
+        Edit::SetObject {
+            id: stream_id,
+            value: Object::Stream(Stream::new(stream_dict, compressed)),
+        },
+        Edit::SetObject {
+            id: spec_id,
+            value: Object::Dictionary(spec),
+        },
+    ];
+    Ok((edits, Object::Reference(spec_id)))
 }
 
 fn deflate(data: &[u8]) -> Result<Vec<u8>, WriteError> {
@@ -155,35 +181,107 @@ fn deflate(data: &[u8]) -> Result<Vec<u8>, WriteError> {
         .map_err(|error| edit(format!("attachment compression failed: {error}")))
 }
 
-fn store_entries(document: &mut Document, entries: &[(Vec<u8>, Object)]) -> Result<(), WriteError> {
-    let tree_id = build_name_tree(document, entries)?;
-    let names = ensure_names_dict_mut(document)?;
-    names.set("EmbeddedFiles", Object::Reference(tree_id));
-    Ok(())
-}
-
-fn build_name_tree(
+/// Queues the name-tree objects and the catalog link.  The tree ids are
+/// allocated before any `/Names` dictionary id, matching the old direct
+/// writer's allocation order.
+fn name_tree_edits(
     document: &mut Document,
     entries: &[(Vec<u8>, Object)],
-) -> Result<ObjectId, WriteError> {
+) -> Result<Vec<Edit>, WriteError> {
+    let mut edits = Vec::new();
+    let tree_id = build_name_tree_edits(document, entries, &mut edits);
+
+    enum Slot {
+        Reference(ObjectId),
+        Inline(Dictionary),
+        Missing,
+    }
+    let slot = {
+        let catalog = document.catalog().map_err(edit)?;
+        match catalog.get_opt(b"Names") {
+            Some(Object::Reference(id))
+                if matches!(document.objects.get(id), Some(Object::Dictionary(_))) =>
+            {
+                Slot::Reference(*id)
+            }
+            Some(Object::Dictionary(dict)) => Slot::Inline(dict.clone()),
+            _ => Slot::Missing,
+        }
+    };
+    match slot {
+        Slot::Reference(id) => {
+            let mut names = document
+                .get_dictionary(id)
+                .map_err(edit)?
+                .clone();
+            names.set("EmbeddedFiles", Object::Reference(tree_id));
+            edits.push(Edit::SetObject {
+                id,
+                value: Object::Dictionary(names),
+            });
+        }
+        Slot::Inline(mut names) => {
+            names.set("EmbeddedFiles", Object::Reference(tree_id));
+            edits.push(Edit::SetCatalog {
+                key: b"Names".to_vec(),
+                value: Some(Object::Dictionary(names)),
+            });
+        }
+        Slot::Missing => {
+            let names_id = document.new_object_id();
+            let mut names = Dictionary::new();
+            names.set("EmbeddedFiles", Object::Reference(tree_id));
+            edits.push(Edit::SetObject {
+                id: names_id,
+                value: Object::Dictionary(names),
+            });
+            edits.push(Edit::SetCatalog {
+                key: b"Names".to_vec(),
+                value: Some(Object::Reference(names_id)),
+            });
+        }
+    }
+    Ok(edits)
+}
+
+fn build_name_tree_edits(
+    document: &mut Document,
+    entries: &[(Vec<u8>, Object)],
+    edits: &mut Vec<Edit>,
+) -> ObjectId {
     let mut sorted = entries.to_vec();
     sorted.sort_by(|left, right| left.0.cmp(&right.0));
     sorted.dedup_by(|left, right| left.0 == right.0);
 
     if sorted.len() <= 64 {
-        return Ok(document.add_object(leaf_node(&sorted)));
+        let id = document.new_object_id();
+        edits.push(Edit::SetObject {
+            id,
+            value: Object::Dictionary(leaf_node(&sorted)),
+        });
+        return id;
     }
 
     let mut kids = Vec::new();
     for chunk in sorted.chunks(64) {
         let mut leaf = leaf_node(chunk);
         leaf.set("Limits", limits(chunk));
-        kids.push(Object::Reference(document.add_object(leaf)));
+        let id = document.new_object_id();
+        edits.push(Edit::SetObject {
+            id,
+            value: Object::Dictionary(leaf),
+        });
+        kids.push(Object::Reference(id));
     }
     let mut root = Dictionary::new();
     root.set("Kids", Object::Array(kids));
     root.set("Limits", limits(&sorted));
-    Ok(document.add_object(root))
+    let id = document.new_object_id();
+    edits.push(Edit::SetObject {
+        id,
+        value: Object::Dictionary(root),
+    });
+    id
 }
 
 fn leaf_node(entries: &[(Vec<u8>, Object)]) -> Dictionary {
@@ -204,51 +302,6 @@ fn limits(entries: &[(Vec<u8>, Object)]) -> Object {
         Object::string_literal(first),
         Object::string_literal(last),
     ])
-}
-
-fn ensure_names_dict_mut(document: &mut Document) -> Result<&mut Dictionary, WriteError> {
-    enum Slot {
-        Reference(ObjectId),
-        Inline,
-        Missing,
-    }
-    let slot = {
-        let catalog = document.catalog().map_err(edit)?;
-        match catalog.get_opt(b"Names") {
-            Some(Object::Reference(id))
-                if matches!(document.objects.get(id), Some(Object::Dictionary(_))) =>
-            {
-                Slot::Reference(*id)
-            }
-            Some(Object::Dictionary(_)) => Slot::Inline,
-            _ => Slot::Missing,
-        }
-    };
-    match slot {
-        Slot::Reference(id) => document
-            .objects
-            .get_mut(&id)
-            .and_then(|object| object.as_dict_mut().ok())
-            .ok_or_else(|| edit("catalog /Names is not a dictionary")),
-        Slot::Inline => document
-            .catalog_mut()
-            .map_err(edit)?
-            .get_mut(b"Names")
-            .and_then(Object::as_dict_mut)
-            .map_err(edit),
-        Slot::Missing => {
-            let id = document.add_object(Dictionary::new());
-            document
-                .catalog_mut()
-                .map_err(edit)?
-                .set("Names", Object::Reference(id));
-            document
-                .objects
-                .get_mut(&id)
-                .and_then(|object| object.as_dict_mut().ok())
-                .ok_or_else(|| edit("freshly added /Names object is not a dictionary"))
-        }
-    }
 }
 
 fn collect_entries(document: &Document) -> Result<Vec<(Vec<u8>, Object)>, WriteError> {
@@ -513,6 +566,164 @@ mod tests {
             .as_stream()
             .unwrap();
         (stream.dict.clone(), stream.get_plain_content().unwrap())
+    }
+
+    // ---- The pre-A3 direct-mutation path, kept for one commit. ----
+
+    fn legacy_filespec_object(
+        document: &mut Document,
+        attachment: &Attachment,
+        key: &[u8],
+    ) -> Result<Object, WriteError> {
+        let mut params = Dictionary::new();
+        params.set("Size", Object::Integer(attachment.data.len() as i64));
+        params.set(
+            "CheckSum",
+            Object::String(
+                PdfString::new(md5(&attachment.data).to_vec()),
+                StringFormat::Hexadecimal,
+            ),
+        );
+        if let Some(created) = &attachment.created {
+            params.set("CreationDate", text_object(created));
+        }
+        if let Some(modified) = &attachment.modified {
+            params.set("ModDate", text_object(modified));
+        }
+        let compressed = deflate(&attachment.data)?;
+        let mut stream_dict = Dictionary::new();
+        stream_dict.set("Type", Object::Name("EmbeddedFile".into()));
+        if let Some(mime_type) = &attachment.mime_type {
+            stream_dict.set("Subtype", Object::Name(encode_pdf_name(mime_type).into()));
+        }
+        stream_dict.set("Filter", Object::Name("FlateDecode".into()));
+        stream_dict.set("Params", Object::Dictionary(params.clone()));
+        let stream_id = document.add_object(Stream::new(stream_dict, compressed));
+        let mut ef = Dictionary::new();
+        ef.set("F", Object::Reference(stream_id));
+        ef.set("UF", Object::Reference(stream_id));
+        let mut spec = Dictionary::new();
+        spec.set("Type", Object::Name("Filespec".into()));
+        spec.set("F", Object::string_literal(key.to_vec()));
+        spec.set("UF", text_object(&attachment.name));
+        if let Some(description) = &attachment.description {
+            spec.set("Desc", text_object(description));
+        }
+        spec.set("EF", Object::Dictionary(ef));
+        spec.set("Params", Object::Dictionary(params));
+        Ok(Object::Reference(document.add_object(spec)))
+    }
+
+    fn legacy_build_name_tree(
+        document: &mut Document,
+        entries: &[(Vec<u8>, Object)],
+    ) -> ObjectId {
+        let mut sorted = entries.to_vec();
+        sorted.sort_by(|left, right| left.0.cmp(&right.0));
+        sorted.dedup_by(|left, right| left.0 == right.0);
+        if sorted.len() <= 64 {
+            return document.add_object(leaf_node(&sorted));
+        }
+        let mut kids = Vec::new();
+        for chunk in sorted.chunks(64) {
+            let mut leaf = leaf_node(chunk);
+            leaf.set("Limits", limits(chunk));
+            kids.push(Object::Reference(document.add_object(leaf)));
+        }
+        let mut root = Dictionary::new();
+        root.set("Kids", Object::Array(kids));
+        root.set("Limits", limits(&sorted));
+        document.add_object(root)
+    }
+
+    fn legacy_ensure_names_dict_mut(document: &mut Document) -> &mut Dictionary {
+        enum Slot {
+            Reference(ObjectId),
+            Inline,
+            Missing,
+        }
+        let slot = {
+            let catalog = document.catalog().unwrap();
+            match catalog.get_opt(b"Names") {
+                Some(Object::Reference(id))
+                    if matches!(document.objects.get(id), Some(Object::Dictionary(_))) =>
+                {
+                    Slot::Reference(*id)
+                }
+                Some(Object::Dictionary(_)) => Slot::Inline,
+                _ => Slot::Missing,
+            }
+        };
+        match slot {
+            Slot::Reference(id) => document
+                .objects
+                .get_mut(&id)
+                .and_then(|object| object.as_dict_mut().ok())
+                .unwrap(),
+            Slot::Inline => document
+                .catalog_mut()
+                .unwrap()
+                .get_mut(b"Names")
+                .and_then(Object::as_dict_mut)
+                .unwrap(),
+            Slot::Missing => {
+                let id = document.add_object(Dictionary::new());
+                document
+                    .catalog_mut()
+                    .unwrap()
+                    .set("Names", Object::Reference(id));
+                document
+                    .objects
+                    .get_mut(&id)
+                    .and_then(|object| object.as_dict_mut().ok())
+                    .unwrap()
+            }
+        }
+    }
+
+    fn legacy_store_entries(document: &mut Document, entries: &[(Vec<u8>, Object)]) {
+        let tree_id = legacy_build_name_tree(document, entries);
+        let names = legacy_ensure_names_dict_mut(document);
+        names.set("EmbeddedFiles", Object::Reference(tree_id));
+    }
+
+    fn legacy_add_attachment(document: &mut Document, attachment: &Attachment) {
+        let key = ascii_safe_name(&attachment.name).into_bytes();
+        let mut entries = collect_entries(document).unwrap();
+        entries.retain(|(existing_key, value)| {
+            existing_key != &key && entry_name(document, value, existing_key) != attachment.name
+        });
+        let object = legacy_filespec_object(document, attachment, &key).unwrap();
+        entries.push((key, object));
+        legacy_store_entries(document, &entries);
+    }
+
+    fn legacy_remove_attachment(document: &mut Document, name: &str) {
+        let key = ascii_safe_name(name).into_bytes();
+        let mut entries = collect_entries(document).unwrap();
+        entries.retain(|(existing_key, value)| {
+            existing_key != &key && entry_name(document, value, existing_key) != name
+        });
+        legacy_store_entries(document, &entries);
+    }
+
+    #[test]
+    fn transaction_mutation_is_byte_identical_to_the_legacy_writer() {
+        let mut legacy = sample();
+        legacy_add_attachment(&mut legacy, &attachment("a.txt", b"hello"));
+        legacy_add_attachment(&mut legacy, &attachment("b.txt", b"world"));
+        legacy_remove_attachment(&mut legacy, "a.txt");
+
+        let mut migrated = sample();
+        add_attachment(&mut migrated, &attachment("a.txt", b"hello")).unwrap();
+        add_attachment(&mut migrated, &attachment("b.txt", b"world")).unwrap();
+        remove_attachment(&mut migrated, "a.txt").unwrap();
+
+        let mut legacy_bytes = Vec::new();
+        legacy.save_to(&mut legacy_bytes).unwrap();
+        let mut migrated_bytes = Vec::new();
+        migrated.save_to(&mut migrated_bytes).unwrap();
+        assert_eq!(legacy_bytes, migrated_bytes);
     }
 
     #[test]
