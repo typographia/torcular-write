@@ -1019,27 +1019,10 @@ pub(crate) fn insert_page_after(
 
 /// Appends a raw content-stream object to a page's `/Contents` (a
 /// translation pass appends its text stream after the spliced graphics).
-pub fn append_content_stream(
-    document: &mut Document,
-    page_id: ObjectId,
-    content: &[u8],
-) -> Result<ObjectId, WriteError> {
-    let stream_id = document.add_object(Stream::new(dictionary! {}, content.to_vec()));
-    let page = document
-        .get_dictionary_mut(page_id)
-        .map_err(|error| WriteError::Edit(error.to_string()))?;
-    let existing = page.get(b"Contents").ok().cloned();
-    let contents = match existing {
-        Some(Object::Array(mut array)) => {
-            array.push(Object::Reference(stream_id));
-            Object::Array(array)
-        }
-        Some(single) => Object::Array(vec![single, Object::Reference(stream_id)]),
-        None => Object::Reference(stream_id),
-    };
-    page.set("Contents", contents);
-    Ok(stream_id)
-}
+///
+/// The implementation lives in [`crate::content_edit`] so redaction and
+/// translation share one splice; this re-export keeps the historical path.
+pub use crate::content_edit::append_content_stream;
 
 /// Builds serialized content-stream bytes from operations.
 pub fn encode_operations(operations: Vec<Operation>) -> Result<Vec<u8>, WriteError> {
