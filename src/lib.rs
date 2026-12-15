@@ -13,6 +13,7 @@ pub mod llm;
 pub mod metadata;
 pub mod pages;
 pub mod shaping;
+pub mod sign;
 mod select;
 pub mod translate;
 pub mod formfill;
