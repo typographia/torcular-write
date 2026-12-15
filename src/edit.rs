@@ -201,7 +201,10 @@ impl<'a> EditTransaction<'a> {
     /// values enqueue them with [`Self::apply`] instead; both end in
     /// [`Self::save`], so there is exactly one save implementation.
     ///
-    /// A transaction whose base has no usable cross-reference section (a
+    /// `base` must be the graph **before** the mutation: the incremental
+    /// revision is the diff between it and `document`, so a base cloned
+    /// after the edit appends nothing.
+    ///
     /// recovered document) silently degrades to a full rewrite instead of
     /// producing an unreadable incremental chain.
     pub fn save_document(

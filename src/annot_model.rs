@@ -113,6 +113,30 @@ impl AnnotSubtype {
     }
 }
 
+impl std::str::FromStr for AnnotSubtype {
+    type Err = ();
+
+    /// Parse the `/Subtype` name (case-insensitive, with or without the
+    /// leading slash).  Drives the host-facing APIs that take a name.
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        let name = name.trim_start_matches('/').to_ascii_lowercase();
+        Ok(match name.as_str() {
+            "text" => Self::Text,
+            "underline" => Self::Underline,
+            "strikeout" => Self::StrikeOut,
+            "squiggly" => Self::Squiggly,
+            "square" => Self::Square,
+            "circle" => Self::Circle,
+            "line" => Self::Line,
+            "polygon" => Self::Polygon,
+            "polyline" => Self::PolyLine,
+            "highlight" => Self::Highlight,
+            "ink" => Self::Ink,
+            "freetext" => Self::FreeText,
+            _ => return Err(()),
+        })
+    }
+}
 /// `/BS` border width and style (ISO 32000-1 Table 166).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Border {
