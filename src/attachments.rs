@@ -1,7 +1,7 @@
 //! Embedded files (`/Names /EmbeddedFiles`, ISO 32000-1 §7.11.4).
 //!
 //! This module only edits the object graph; persistence goes through the
-//! shared save path (`Document::save_to` / [`crate::save_edited`]).  Each
+//! shared save path (`EditTransaction`, see `edit.rs`).  Each
 //! attachment is a `/Filespec` dictionary whose `/EF /F` points at a Flate
 //! `/EmbeddedFile` stream.  The catalog `/Names /EmbeddedFiles` name tree is
 //! rebuilt as one sorted `/Names` array (leaves under `/Kids` once the entry

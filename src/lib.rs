@@ -10,6 +10,7 @@ pub mod annot_model;
 pub mod attachments;
 mod content_edit;
 pub mod edit;
+use crate::edit::EditTransaction;
 pub mod llm;
 pub mod metadata;
 pub mod pages;
@@ -301,47 +302,6 @@ fn same_baseline(left: TextMatrix, right: TextMatrix, vertical: bool) -> bool {
 /// type fixes the mode and error boundary.
 pub struct PdfWriter;
 
-pub(crate) fn save_edited(
-    input: &PdfFile,
-    original: Option<Document>,
-    mut document: Document,
-) -> Result<Vec<u8>, WriteError> {
-    // Decrypted or still-encrypted input is never serialised as plaintext:
-    // write-time crypto is out of scope, and a partial object graph would
-    // leak ciphertext into a file that looks unencrypted.
-    if input.was_encrypted().unwrap_or(false) {
-        return Err(WriteError::EncryptedInput);
-    }
-    if let Some(original) = original {
-        if original.xref_start == 0 {
-            // A recovered document has no usable previous xref to point
-            // `/Prev` at, so an incremental append would be unreadable.
-            let mut output = Vec::new();
-            document
-                .save_to(&mut output)
-                .map_err(|error| WriteError::Serialize(error.to_string()))?;
-            return Ok(output);
-        }
-        let mut incremental = IncrementalDocument::create_from(input.bytes.clone(), original);
-        for (id, object) in &document.objects {
-            if incremental.get_prev_documents().objects.get(id) != Some(object) {
-                incremental.new_document.objects.insert(*id, object.clone());
-            }
-        }
-        incremental.new_document.max_id = document.max_id;
-        let mut output = Vec::new();
-        incremental
-            .save_to(&mut output)
-            .map_err(|error| WriteError::Serialize(error.to_string()))?;
-        return Ok(output);
-    }
-    let mut output = Vec::new();
-    document
-        .save_to(&mut output)
-        .map_err(|error| WriteError::Serialize(error.to_string()))?;
-    Ok(output)
-}
-
 fn has_signature(document: &Document) -> bool {
     document.objects.values().any(|object| match object {
         torcular_syntax::Object::Dictionary(dict) => {
@@ -456,7 +416,7 @@ impl PdfWriter {
             font_data,
         )?;
 
-        save_edited(input, original, document)
+        EditTransaction::save_document(document, input, original).map_err(WriteError::from)
     }
 
     /// Strips the source text of every page that has overlay items, then
@@ -559,7 +519,7 @@ impl PdfWriter {
             search,
             font_data,
         )?;
-        let bytes = save_edited(input, original, document)?;
+        let bytes = EditTransaction::save_document(document, input, original).map_err(WriteError::from)?;
         Ok(SurgicalWrite {
             bytes,
             pages: stripped,
@@ -762,7 +722,7 @@ impl PdfWriter {
             search,
             font_data,
         )?;
-        save_edited(input, original, document)
+        EditTransaction::save_document(document, input, original).map_err(WriteError::from)
     }
 
     /// The header a fresh file would use.  Kept here so the writer owns the

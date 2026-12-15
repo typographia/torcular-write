@@ -146,11 +146,12 @@ impl<'a> EditTransaction<'a> {
     /// bytes, so [`SaveMode::Incremental`] reports
     /// [`IncrementalLimit::NoSourceBytes`].
     pub fn new(document: &'a mut Document) -> Self {
+        let was_encrypted = document.was_encrypted() || document.is_encrypted();
         Self {
             document,
             source: None,
             base: None,
-            was_encrypted: false,
+            was_encrypted,
             removed: Vec::new(),
             page_versions: BTreeMap::new(),
             catalog_keys: BTreeSet::new(),
@@ -190,6 +191,41 @@ impl<'a> EditTransaction<'a> {
     pub fn page_version(&self, page: u32) -> u32 {
         self.page_versions.get(&page).copied().unwrap_or(0)
     }
+
+    /// Finish a writer whose mutation is already applied to `document`.
+    ///
+    /// This is the graph-mutation form of the transaction: writers such as XFA
+    /// replay, form filling and annotation authoring own their walk, while the
+    /// transaction owns the encryption check, the incremental-vs-full decision
+    /// and serialisation.  Writers that can express their change as [`Edit`]
+    /// values enqueue them with [`Self::apply`] instead; both end in
+    /// [`Self::save`], so there is exactly one save implementation.
+    ///
+    /// A transaction whose base has no usable cross-reference section (a
+    /// recovered document) silently degrades to a full rewrite instead of
+    /// producing an unreadable incremental chain.
+    pub fn save_document(
+        document: Document,
+        file: &PdfFile,
+        base: Option<Document>,
+    ) -> Result<Vec<u8>, EditError> {
+        let mut document = document;
+        let mode = if base.is_some() {
+            SaveMode::Incremental
+        } else {
+            SaveMode::Full
+        };
+        let mode = match (&base, mode) {
+            (Some(base), SaveMode::Incremental) if base.xref_start == 0 => SaveMode::Full,
+            (_, mode) => mode,
+        };
+        let transaction = match base {
+            Some(base) => EditTransaction::from_file_with_base(&mut document, file, Some(base)),
+            None => EditTransaction::new(&mut document),
+        };
+        transaction.save(mode)
+    }
+
 
     /// Whether a catalog edit has been applied since the transaction started.
     pub fn catalog_changed(&self) -> bool {

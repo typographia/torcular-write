@@ -1,6 +1,6 @@
 //! Writing document metadata: `/Info` and the catalog XMP packet.
 //!
-//! Values go through the existing save path ([`crate::save_edited`]); this
+//! Values go through the one save path ([`crate::edit::EditTransaction`]); this
 //! module only edits the object graph.  Text strings follow ISO 32000-1
 //! §7.9.2.2: a plain literal string for ASCII, UTF-16BE with a `FE FF` BOM for
 //! anything else.  Dates follow §7.9.4: `D:YYYYMMDDHHmmSSOHH'mm'`, with `Z`
@@ -516,7 +516,7 @@ mod tests {
             .document()
             .map_err(|error| WriteError::Parse(error.to_string()))?;
         edit(&mut document)?;
-        crate::save_edited(input, None, document)
+        crate::edit::EditTransaction::save_document(document, input, None).map_err(crate::WriteError::from)
     }
 
     fn empty_catalog(document: &mut Document) {

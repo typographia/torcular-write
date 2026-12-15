@@ -8,15 +8,15 @@
 use torcular_syntax::PdfFile;
 use torcular_xfa::DatasetEdit;
 
-use crate::{save_edited, WriteError, WriteMode};
+use crate::edit::EditTransaction;
+use crate::{WriteError, WriteMode};
 
 /// Applies datasets edits and serialises the result.
 ///
 /// `edits` are the rewritten subset chosen by the caller; unmatched paths are
 /// reported before this point and must not be passed in.  The document is
 /// unchanged when no edit matches.
-// TODO(A3): route through EditTransaction.  XFA packet edits live in an
-// external layout pass before the save.
+// The mutation owns its walk; `EditTransaction::save_document` owns the save path (A3).
 pub fn write_with_dataset_edits(
     input: &PdfFile,
     edits: &[DatasetEdit],
@@ -31,5 +31,5 @@ pub fn write_with_dataset_edits(
     let original = (mode == WriteMode::Incremental).then(|| document.clone());
     torcular_xfa::write_dataset_edits(&mut document, edits)
         .map_err(|error| WriteError::Edit(error.to_string()))?;
-    save_edited(input, original, document)
+    EditTransaction::save_document(document, input, original).map_err(WriteError::from)
 }

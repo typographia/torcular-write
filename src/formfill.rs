@@ -11,7 +11,8 @@
 use torcular_syntax::lopdf::{dictionary, Dictionary, Object, Stream, StringFormat};
 use torcular_syntax::{Document, ObjectId, PdfFile};
 
-use crate::{save_edited, WriteError};
+use crate::edit::EditTransaction;
+use crate::WriteError;
 
 /// One text-field assignment: fully qualified field name → value.
 #[derive(Clone, Debug, PartialEq)]
@@ -44,8 +45,7 @@ pub struct CalculationReport {
 /// When the AcroForm sets `/NeedAppearances`, every widget is re-baked from
 /// the stored value first and the flag is cleared
 /// (`EPDF_FORM_REPAIR_BAKE_APPEARANCES`, fpdfsdk/epdf_form.cpp:2090-2158).
-// TODO(A3): route through EditTransaction.  The form filler owns its field
-// walk, appearance baking and widget object creation.
+// The mutation owns its walk; `EditTransaction::save_document` owns the save path (A3).
 pub fn write_with_filled_form(
     input: &PdfFile,
     assignments: &[FieldValue],
@@ -73,7 +73,7 @@ pub fn write_with_filled_form(
     if flatten {
         flatten_fields(&mut document).map_err(crate::WriteError::Edit)?;
     }
-    save_edited(input, original, document)
+    EditTransaction::save_document(document, input, original).map_err(WriteError::from)
 }
 
 /// Fills a choice (`/Ch`) field: the value must match one of the `/Opt`

@@ -1115,8 +1115,8 @@ pub(crate) fn attach_to_page(
 /// Applies an arbitrary document edit and writes the result through the same
 /// save path as the FreeText writer (incremental mode preserves the prefix
 /// and refuses signature-bearing inputs).
-// TODO(A3): route through EditTransaction.  The closure mutates the graph
-// directly, so it cannot be expressed as Edit values yet.
+// The closure mutates the object graph directly; `EditTransaction::save_document`
+// owns the save path (A3).
 pub fn write_with_edit(
     input: &PdfFile,
     incremental: bool,
@@ -1130,7 +1130,7 @@ pub fn write_with_edit(
         .map_err(|error| WriteError::Parse(error.to_string()))?;
     let original = incremental.then(|| document.clone());
     edit(&mut document).map_err(WriteError::Edit)?;
-    crate::save_edited(input, original, document)
+    crate::edit::EditTransaction::save_document(document, input, original).map_err(crate::WriteError::from)
 }
 
 pub fn write_with_annotations(
@@ -2842,8 +2842,7 @@ pub fn update_widget_values(
 
 /// Applies choice/button edits and serialises the result with the same
 /// mode/signature rules as the other write paths.
-// TODO(A3): route through EditTransaction.  Widget values mutate the form
-// graph directly and the appearance generator is still its own pipeline.
+// The mutation owns its walk; `EditTransaction::save_document` owns the save path (A3).
 pub fn write_with_widget_values(
     input: &PdfFile,
     edits: &[WidgetValueEdit],
@@ -2858,7 +2857,7 @@ pub fn write_with_widget_values(
         .map_err(|error| WriteError::Parse(error.to_string()))?;
     let original = (mode == crate::WriteMode::Incremental).then(|| document.clone());
     update_widget_values(&mut document, edits, search)?;
-    crate::save_edited(input, original, document)
+    crate::edit::EditTransaction::save_document(document, input, original).map_err(crate::WriteError::from)
 }
 
 /// Why a text widget cannot be edited: the field is not a writable text
@@ -3155,7 +3154,7 @@ mod tests {
         for spec in specs {
             create_free_text_annotation(&mut document, spec).map_err(crate::WriteError::Edit)?;
         }
-        crate::save_edited(input, original, document)
+        crate::edit::EditTransaction::save_document(document, input, original).map_err(crate::WriteError::from)
     }
 
     #[test]

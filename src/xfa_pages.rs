@@ -26,8 +26,9 @@ use torcular_xfa::layout::{
 use torcular_xfa::XfaForm;
 
 use crate::translate::insert_page_after;
+use crate::edit::EditTransaction;
 use crate::{
-    add_named_font_resource, add_named_page_resource, create_subset_font, save_edited, WriteError,
+    add_named_font_resource, add_named_page_resource, create_subset_font, WriteError,
     WriteMode,
 };
 
@@ -90,8 +91,7 @@ pub struct XfaWriteReport {
 
 /// Replays a dynamic-XFA template as a real N-page PDF, resolving outside
 /// image sources through the default [InlineImageProvider].
-// TODO(A3): route through EditTransaction.  XFA replay rebuilds the page tree
-// and embeds fonts/images in its own pipeline.
+// The mutation owns its walk; `EditTransaction::save_document` owns the save path (A3).
 pub fn write_xfa_pages(
     input: &PdfFile,
     search: &FontSearch,
@@ -102,7 +102,7 @@ pub fn write_xfa_pages(
 
 /// Replays a dynamic-XFA template as a real N-page PDF, asking `provider` for
 /// any image source the layout could not decode itself (href/usehref today).
-// TODO(A3): route through EditTransaction (see write_xfa_pages).
+// The mutation owns its walk; `EditTransaction::save_document` owns the save path (A3).
 pub fn write_xfa_pages_with_provider(
     input: &PdfFile,
     search: &FontSearch,
@@ -207,7 +207,7 @@ pub fn write_xfa_pages_with_provider(
         flatten(&mut document)?
     };
 
-    let bytes = save_edited(input, original, document)?;
+    let bytes = EditTransaction::save_document(document, input, original).map_err(WriteError::from)?;
     Ok((
         bytes,
         XfaWriteReport {
