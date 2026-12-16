@@ -466,6 +466,69 @@ pub fn update_annotation(
     Ok(())
 }
 
+/// Removes an annotation from its page's `/Annots` and drops the object.
+///
+/// Widget annotations are form fields: removing one has to detach it from the
+/// `/AcroForm` field tree as well, so that path stays with the form writer.
+pub fn delete_annotation(document: &mut Document, annot_id: ObjectId) -> Result<(), String> {
+    if let Ok(Object::Dictionary(dict)) = document.get_object(annot_id) {
+        let subtype = dict
+            .get(b"Subtype")
+            .ok()
+            .and_then(|object| object.as_name().ok());
+        if subtype == Some(b"Widget".as_slice()) {
+            return Err("widget annotations are edited through the form path".to_string());
+        }
+    }
+    let page_ids: Vec<ObjectId> = document.get_pages().values().copied().collect();
+    let mut removed = false;
+    for page_id in page_ids {
+        let annots = match document.get_dictionary(page_id) {
+            Ok(page) => page.get(b"Annots").ok().cloned(),
+            Err(_) => None,
+        };
+        let Some(annots) = annots else {
+            continue;
+        };
+        let keep = |item: &Object| {
+            item.as_reference()
+                .map(|reference| reference != annot_id)
+                .unwrap_or(true)
+        };
+        match annots {
+            Object::Reference(array_id) => {
+                let mut array = match document.get_object(array_id) {
+                    Ok(Object::Array(array)) => array.clone(),
+                    _ => continue,
+                };
+                let before = array.len();
+                array.retain(keep);
+                if array.len() != before {
+                    document.objects.insert(array_id, Object::Array(array));
+                    removed = true;
+                }
+            }
+            Object::Array(mut array) => {
+                let before = array.len();
+                array.retain(keep);
+                if array.len() != before {
+                    let page = document
+                        .get_dictionary_mut(page_id)
+                        .map_err(|error| format!("page object: {error}"))?;
+                    page.set("Annots", Object::Array(array));
+                    removed = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    if !removed {
+        return Err(format!("annotation {annot_id:?} is not in any /Annots array"));
+    }
+    document.objects.remove(&annot_id);
+    Ok(())
+}
+
 /// One new annotation, built through the shared model.
 #[derive(Clone, Debug, PartialEq)]
 pub struct NewAnnotation {

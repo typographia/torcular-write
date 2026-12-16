@@ -7,6 +7,7 @@
 pub mod docmodel_overlay;
 pub mod annotation;
 pub mod annot_model;
+pub mod annot_spec;
 pub mod attachments;
 mod content_edit;
 pub mod edit;
