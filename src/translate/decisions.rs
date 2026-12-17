@@ -35,6 +35,7 @@ struct Decision<'a> {
     dst_hash: String,
     layout: &'a str,
     reordered: bool,
+    merged: bool,
 }
 
 fn points(coord: f64) -> f64 {
@@ -85,6 +86,7 @@ fn action_name(paragraph: &Paragraph) -> &'static str {
         return "skip_empty";
     }
     match paragraph.status {
+        ParagraphStatus::Translated if paragraph.merged => "translate_merged",
         ParagraphStatus::Translated => "translate",
         ParagraphStatus::OverflowContinued => "translate_continued",
         ParagraphStatus::Untranslated => "skip_provider",
@@ -125,6 +127,7 @@ pub fn translate_decisions_jsonl(ir: &DocIr, layout: &str, reordered_pages: &[bo
                 dst_hash: fnv1a_hex(&target),
                 layout,
                 reordered,
+                merged: paragraph.merged,
             };
             out.push_str(&serde_json::to_string(&decision).unwrap_or_default());
             out.push('\n');
@@ -154,6 +157,7 @@ mod tests {
             line_anchored: false,
             has_vertical_line: false,
             cell: false,
+            merged: false,
         }
     }
 

@@ -678,67 +678,169 @@ pub(crate) fn starts_continuation(text: &str) -> bool {
     })
 }
 
-/// Detects cross-page continuation pairs: the LAST translatable
-/// paragraph of page N ends mid-sentence and the FIRST translatable
-/// paragraph of page N+1 starts as a continuation.  Headings, cells and
-/// code listings never join.
-pub(crate) fn count_cross_page_units(
-    ir: &torcular_layout::DocIr,
-    page_source_lines: &[Vec<Vec<SourceLine>>],
-) -> usize {
-    let mut count = 0usize;
-    for page_index in 0..ir.pages.len().saturating_sub(1) {
-        let last = ir.pages[page_index]
-            .paragraphs
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.translation.is_some() && !p.cell)
-            .map(|(i, _)| i)
-            .last();
-        let first = ir.pages[page_index + 1]
-            .paragraphs
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.translation.is_some() && !p.cell)
-            .map(|(i, _)| i)
-            .next();
-        let (Some(last), Some(first)) = (last, first) else {
-            continue;
-        };
-        let prev_lines = page_source_lines
-            .get(page_index)
-            .and_then(|lines| lines.get(last));
-        let next_lines = page_source_lines
-            .get(page_index + 1)
-            .and_then(|lines| lines.get(first));
-        let (Some(prev_lines), Some(next_lines)) = (prev_lines, next_lines) else {
-            continue;
-        };
-        if lines_are_code(prev_lines) || lines_are_code(next_lines) {
-            continue;
-        }
-        let Some(prev_last) = prev_lines
-            .iter()
-            .rev()
-            .find(|line| !line_is_formula(line))
-        else {
-            continue;
-        };
-        let Some(next_first) = next_lines
-            .iter()
-            .find(|line| !line_is_formula(line))
-        else {
-            continue;
-        };
-        if ends_open(prev_last.translation_text())
-            && starts_continuation(next_first.translation_text())
-        {
-            count += 1;
-        }
-    }
-    count
+/// One detected cross-page continuation: the last eligible paragraph of
+/// page N and the first eligible paragraph of page N+1 form one sentence.
+pub(crate) struct CrossPagePair {
+    pub prev_page: usize,
+    pub prev_index: usize,
+    pub next_index: usize,
 }
 
+/// Detects cross-page continuation pairs: the LAST translatable
+/// paragraph of page N ends mid-sentence and the FIRST translatable
+/// paragraph of page N+1 starts as a continuation.  Headings, cells,
+/// formulas and code listings never join, and a paragraph carrying a
+/// placeholder (citation/formula fragment) is left alone because the
+/// provider would lose the placeholder's position.
+pub(crate) fn cross_page_pairs(ir: &torcular_layout::DocIr) -> Vec<CrossPagePair> {
+    let eligible = |paragraph: &torcular_layout::Paragraph| {
+        paragraph.is_translatable()
+            && !paragraph.cell
+            && !paragraph.has_vertical_line
+            && !paragraph.text.segments.iter().any(|segment| {
+                matches!(segment, torcular_layout::Seg::Placeholder(_))
+            })
+            && !paragraph.text.translatable_text().trim().is_empty()
+    };
+    let mut pairs = Vec::new();
+    for page_index in 0..ir.pages.len().saturating_sub(1) {
+        let prev = ir.pages[page_index]
+            .paragraphs
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, paragraph)| eligible(paragraph));
+        let next = ir.pages[page_index + 1]
+            .paragraphs
+            .iter()
+            .enumerate()
+            .find(|(_, paragraph)| eligible(paragraph));
+        let (Some((prev_index, prev)), Some((next_index, next))) = (prev, next) else {
+            continue;
+        };
+        let prev_text = prev.text.translatable_text();
+        let next_text = next.text.translatable_text();
+        if looks_like_code(&prev_text) || looks_like_code(&next_text) {
+            continue;
+        }
+        if ends_open(&prev_text) && starts_continuation(&next_text) {
+            pairs.push(CrossPagePair {
+                prev_page: page_index,
+                prev_index,
+                next_index,
+            });
+        }
+    }
+    pairs
+}
+
+/// How many cross-page continuations the document has.
+pub(crate) fn count_cross_page_units(ir: &torcular_layout::DocIr) -> usize {
+    cross_page_pairs(ir).len()
+}
+
+/// Splits a merged translation back at the page break.  The split point is
+/// the character offset proportional to the source halves, snapped to the
+/// nearest sentence end or word boundary within 40 % of the offset, so both
+/// halves read as whole words/clauses.  Returns None when the translation
+/// is too short to split meaningfully (the paragraphs then translate
+/// separately, as before).
+pub(crate) fn split_translation(
+    translated: &str,
+    source_prev: &str,
+    source_next: &str,
+) -> Option<(String, String)> {
+    let chars: Vec<char> = translated.chars().collect();
+    let prev_len = source_prev.chars().count();
+    let next_len = source_next.chars().count();
+    if chars.len() < 2 || prev_len == 0 || next_len == 0 {
+        return None;
+    }
+    let ratio = prev_len as f64 / (prev_len + next_len) as f64;
+    let target = ((chars.len() as f64) * ratio).round() as usize;
+    let target = target.clamp(1, chars.len() - 1);
+    let window = ((chars.len() as f64) * 0.4).round() as usize;
+    let lo = target.saturating_sub(window).max(1);
+    let hi = (target + window).min(chars.len() - 1);
+    let mut best: Option<(usize, bool)> = None;
+    for (index, ch) in chars.iter().enumerate().take(hi + 1).skip(lo) {
+        let is_sentence = matches!(
+            ch,
+            '.' | '!' | '?' | ';' | '。' | '！' | '？' | '；' | '…' | '，' | ','
+        );
+        let is_space = ch.is_whitespace();
+        if !is_sentence && !is_space {
+            continue;
+        }
+        let score = (index as i64 - target as i64).unsigned_abs();
+        match best {
+            None => best = Some((index, is_sentence)),
+            Some((best_index, best_sentence)) => {
+                let better = score < (best_index as i64 - target as i64).unsigned_abs()
+                    || (score == (best_index as i64 - target as i64).unsigned_abs()
+                        && is_sentence
+                        && !best_sentence);
+                if better {
+                    best = Some((index, is_sentence));
+                }
+            }
+        }
+    }
+    let split = best.map_or(target, |(index, _)| index + 1);
+    if split == 0 || split >= chars.len() {
+        return None;
+    }
+    let left: String = chars[..split].iter().collect::<String>().trim().to_string();
+    let right: String = chars[split..].iter().collect::<String>().trim().to_string();
+    if left.is_empty() || right.is_empty() {
+        return None;
+    }
+    Some((left, right))
+}
+
+/// Translates every cross-page continuation once (the provider sees the
+/// joined sentence) and splits the translation back at the page break.
+/// Paragraphs that already carry a translation are left alone.  Returns the
+/// number of merged pairs.
+pub(crate) fn merge_cross_page_units(
+    ir: &mut torcular_layout::DocIr,
+    provider: &mut dyn torcular_layout::TranslationProvider,
+) -> usize {
+    let pairs = cross_page_pairs(ir);
+    let mut merged = 0usize;
+    for pair in pairs {
+        let prev = &ir.pages[pair.prev_page].paragraphs[pair.prev_index];
+        if prev.status != torcular_layout::ParagraphStatus::Pending {
+            continue;
+        }
+        let next = &ir.pages[pair.prev_page + 1].paragraphs[pair.next_index];
+        if next.status != torcular_layout::ParagraphStatus::Pending {
+            continue;
+        }
+        let prev_source = prev.text.translatable_text();
+        let next_source = next.text.translatable_text();
+        let joined = format!("{} {}", prev_source.trim_end(), next_source.trim_start());
+        let key = prev.id.rotate_left(16) ^ next.id;
+        let translated = provider.translate(key, &joined);
+        if translated.trim().is_empty() {
+            continue;
+        }
+        let Some((left, right)) = split_translation(&translated, &prev_source, &next_source)
+        else {
+            continue;
+        };
+        let prev = &mut ir.pages[pair.prev_page].paragraphs[pair.prev_index];
+        prev.translation = Some(torcular_layout::SegText::plain(left));
+        prev.status = torcular_layout::ParagraphStatus::Translated;
+        prev.merged = true;
+        let next = &mut ir.pages[pair.prev_page + 1].paragraphs[pair.next_index];
+        next.translation = Some(torcular_layout::SegText::plain(right));
+        next.status = torcular_layout::ParagraphStatus::Translated;
+        next.merged = true;
+        merged += 1;
+    }
+    merged
+}
 pub(crate) fn translate_protected(
     provider: &mut dyn torcular_layout::TranslationProvider,
     key: u32,
@@ -1190,4 +1292,127 @@ pub(crate) fn text_matrix_part(hscale: f64, shear: f64, rotation_deg: i32) -> (f
         shear * cos - sin,
         shear * sin + cos,
     )
+}
+
+#[cfg(test)]
+mod cross_page_tests {
+    use super::*;
+    use torcular_layout::{
+        DocIr, Paragraph, ParagraphStatus, Rect, SegText, SemClass, SemPage,
+    };
+
+    struct RecordingProvider {
+        calls: Vec<String>,
+        output: String,
+    }
+
+    impl torcular_layout::TranslationProvider for RecordingProvider {
+        fn translate(&mut self, _paragraph_id: u32, text: &str) -> String {
+            self.calls.push(text.to_string());
+            self.output.clone()
+        }
+    }
+
+    fn paragraph(id: u32, page: u32, text: &str) -> Paragraph {
+        Paragraph {
+            id,
+            src_page: page,
+            blocks: vec![id as usize],
+            region: Rect::new(72_000_000, 700_000_000, 500_000_000, 720_000_000),
+            size_pt: 10.0,
+            style_id: 0,
+            class: SemClass::Body,
+            text: SegText::plain(text.to_string()),
+            translation: None,
+            fit: None,
+            status: ParagraphStatus::Pending,
+            line_anchored: false,
+            has_vertical_line: false,
+            cell: false,
+            merged: false,
+        }
+    }
+
+    fn two_pages(prev: &str, next: &str) -> DocIr {
+        DocIr {
+            pages: vec![
+                SemPage {
+                    index: 1,
+                    size: [612_000_000, 792_000_000],
+                    paragraphs: vec![paragraph(0, 1, prev)],
+                },
+                SemPage {
+                    index: 2,
+                    size: [612_000_000, 792_000_000],
+                    paragraphs: vec![paragraph(1, 2, next)],
+                },
+            ],
+            styles: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn split_snaps_to_the_nearest_sentence_end() {
+        let (left, right) = split_translation("你好。世界。", "a", "b").expect("split");
+        assert_eq!(left, "你好。");
+        assert_eq!(right, "世界。");
+    }
+
+    #[test]
+    fn split_keeps_every_character_and_both_halves() {
+        let translated = "The quick brown fox jumps over the lazy dog and keeps running.";
+        let (left, right) =
+            split_translation(translated, "The quick brown fox jumps over ", "the lazy dog and keeps running.")
+                .expect("split");
+        assert!(!left.is_empty() && !right.is_empty());
+        let rejoined = format!("{} {}", left, right);
+        assert_eq!(
+            rejoined.split_whitespace().collect::<String>(),
+            translated.split_whitespace().collect::<String>()
+        );
+    }
+
+    #[test]
+    fn split_declines_when_the_translation_is_too_short() {
+        assert!(split_translation("x", "a", "b").is_none());
+        assert!(split_translation("", "a", "b").is_none());
+    }
+
+    #[test]
+    fn cross_page_merge_translates_once_and_splits_back() {
+        let mut ir = two_pages("This sentence is unfin", "ished on the next page.");
+        assert_eq!(cross_page_pairs(&ir).len(), 1);
+        let mut provider = RecordingProvider {
+            calls: Vec::new(),
+            output: "Cette phrase se termine sur la page suivante.".to_string(),
+        };
+        assert_eq!(merge_cross_page_units(&mut ir, &mut provider), 1);
+        assert_eq!(provider.calls.len(), 1);
+        assert_eq!(
+            provider.calls[0],
+            "This sentence is unfin ished on the next page."
+        );
+        let prev = &ir.pages[0].paragraphs[0];
+        let next = &ir.pages[1].paragraphs[0];
+        assert!(prev.merged && next.merged);
+        assert_eq!(prev.status, ParagraphStatus::Translated);
+        assert_eq!(next.status, ParagraphStatus::Translated);
+        let left = prev.translation.as_ref().expect("left").translatable_text();
+        let right = next.translation.as_ref().expect("right").translatable_text();
+        assert!(!left.is_empty() && !right.is_empty());
+        assert_eq!(format!("{left} {right}").trim(), provider.output);
+        // A second pass has nothing left to merge.
+        let mut again = RecordingProvider {
+            calls: Vec::new(),
+            output: String::new(),
+        };
+        assert_eq!(merge_cross_page_units(&mut ir, &mut again), 0);
+        assert!(again.calls.is_empty());
+    }
+
+    #[test]
+    fn a_finished_sentence_is_not_a_cross_page_pair() {
+        let ir = two_pages("This sentence is finished.", "ished on the next page.");
+        assert!(cross_page_pairs(&ir).is_empty());
+    }
 }

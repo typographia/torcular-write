@@ -201,10 +201,14 @@ pub(crate) fn translate_dual_core(
     } else if stage == TranslateStage::Pages {
         None
     } else {
+        // A sentence that runs from one page to the next is translated once,
+        // as a whole, and split back at the page break; everything else then
+        // goes through the ordinary per-paragraph policy.
+        merge_cross_page_units(&mut ir, provider.as_mut());
         ir.apply_translation(provider.as_mut());
         None
     };
-    let cross_page_units = count_cross_page_units(&ir, &page_source_lines);
+    let cross_page_units = count_cross_page_units(&ir);
     // The inspection artifact: one line per paragraph in final reading
     // order, derived from the IR after the policy ran.
     let decisions = options.decisions.then(|| {

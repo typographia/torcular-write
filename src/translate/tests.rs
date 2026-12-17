@@ -1610,6 +1610,7 @@
             line_anchored: false,
             has_vertical_line: false,
             cell: false,
+            merged: false,
         }
     }
 
@@ -1673,6 +1674,7 @@
                         line_anchored: false,
                         has_vertical_line: false,
                         cell: false,
+                        merged: false,
                     };
                     paragraph.status = ParagraphStatus::Untranslated;
                     paragraph
@@ -1688,4 +1690,83 @@
             assert_eq!(value["status"], "untranslated", "{value}");
         }
         assert_eq!(log.lines().count(), 5);
+    }
+    fn two_page_document(prev: &[u8], next: &[u8]) -> PdfFile {
+        let mut document = Document::new();
+        let font_ref = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Font".into()),
+            "Subtype" => Object::Name("Type1".into()),
+            "BaseFont" => Object::Name("Helvetica".into()),
+        }));
+        let resources = Object::Dictionary(dictionary! {
+            "Font" => Object::Dictionary(dictionary! { "F1" => Object::Reference(font_ref) }),
+        });
+        let mut page_ids = Vec::new();
+        for content in [prev, next] {
+            let content_id = document.add_object(stream_object(content, &[]));
+            let page_id = document.add_object(Object::Dictionary(dictionary! {
+                "Type" => Object::Name("Page".into()),
+                "MediaBox" => Object::Array(vec![
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(612),
+                    Object::Integer(792),
+                ]),
+                "Resources" => resources.clone(),
+                "Contents" => Object::Reference(content_id),
+            }));
+            page_ids.push(page_id);
+        }
+        let kids_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Pages".into()),
+            "Kids" => Object::Array(page_ids.iter().map(|id| Object::Reference(*id)).collect()),
+            "Count" => Object::Integer(2),
+        }));
+        let catalog_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Catalog".into()),
+            "Pages" => Object::Reference(kids_id),
+        }));
+        document.trailer.set("Root", catalog_id);
+        for page_id in &page_ids {
+            if let Ok(page) = document.get_dictionary_mut(*page_id) {
+                page.set("Parent", Object::Reference(kids_id));
+            }
+        }
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("save fixture");
+        PdfFile::from_bytes(bytes)
+    }
+
+    #[test]
+    fn a_sentence_split_across_pages_is_translated_once() {
+        let prev = b"BT /F1 11 Tf 72 500 Td (Introduction line one.) Tj ET \
+BT /F1 11 Tf 72 480 Td (Introduction line two.) Tj ET \
+BT /F1 11 Tf 72 460 Td (This sentence is unfin) Tj ET";
+        let next = b"BT /F1 11 Tf 72 720 Td (ished on the next page.) Tj ET \
+BT /F1 11 Tf 72 700 Td (A fresh paragraph follows here.) Tj ET \
+BT /F1 11 Tf 72 680 Td (It ends with a period.) Tj ET";
+        let input = two_page_document(prev, next);
+        let font_data =
+            include_bytes!("../../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let options = TypesetOptions {
+            layout: LayoutStrategy::Native,
+            decisions: true,
+            ..Default::default()
+        };
+        let (_, report) =
+            translate_dual(&input, font_data, &options, 3, TranslateMock::Zh).expect("dual");
+        assert_eq!(report.cross_page_units, 1, "detected continuations");
+        let log = report.decisions.as_deref().expect("decisions");
+        let merged: Vec<&str> = log
+            .lines()
+            .filter(|line| line.contains("\"action\":\"translate_merged\""))
+            .collect();
+        assert_eq!(merged.len(), 2, "log: {log}");
+        let values: Vec<serde_json::Value> = merged
+            .iter()
+            .map(|line| serde_json::from_str(line).expect("json"))
+            .collect();
+        assert_ne!(values[0]["dst_hash"], values[1]["dst_hash"]);
+        assert_eq!(values[0]["merged"], true);
+        assert_eq!(values[1]["merged"], true);
     }
