@@ -87,12 +87,17 @@ pub(crate) fn translate_dual_core(
                 );
             }
         }
-        let (paragraphs, source_lines) = if combined_grids.is_empty() {
+        let (mut paragraphs, mut source_lines) = if combined_grids.is_empty() {
             (paragraphs, source_lines)
         } else {
             let mut placeholders = 0;
             apply_cell_grids(&combined_grids, paragraphs, source_lines, &mut placeholders)
         };
+        // XY-Cut++ reading order: full-width bands first, then each column
+        // top-to-bottom.  Only order changes; regions and typography stay.
+        if options.layout == LayoutStrategy::XyCut {
+            order_paragraphs_xy_cut(&mut paragraphs, &mut source_lines);
+        }
         let size = [
             page.page_box.crop.right,
             page.page_box.crop.top,
@@ -1903,4 +1908,31 @@ pub(crate) fn attach_association_file(document: &mut Document, json: &str) -> Re
         }
     }
     Ok(())
+}
+/// Reorders paragraphs (and their aligned source lines) by XY-Cut++ of the
+/// paragraph regions.  Used by `LayoutStrategy::XyCut`.
+fn order_paragraphs_xy_cut(
+    paragraphs: &mut Vec<torcular_layout::Paragraph>,
+    source_lines: &mut Vec<Vec<torcular_layout::SourceLine>>,
+) {
+    if paragraphs.len() < 2 || paragraphs.len() != source_lines.len() {
+        return;
+    }
+    let regions: Vec<torcular_layout::Rect> =
+        paragraphs.iter().map(|paragraph| paragraph.region).collect();
+    // A page whose existing order already matches XY-Cut keeps its order, so
+    // single-column documents stay byte-identical; only pages where the
+    // column reading order differs are re-ordered.
+    let order = torcular_layout::xy_cut_order(&regions);
+    if order.iter().enumerate().all(|(slot, index)| slot == *index) {
+        return;
+    }
+    let mut ordered = Vec::with_capacity(paragraphs.len());
+    for index in order {
+        ordered.push((paragraphs[index].clone(), source_lines[index].clone()));
+    }
+    for (slot, (paragraph, lines)) in paragraphs.iter_mut().zip(source_lines.iter_mut()).zip(ordered) {
+        *slot.0 = paragraph;
+        *slot.1 = lines;
+    }
 }

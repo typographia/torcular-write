@@ -41,6 +41,10 @@ pub struct TypesetOptions {
     ///   normalisation, cell slot mirroring.  The saturation mock's
     ///   instrument: every output word starts within ±1 pt of its source
     ///   word.  Used with `--mock shift` (equal-length translations).
+    /// * `XyCut` — natural reflow like `Native`, but the page's paragraphs are
+    ///   ordered by XY-Cut++ (columns after the full-width bands above them)
+    ///   instead of the per-column heuristic.  Intended for multi-column
+    ///   academic pages.
     /// * `Native` — the default mode: prose re-flows naturally at the
     ///   source font size within the paragraph region (column width ×
     ///   available height), with target-language typography (CJK kinsoku,
@@ -58,6 +62,8 @@ pub enum LayoutStrategy {
     /// Natural reflow at source font size within the paragraph region:
     /// output reads like a native document in the target language.
     Native,
+    /// `Native` typography with XY-Cut++ paragraph ordering.
+    XyCut,
 }
 
 impl Default for TypesetOptions {
@@ -584,7 +590,7 @@ pub fn cell_slot_output(
 /// raises the readability floor and uses the full region height.
 pub fn effective_options(options: &TypesetOptions) -> TypesetOptions {
     match options.layout {
-        LayoutStrategy::Native => TypesetOptions {
+        LayoutStrategy::Native | LayoutStrategy::XyCut => TypesetOptions {
             // The prose font never shrinks below 85 % of the source size:
             // the expansion mechanism is MORE LINES, not smaller text.
             scale_floor: options.scale_floor.max(0.85),
