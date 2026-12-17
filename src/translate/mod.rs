@@ -49,6 +49,8 @@ mod anchor;
 mod report;
 mod dual;
 mod verify;
+mod decisions;
+
 
 pub use clone::*;
 pub use typeset::*;
@@ -57,6 +59,7 @@ pub use anchor::*;
 pub use report::*;
 pub use dual::*;
 pub use verify::*;
+pub use decisions::*;
 
 #[cfg(test)]
 mod tests;

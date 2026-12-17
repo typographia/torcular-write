@@ -51,6 +51,9 @@ pub struct TypesetOptions {
     ///   Latin hyphenation).  Formulas/figures/tables/code keep exact
     ///   glyph-level preservation either way.
     pub layout: LayoutStrategy,
+    /// Emit the per-paragraph decision log (`translate_decisions.jsonl`)
+    /// into the report.  Off by default: the log is an inspection artifact.
+    pub decisions: bool,
 }
 
 /// How translated prose is placed relative to the source layout.
@@ -66,6 +69,17 @@ pub enum LayoutStrategy {
     XyCut,
 }
 
+impl LayoutStrategy {
+    /// The name the decision log records.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Exact => "exact",
+            Self::Native => "native",
+            Self::XyCut => "xycut",
+        }
+    }
+}
+
 impl Default for TypesetOptions {
     fn default() -> Self {
         Self {
@@ -73,6 +87,7 @@ impl Default for TypesetOptions {
             scale_floor: 0.3,
             usable_height: 0.92,
             layout: LayoutStrategy::Exact,
+            decisions: false,
         }
     }
 }
@@ -600,6 +615,7 @@ pub fn effective_options(options: &TypesetOptions) -> TypesetOptions {
             usable_height: 0.92,
             line_skip: options.line_skip,
             layout: options.layout,
+            decisions: options.decisions,
         },
         LayoutStrategy::Exact => *options,
     }

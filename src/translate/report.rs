@@ -189,6 +189,10 @@ pub struct DualTranslateReport {
     /// Staged run: per-paragraph typeset verdicts (`inspect` stage).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fits: Option<Vec<StageFit>>,
+    /// The per-paragraph decision log (`translate_decisions.jsonl`) when the
+    /// run asked for one: one JSON line per paragraph, in reading order.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decisions: Option<String>,
 }
 
 /// One paragraph's readback expectation: a translation line sample that

@@ -32,6 +32,8 @@ pub(crate) fn translate_dual_core(
     let mut ir = DocIr::default();
     let mut page_meta: Vec<(ObjectId, [f64; 4])> = Vec::new();
     let mut page_source_lines: Vec<Vec<Vec<SourceLine>>> = Vec::new();
+    // Whether XY-Cut changed each page's reading order (decision-log input).
+    let mut reordered_pages: Vec<bool> = Vec::new();
     for page in &info.pages {
         let mut interpreter = Interpreter::for_page(
             &document,
@@ -95,9 +97,12 @@ pub(crate) fn translate_dual_core(
         };
         // XY-Cut++ reading order: full-width bands first, then each column
         // top-to-bottom.  Only order changes; regions and typography stay.
-        if options.layout == LayoutStrategy::XyCut {
-            order_paragraphs_xy_cut(&mut paragraphs, &mut source_lines);
-        }
+        let reordered = if options.layout == LayoutStrategy::XyCut {
+            order_paragraphs_xy_cut(&mut paragraphs, &mut source_lines)
+        } else {
+            false
+        };
+        reordered_pages.push(reordered);
         let size = [
             page.page_box.crop.right,
             page.page_box.crop.top,
@@ -200,6 +205,11 @@ pub(crate) fn translate_dual_core(
         None
     };
     let cross_page_units = count_cross_page_units(&ir, &page_source_lines);
+    // The inspection artifact: one line per paragraph in final reading
+    // order, derived from the IR after the policy ran.
+    let decisions = options.decisions.then(|| {
+        translate_decisions_jsonl(&ir, options.layout.as_str(), &reordered_pages)
+    });
 
     // Phase C: clone every page with its text spliced out.
     let mut clone_ids = Vec::with_capacity(page_meta.len());
@@ -257,6 +267,7 @@ pub(crate) fn translate_dual_core(
             units: Some(units),
             pair_import,
             fits: None,
+            decisions,
         };
         let mut output = Vec::new();
         document
@@ -440,8 +451,13 @@ pub(crate) fn translate_dual_core(
             // are flattened to the paragraph's dominant face — this is
             // the native-reading-experience trade-off).  Only CONTENT
             // (formulas, code, rotated labels) keeps line anchoring.
-            let native_prose = options.layout == LayoutStrategy::Native
-                && !is_content
+            // XyCut is Native typography plus ordering, so it takes the
+            // same branch; a page whose order did not change stays
+            // byte-identical to Native.
+            let native_prose = matches!(
+                options.layout,
+                LayoutStrategy::Native | LayoutStrategy::XyCut
+            ) && !is_content
                 && !paragraph.cell;
             // Explicit pairs carry no per-line alignment: line anchoring
             // would repeat the paragraph target on every source line, so a
@@ -772,6 +788,7 @@ pub(crate) fn translate_dual_core(
             units: None,
             pair_import,
             fits: Some(fits),
+            decisions: decisions.clone(),
         };
         let mut output = Vec::new();
         document
@@ -864,6 +881,7 @@ pub(crate) fn translate_dual_core(
         warnings: precheck_warnings,
         cross_page_units,
         translation_pages_tagged: false,
+        decisions,
         ..DualTranslateReport::default()
     };
     let mut checks: Vec<OutputCheck> = Vec::new();
@@ -1914,9 +1932,9 @@ pub(crate) fn attach_association_file(document: &mut Document, json: &str) -> Re
 fn order_paragraphs_xy_cut(
     paragraphs: &mut Vec<torcular_layout::Paragraph>,
     source_lines: &mut Vec<Vec<torcular_layout::SourceLine>>,
-) {
+) -> bool {
     if paragraphs.len() < 2 || paragraphs.len() != source_lines.len() {
-        return;
+        return false;
     }
     let regions: Vec<torcular_layout::Rect> =
         paragraphs.iter().map(|paragraph| paragraph.region).collect();
@@ -1925,7 +1943,7 @@ fn order_paragraphs_xy_cut(
     // column reading order differs are re-ordered.
     let order = torcular_layout::xy_cut_order(&regions);
     if order.iter().enumerate().all(|(slot, index)| slot == *index) {
-        return;
+        return false;
     }
     let mut ordered = Vec::with_capacity(paragraphs.len());
     for index in order {
@@ -1935,4 +1953,5 @@ fn order_paragraphs_xy_cut(
         *slot.0 = paragraph;
         *slot.1 = lines;
     }
+    true
 }
