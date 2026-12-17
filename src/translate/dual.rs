@@ -1929,7 +1929,7 @@ pub(crate) fn attach_association_file(document: &mut Document, json: &str) -> Re
 }
 /// Reorders paragraphs (and their aligned source lines) by XY-Cut++ of the
 /// paragraph regions.  Used by `LayoutStrategy::XyCut`.
-fn order_paragraphs_xy_cut(
+pub(crate) fn order_paragraphs_xy_cut(
     paragraphs: &mut Vec<torcular_layout::Paragraph>,
     source_lines: &mut Vec<Vec<torcular_layout::SourceLine>>,
 ) -> bool {

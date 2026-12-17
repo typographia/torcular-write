@@ -1593,3 +1593,99 @@
         assert!(form.contains("form line"), "form text lost: {form}");
         assert!(!page_text(&document, page_id).contains("page line"));
     }
+
+    fn column_paragraph(id: u32, text: &str, left: i64) -> torcular_layout::Paragraph {
+        torcular_layout::Paragraph {
+            id,
+            src_page: 1,
+            blocks: vec![id as usize],
+            region: Rect::new(left, 660_000_000, left + 220_000_000, 700_000_000),
+            size_pt: 10.0,
+            style_id: 0,
+            class: SemClass::Body,
+            text: torcular_layout::SegText::plain(text.to_string()),
+            translation: None,
+            fit: None,
+            status: ParagraphStatus::Translated,
+            line_anchored: false,
+            has_vertical_line: false,
+            cell: false,
+        }
+    }
+
+    #[test]
+    fn xy_cut_orders_two_columns_after_a_full_width_band() {
+        // Emission order is interleaved (L1, R1, L2, R2) under a full-width
+        // header band.  XY-Cut reads the header first, then the left column,
+        // then the right one; running it twice must be a no-op.
+        let mut paragraphs = vec![
+            column_paragraph(0, "Header", 72_000_000),
+            column_paragraph(1, "Left one", 72_000_000),
+            column_paragraph(2, "Right one", 330_000_000),
+            column_paragraph(3, "Left two", 72_000_000),
+            column_paragraph(4, "Right two", 330_000_000),
+        ];
+        // The header spans the page width, so it is its own band.
+        paragraphs[0].region = Rect::new(72_000_000, 720_000_000, 540_000_000, 740_000_000);
+        paragraphs[1].region = Rect::new(72_000_000, 690_000_000, 292_000_000, 700_000_000);
+        paragraphs[3].region = Rect::new(72_000_000, 670_000_000, 292_000_000, 680_000_000);
+        paragraphs[2].region = Rect::new(330_000_000, 690_000_000, 540_000_000, 700_000_000);
+        paragraphs[4].region = Rect::new(330_000_000, 670_000_000, 540_000_000, 680_000_000);
+        let mut source_lines = vec![Vec::new(); paragraphs.len()];
+
+        assert!(order_paragraphs_xy_cut(&mut paragraphs, &mut source_lines));
+        let texts: Vec<String> = paragraphs
+            .iter()
+            .map(|paragraph| paragraph.text.translatable_text())
+            .collect();
+        assert_eq!(texts, ["Header", "Left one", "Left two", "Right one", "Right two"]);
+        // Idempotent: the order already matches XY-Cut, so nothing moves.
+        assert!(!order_paragraphs_xy_cut(&mut paragraphs, &mut source_lines));
+    }
+#[test]
+    fn role_table_skips_furniture_formulas_code_and_tables() {
+        let ir = DocIr {
+            pages: vec![torcular_layout::SemPage {
+                index: 1,
+                size: [612_000_000, 792_000_000],
+                paragraphs: [
+                    (SemClass::Formula, "E = mc^2"),
+                    (SemClass::Code, "let x = 1;"),
+                    (SemClass::Table, "1 2 3"),
+                    (SemClass::Header, "Page 1"),
+                    (SemClass::Footer, "1"),
+                ]
+                .into_iter()
+                .enumerate()
+                .map(|(index, (class, text))| {
+                    let mut paragraph = torcular_layout::Paragraph {
+                        id: index as u32,
+                        src_page: 1,
+                        blocks: vec![index],
+                        region: Rect::new(72_000_000, 700_000_000, 500_000_000, 720_000_000),
+                        size_pt: 10.0,
+                        style_id: 0,
+                        class,
+                        text: torcular_layout::SegText::plain(text.to_string()),
+                        translation: None,
+                        fit: None,
+                        status: ParagraphStatus::Untranslated,
+                        line_anchored: false,
+                        has_vertical_line: false,
+                        cell: false,
+                    };
+                    paragraph.status = ParagraphStatus::Untranslated;
+                    paragraph
+                })
+                .collect(),
+            }],
+            styles: Vec::new(),
+        };
+        let log = translate_decisions_jsonl(&ir, "native", &[]);
+        for line in log.lines() {
+            let value: serde_json::Value = serde_json::from_str(line).expect("decision json");
+            assert_eq!(value["action"], "skip_policy", "{value}");
+            assert_eq!(value["status"], "untranslated", "{value}");
+        }
+        assert_eq!(log.lines().count(), 5);
+    }
