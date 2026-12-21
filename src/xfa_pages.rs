@@ -1729,7 +1729,8 @@ mod tests {
         list.ops
             .iter()
             .filter_map(|op| match op {
-                torcular_render::DrawOp::Path { bbox, .. } => {
+                torcular_render::DrawOp::Path { bbox, .. }
+                | torcular_render::DrawOp::GlyphPath { bbox, .. } => {
                     Some((bbox.left, bbox.bottom, bbox.right, bbox.top))
                 }
                 _ => None,
