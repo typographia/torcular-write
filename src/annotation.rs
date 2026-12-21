@@ -8,6 +8,7 @@
 
 use skrifa::instance::{LocationRef, Size};
 use skrifa::{FontRef, MetadataProvider};
+use torcular_content::appearance::{escape_literal, wrap_text, wrap_text_measured};
 use torcular_content::interp::generate_text_field_appearance;
 use torcular_content::metadata::decode_pdf_string;
 use torcular_content::{Font, FontSearch};
@@ -373,44 +374,6 @@ fn generate_free_text_appearance_with_face(
     Ok(content.into_bytes())
 }
 
-/// Greedy wrap for measured text: split on spaces, and break a word that alone
-/// exceeds the line at character boundaries (CJK has no spaces to break at).
-fn wrap_text_measured(text: &str, fits: &mut impl FnMut(&str) -> bool) -> Vec<String> {
-    let mut lines = Vec::new();
-    for paragraph in text.split('\n') {
-        let mut current = String::new();
-        for word in paragraph.split(' ') {
-            let candidate = if current.is_empty() {
-                word.to_string()
-            } else {
-                format!("{current} {word}")
-            };
-            if fits(&candidate) || current.is_empty() && fits(word) {
-                current = candidate;
-                continue;
-            }
-            if !current.is_empty() {
-                lines.push(std::mem::take(&mut current));
-                if fits(word) {
-                    current = word.to_string();
-                    continue;
-                }
-            }
-            for ch in word.chars() {
-                let candidate = format!("{current}{ch}");
-                if current.is_empty() || fits(&candidate) {
-                    current.push(ch);
-                } else {
-                    lines.push(std::mem::take(&mut current));
-                    current.push(ch);
-                }
-            }
-        }
-        lines.push(current);
-    }
-    lines
-}
-
 /// Background and border of an appearance stream, shared by both text paths.
 fn appearance_background(spec: &FreeTextAnnotation, width: f32, height: f32) -> String {
     let mut content = String::new();
@@ -435,29 +398,6 @@ fn appearance_background(spec: &FreeTextAnnotation, width: f32, height: f32) -> 
         ));
     }
     content
-}
-
-/// Greedy word wrap driven by a caller-supplied width predicate.
-fn wrap_text(text: &str, fits: &mut impl FnMut(&str) -> bool) -> Vec<String> {
-    let mut lines = Vec::new();
-    for paragraph in text.split('\n') {
-        let mut current = String::new();
-        for word in paragraph.split(' ') {
-            let candidate = if current.is_empty() {
-                word.to_string()
-            } else {
-                format!("{current} {word}")
-            };
-            if fits(&candidate) || current.is_empty() {
-                current = candidate;
-            } else {
-                lines.push(std::mem::take(&mut current));
-                current = word.to_string();
-            }
-        }
-        lines.push(current);
-    }
-    lines
 }
 
 /// One Ink annotation to create.  Stroke points are in page-space points;
@@ -978,12 +918,6 @@ pub fn create_stamp_annotation(
     })
 }
 
-fn escape_literal(text: &str) -> String {
-    text.replace('\\', "\\\\")
-        .replace('(', "\\(")
-        .replace(')', "\\)")
-}
-
 /// Regenerates /AP appearances for widgets that carry a rich-text /RV value.
 ///
 /// Acrobat writes /RV for styled text fields and regenerates the appearance
@@ -1125,7 +1059,7 @@ fn rich_text_resources(document: &mut Document) -> Dictionary {
     resources.set("Font", Object::Dictionary(fonts));
     resources
 }
-fn page_object_id(document: &Document, page: u32) -> Result<ObjectId, String> {
+pub(crate) fn page_object_id(document: &Document, page: u32) -> Result<ObjectId, String> {
     let info =
         torcular_content::document_info(document).map_err(|error| format!("page tree: {error}"))?;
     info.pages
@@ -1135,7 +1069,7 @@ fn page_object_id(document: &Document, page: u32) -> Result<ObjectId, String> {
         .ok_or_else(|| format!("page {page} not found (1..={})", info.pages.len()))
 }
 
-fn attach_to_page(
+pub(crate) fn attach_to_page(
     document: &mut Document,
     page_id: ObjectId,
     annot_id: ObjectId,
@@ -1181,6 +1115,8 @@ fn attach_to_page(
 /// Applies an arbitrary document edit and writes the result through the same
 /// save path as the FreeText writer (incremental mode preserves the prefix
 /// and refuses signature-bearing inputs).
+// The closure mutates the object graph directly; `EditTransaction::save_document`
+// owns the save path (A3).
 pub fn write_with_edit(
     input: &PdfFile,
     incremental: bool,
@@ -1194,7 +1130,7 @@ pub fn write_with_edit(
         .map_err(|error| WriteError::Parse(error.to_string()))?;
     let original = incremental.then(|| document.clone());
     edit(&mut document).map_err(WriteError::Edit)?;
-    crate::save_edited(input, original, document)
+    crate::edit::EditTransaction::save_document(document, input, original).map_err(crate::WriteError::from)
 }
 
 pub fn write_with_annotations(
@@ -1208,11 +1144,18 @@ pub fn write_with_annotations(
     let mut document = input
         .document()
         .map_err(|error| WriteError::Parse(error.to_string()))?;
-    let original = incremental.then(|| document.clone());
+    let base = incremental.then(|| document.clone());
     for spec in specs {
         create_free_text_annotation(&mut document, spec).map_err(crate::WriteError::Edit)?;
     }
-    crate::save_edited(input, original, document)
+    let mode = if incremental {
+        crate::edit::SaveMode::Incremental
+    } else {
+        crate::edit::SaveMode::Full
+    };
+    let transaction =
+        crate::edit::EditTransaction::from_file_with_base(&mut document, input, base);
+    transaction.save(mode).map_err(crate::WriteError::from)
 }
 
 /// Where an annotation dictionary lives.
@@ -2899,6 +2842,7 @@ pub fn update_widget_values(
 
 /// Applies choice/button edits and serialises the result with the same
 /// mode/signature rules as the other write paths.
+// The mutation owns its walk; `EditTransaction::save_document` owns the save path (A3).
 pub fn write_with_widget_values(
     input: &PdfFile,
     edits: &[WidgetValueEdit],
@@ -2913,7 +2857,7 @@ pub fn write_with_widget_values(
         .map_err(|error| WriteError::Parse(error.to_string()))?;
     let original = (mode == crate::WriteMode::Incremental).then(|| document.clone());
     update_widget_values(&mut document, edits, search)?;
-    crate::save_edited(input, original, document)
+    crate::edit::EditTransaction::save_document(document, input, original).map_err(crate::WriteError::from)
 }
 
 /// Why a text widget cannot be edited: the field is not a writable text
@@ -3191,6 +3135,35 @@ mod tests {
             rect: [72.0, 600.0, 300.0, 660.0],
             text: "translated text".to_string(),
             ..FreeTextAnnotation::default()
+        }
+    }
+
+    /// The pre-A3 implementation, kept for one commit to prove byte identity.
+    fn legacy_write_with_annotations(
+        input: &PdfFile,
+        specs: &[FreeTextAnnotation],
+        incremental: bool,
+    ) -> Result<Vec<u8>, crate::WriteError> {
+        if input.version.is_none() {
+            return Err(WriteError::NotPdf);
+        }
+        let mut document = input
+            .document()
+            .map_err(|error| WriteError::Parse(error.to_string()))?;
+        let original = incremental.then(|| document.clone());
+        for spec in specs {
+            create_free_text_annotation(&mut document, spec).map_err(crate::WriteError::Edit)?;
+        }
+        crate::edit::EditTransaction::save_document(document, input, original).map_err(crate::WriteError::from)
+    }
+
+    #[test]
+    fn transaction_output_matches_the_legacy_annotation_writer() {
+        let input = sample_pdf();
+        for incremental in [false, true] {
+            let legacy = legacy_write_with_annotations(&input, &[spec()], incremental).unwrap();
+            let migrated = write_with_annotations(&input, &[spec()], incremental).unwrap();
+            assert_eq!(legacy, migrated, "incremental = {incremental}");
         }
     }
 

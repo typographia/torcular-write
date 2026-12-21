@@ -1,0 +1,1004 @@
+//! Redaction apply (T11).
+//!
+//! Implements ISO 32000-1 §12.5.6.23's "apply redaction" as four ordered
+//! effects per region: remove the text painted under it, drop the annotations
+//! that intersect it, paint an opaque fill over it, and collect the objects
+//! that the edit made unreachable.
+//!
+//! The text removal is the translation kernel's show-operator selection
+//! ([`crate::translate::strip_text_spans_in_place`] over [`crate::select`]), so
+//! a redaction and a translation delete a line the same way.  Content splice
+//! and save go through [`crate::content_edit`] and [`crate::edit`] — this
+//! module owns no second writer.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use torcular_content::substitute::FontSearch;
+use torcular_layout::Rect;
+use torcular_syntax::lopdf::content::Content;
+use torcular_syntax::lopdf::{Dictionary, ObjectId};
+use torcular_syntax::{Document, Object, PdfFile};
+
+use crate::content_edit::append_content_stream;
+use crate::edit::{EditError, EditTransaction, SaveMode};
+use crate::translate::strip_text_spans_in_place;
+use crate::WriteError;
+
+/// One rectangle to redact, in PDF user space (bottom-left origin, points).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RedactionRegion {
+    /// 1-based page number.
+    pub page: u32,
+    /// `[left, bottom, right, top]` in points.
+    pub rect: [f64; 4],
+}
+
+/// What the caller wants redacted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RedactionPlan {
+    /// Explicit regions.  Ignored when `from_annotations` is set.
+    pub regions: Vec<RedactionRegion>,
+    /// Drop annotations whose `/Rect` intersects a region.  A `/Redact` mark
+    /// used as the source is always dropped.
+    pub remove_annotations: bool,
+    /// Opaque fill painted over each region (default white).
+    pub fill: [f64; 3],
+    /// Build the regions from the document's `/Redact` annotations instead of
+    /// `regions`.
+    pub from_annotations: bool,
+}
+
+impl Default for RedactionPlan {
+    fn default() -> Self {
+        Self {
+            regions: Vec::new(),
+            remove_annotations: true,
+            fill: [1.0, 1.0, 1.0],
+            from_annotations: false,
+        }
+    }
+}
+
+/// What [`apply_redactions`] did.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RedactionReport {
+    /// Pages that carried at least one region.
+    pub pages_touched: usize,
+    /// Text-showing operators deleted.
+    pub operations_removed: usize,
+    /// Annotations dropped from `/Annots` arrays.
+    pub annotations_removed: usize,
+    /// Objects removed because the edit made them unreachable.
+    pub objects_removed: usize,
+    /// `true` when the output kept the original bytes as a prefix.  Redaction
+    /// currently always performs a full rewrite because it removes objects.
+    pub saved_incrementally: bool,
+}
+
+/// A typed redaction failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RedactionError {
+    /// The input is not a PDF.
+    NotPdf,
+    /// The input is encrypted; write-time crypto is out of scope.
+    EncryptedInput,
+    /// The document could not be parsed.
+    Parse,
+    /// A requested 1-based page does not exist.
+    PageNotFound(u32),
+    /// The object graph has no `/Root` catalog.
+    MissingCatalog,
+    /// A content/resource edit failed.
+    Write(WriteError),
+    /// The transaction could not save the edited graph.
+    Transaction(EditError),
+}
+
+impl std::fmt::Display for RedactionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotPdf => write!(f, "not a PDF file"),
+            Self::EncryptedInput => write!(f, "encrypted input cannot be redacted"),
+            Self::Parse => write!(f, "document parse failed"),
+            Self::PageNotFound(page) => write!(f, "page {page} not found"),
+            Self::MissingCatalog => write!(f, "document has no catalog"),
+            Self::Write(error) => write!(f, "{error}"),
+            Self::Transaction(error) => write!(f, "{error}"),
+        }
+    }
+}
+
+impl std::error::Error for RedactionError {}
+
+impl From<WriteError> for RedactionError {
+    fn from(error: WriteError) -> Self {
+        Self::Write(error)
+    }
+}
+
+impl From<EditError> for RedactionError {
+    fn from(error: EditError) -> Self {
+        Self::Transaction(error)
+    }
+}
+
+/// Applies a redaction plan and returns the rewritten PDF plus a report.
+pub fn apply_redactions(
+    document_bytes: &[u8],
+    plan: &RedactionPlan,
+) -> Result<(Vec<u8>, RedactionReport), RedactionError> {
+    let file = PdfFile::from_bytes(document_bytes.to_vec());
+    if file.version.is_none() {
+        return Err(RedactionError::NotPdf);
+    }
+    if file.was_encrypted().unwrap_or(false) {
+        return Err(RedactionError::EncryptedInput);
+    }
+    let mut document = file.document().map_err(|_| RedactionError::Parse)?;
+    let base = document.clone();
+    let pages = document.get_pages();
+
+    let by_page = if plan.from_annotations {
+        redact_rects_from_annotations(&document, &pages)
+    } else {
+        let mut by_page: BTreeMap<u32, Vec<[f64; 4]>> = BTreeMap::new();
+        for region in &plan.regions {
+            if !pages.contains_key(&region.page) {
+                return Err(RedactionError::PageNotFound(region.page));
+            }
+            by_page
+                .entry(region.page)
+                .or_default()
+                .push(normalize(region.rect));
+        }
+        by_page
+    };
+
+    let mut report = RedactionReport {
+        pages_touched: by_page.len(),
+        ..RedactionReport::default()
+    };
+    let search = FontSearch::default();
+
+    for (page, rects) in &by_page {
+        let page_id = pages[page];
+        let selection: Vec<Rect> = rects.iter().map(|rect| rect_micro(*rect)).collect();
+        let stats = strip_text_spans_in_place(&mut document, page_id, &selection, &search)?;
+        report.operations_removed += stats.selected_show_ops;
+
+        report.annotations_removed +=
+            filter_annotations(&mut document, page_id, rects, plan.remove_annotations)?;
+
+        let paint = paint_stream(rects, plan.fill);
+        append_content_stream(&mut document, page_id, &paint)?;
+    }
+
+    // Images wholly inside a region are no longer painted: prune their
+    // resource entries, then let the reachability sweep delete the payload.
+    let mut doomed_images: BTreeSet<ObjectId> = BTreeSet::new();
+    for (page, rects) in &by_page {
+        collect_images_in_regions(&document, pages[page], rects, &mut doomed_images);
+    }
+    if !doomed_images.is_empty() {
+        let mut visited = BTreeSet::new();
+        for page in by_page.keys() {
+            prune_page_resources(&mut document, pages[page], &doomed_images, &mut visited);
+        }
+    }
+
+    let reachable = reachable_objects(&document).ok_or(RedactionError::MissingCatalog)?;
+    let all_ids: Vec<ObjectId> = document.objects.keys().copied().collect();
+    for id in all_ids {
+        if !reachable.contains(&id) {
+            let structural = document
+                .get_object(id)
+                .ok()
+                .and_then(|object| object.as_stream().ok())
+                .and_then(|stream| stream.dict.get(b"Type").ok())
+                .and_then(|value| value.as_name().ok())
+                .is_some_and(|name| name == b"XRef" || name == b"ObjStm");
+            if document.remove_object(&id).is_ok() && !structural {
+                report.objects_removed += 1;
+            }
+        }
+    }
+
+    let transaction = EditTransaction::from_file_with_base(&mut document, &file, Some(base));
+    let bytes = transaction.save(SaveMode::Full)?;
+    report.saved_incrementally = false;
+    Ok((bytes, report))
+}
+
+fn normalize(rect: [f64; 4]) -> [f64; 4] {
+    [
+        rect[0].min(rect[2]),
+        rect[1].min(rect[3]),
+        rect[0].max(rect[2]),
+        rect[1].max(rect[3]),
+    ]
+}
+
+fn rect_micro(rect: [f64; 4]) -> Rect {
+    let rect = normalize(rect);
+    Rect::new(
+        (rect[0] * 1_000_000.0).round() as i64,
+        (rect[1] * 1_000_000.0).round() as i64,
+        (rect[2] * 1_000_000.0).round() as i64,
+        (rect[3] * 1_000_000.0).round() as i64,
+    )
+}
+
+fn paint_stream(regions: &[[f64; 4]], fill: [f64; 3]) -> Vec<u8> {
+    let mut out = String::new();
+    for region in regions {
+        let [left, bottom, right, top] = normalize(*region);
+        out.push_str(&format!(
+            "q\n{} {} {} rg\n{} {} {} {} re\nf\nQ\n",
+            fill[0],
+            fill[1],
+            fill[2],
+            left,
+            bottom,
+            (right - left).max(0.0),
+            (top - bottom).max(0.0)
+        ));
+    }
+    out.into_bytes()
+}
+
+/// Rectangles of every `/Redact` annotation, keyed by page.
+fn redact_rects_from_annotations(
+    document: &Document,
+    pages: &BTreeMap<u32, ObjectId>,
+) -> BTreeMap<u32, Vec<[f64; 4]>> {
+    let mut by_page: BTreeMap<u32, Vec<[f64; 4]>> = BTreeMap::new();
+    for (index, page_id) in pages {
+        let Ok(page) = document.get_dictionary(*page_id) else {
+            continue;
+        };
+        let Some(annots) = page.get(b"Annots").ok().cloned() else {
+            continue;
+        };
+        let Some(array) = resolve_array(document, &annots) else {
+            continue;
+        };
+        for entry in array {
+            let Some(dict) = resolve_annotation_dict(document, entry) else {
+                continue;
+            };
+            let is_redact = dict
+                .get(b"Subtype")
+                .ok()
+                .and_then(|value| value.as_name().ok())
+                == Some(b"Redact".as_slice());
+            if !is_redact {
+                continue;
+            }
+            if let Some(rect) = dict
+                .get(b"Rect")
+                .ok()
+                .and_then(|value| numeric_quad(document, value))
+            {
+                by_page.entry(*index).or_default().push(normalize(rect));
+            }
+        }
+    }
+    by_page
+}
+
+fn filter_annotations(
+    document: &mut Document,
+    page_id: ObjectId,
+    regions: &[[f64; 4]],
+    remove_annotations: bool,
+) -> Result<usize, RedactionError> {
+    let page = document
+        .get_dictionary(page_id)
+        .map_err(|_| RedactionError::PageNotFound(0))?
+        .clone();
+    let Some(annots) = page.get(b"Annots").ok().cloned() else {
+        return Ok(0);
+    };
+    let Some(array) = resolve_array(document, &annots) else {
+        return Ok(0);
+    };
+    let mut kept = Vec::with_capacity(array.len());
+    let mut removed = 0usize;
+    for entry in array {
+        let dict = resolve_annotation_dict(document, &entry);
+        let intersects = dict
+            .and_then(|dict| dict.get(b"Rect").ok())
+            .and_then(|value| numeric_quad(document, value))
+            .is_some_and(|rect| rect_intersects(rect, regions));
+        let is_redact = dict
+            .and_then(|dict| dict.get(b"Subtype").ok())
+            .and_then(|value| value.as_name().ok())
+            == Some(b"Redact".as_slice());
+        if intersects && (is_redact || remove_annotations) {
+            removed += 1;
+        } else {
+            kept.push(entry.clone());
+        }
+    }
+    if removed > 0 {
+        let page = document
+            .get_dictionary_mut(page_id)
+            .map_err(|_| RedactionError::PageNotFound(0))?;
+        page.set("Annots", Object::Array(kept));
+    }
+    Ok(removed)
+}
+
+fn resolve_annotation_dict<'a>(document: &'a Document, entry: &'a Object) -> Option<&'a Dictionary> {
+    match entry {
+        Object::Reference(id) => document.get_dictionary(*id).ok(),
+        Object::Dictionary(dict) => Some(dict),
+        _ => None,
+    }
+}
+
+fn resolve_array<'a>(document: &'a Document, value: &'a Object) -> Option<&'a Vec<Object>> {
+    match value {
+        Object::Reference(id) => document.get_object(*id).ok()?.as_array().ok(),
+        _ => value.as_array().ok(),
+    }
+}
+
+fn numeric_quad(document: &Document, value: &Object) -> Option<[f64; 4]> {
+    let array = match value {
+        Object::Reference(id) => document.get_object(*id).ok()?.as_array().ok()?,
+        _ => value.as_array().ok()?,
+    };
+    let mut numbers = Vec::with_capacity(4);
+    for item in array {
+        let item = match item {
+            Object::Reference(id) => document.get_object(*id).ok()?,
+            other => other,
+        };
+        let number = match item {
+            Object::Integer(value) => *value as f64,
+            Object::Real(value) => f64::from(*value),
+            _ => return None,
+        };
+        numbers.push(number);
+    }
+    (numbers.len() >= 4).then(|| [numbers[0], numbers[1], numbers[2], numbers[3]])
+}
+
+fn rect_intersects(rect: [f64; 4], regions: &[[f64; 4]]) -> bool {
+    let rect = normalize(rect);
+    regions.iter().any(|region| {
+        let region = normalize(*region);
+        rect[0] < region[2] && region[0] < rect[2] && rect[1] < region[3] && region[1] < rect[3]
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Image XObject collection and resource pruning.
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+struct Matrix([f64; 6]);
+
+impl Matrix {
+    const IDENTITY: Self = Self([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+
+    /// `self` first, then `outer`.
+    fn then(self, outer: Self) -> Self {
+        let [a1, b1, c1, d1, e1, f1] = self.0;
+        let [a2, b2, c2, d2, e2, f2] = outer.0;
+        Self([
+            a1 * a2 + b1 * c2,
+            a1 * b2 + b1 * d2,
+            c1 * a2 + d1 * c2,
+            c1 * b2 + d1 * d2,
+            e1 * a2 + f1 * c2 + e2,
+            e1 * b2 + f1 * d2 + f2,
+        ])
+    }
+
+    fn apply(self, x: f64, y: f64) -> (f64, f64) {
+        let [a, b, c, d, e, f] = self.0;
+        (a * x + c * y + e, b * x + d * y + f)
+    }
+}
+
+fn collect_images_in_regions(
+    document: &Document,
+    page_id: ObjectId,
+    regions: &[[f64; 4]],
+    out: &mut BTreeSet<ObjectId>,
+) {
+    let Ok(page) = document.get_dictionary(page_id) else {
+        return;
+    };
+    let Some(resources) = effective_resources(document, page) else {
+        return;
+    };
+    let mut form_stack = Vec::new();
+    for stream_id in document.get_page_contents(page_id) {
+        let Some(data) = document
+            .get_object(stream_id)
+            .ok()
+            .and_then(|object| object.as_stream().ok())
+            .and_then(|stream| stream.get_plain_content().ok())
+        else {
+            continue;
+        };
+        walk_do(
+            document,
+            &data,
+            &resources,
+            Matrix::IDENTITY,
+            regions,
+            out,
+            &mut form_stack,
+            0,
+        );
+    }
+}
+
+fn walk_do(
+    document: &Document,
+    data: &[u8],
+    resources: &Object,
+    start: Matrix,
+    regions: &[[f64; 4]],
+    out: &mut BTreeSet<ObjectId>,
+    form_stack: &mut Vec<ObjectId>,
+    depth: usize,
+) {
+    if depth > 8 {
+        return;
+    }
+    let Ok(content) = Content::decode(data) else {
+        return;
+    };
+    let mut ctm = start;
+    let mut saved: Vec<Matrix> = Vec::new();
+    for operation in &content.operations {
+        match operation.operator.as_ref() {
+            "q" => saved.push(ctm),
+            "Q" => {
+                if let Some(matrix) = saved.pop() {
+                    ctm = matrix;
+                }
+            }
+            "cm" => {
+                if let Some(matrix) = matrix_from_numbers(&operation.operands) {
+                    ctm = matrix.then(ctm);
+                }
+            }
+            "Do" => {
+                let Some(name) = operation
+                    .operands
+                    .first()
+                    .and_then(|value| value.as_name().ok())
+                else {
+                    continue;
+                };
+                let Some((id, stream)) = resolve_xobject(document, resources, name) else {
+                    continue;
+                };
+                let subtype = stream
+                    .dict
+                    .get(b"Subtype")
+                    .ok()
+                    .and_then(|value| value.as_name().ok());
+                match subtype {
+                    Some(name) if name == b"Image" => {
+                        if let Some(id) = id {
+                            if wholly_inside(unit_square(ctm), regions) {
+                                out.insert(id);
+                            }
+                        }
+                    }
+                    Some(name) if name == b"Form" => {
+                        if let Some(id) = id {
+                            if form_stack.contains(&id) {
+                                continue;
+                            }
+                            form_stack.push(id);
+                        }
+                        let matrix = stream
+                            .dict
+                            .get(b"Matrix")
+                            .ok()
+                            .and_then(|value| matrix_object(document, value))
+                            .unwrap_or(Matrix::IDENTITY);
+                        let form_resources = stream
+                            .dict
+                            .get(b"Resources")
+                            .ok()
+                            .cloned()
+                            .unwrap_or_else(|| resources.clone());
+                        if let Ok(form_data) = stream.get_plain_content() {
+                            walk_do(
+                                document,
+                                &form_data,
+                                &form_resources,
+                                matrix.then(ctm),
+                                regions,
+                                out,
+                                form_stack,
+                                depth + 1,
+                            );
+                        }
+                        if id.is_some() {
+                            form_stack.pop();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn resolve_xobject<'a>(
+    document: &'a Document,
+    resources: &'a Object,
+    name: &[u8],
+) -> Option<(Option<ObjectId>, &'a torcular_syntax::lopdf::Stream)> {
+    let resources = resolve_dict_ref(document, resources)?;
+    let xobjects = resources.get(b"XObject").ok()?;
+    let xobjects = resolve_dict_ref(document, xobjects)?;
+    let value = xobjects.get(name).ok()?;
+    match value {
+        Object::Reference(id) => Some((Some(*id), document.get_object(*id).ok()?.as_stream().ok()?)),
+        Object::Stream(stream) => Some((None, stream)),
+        _ => None,
+    }
+}
+
+fn resolve_dict_ref<'a>(document: &'a Document, value: &'a Object) -> Option<&'a Dictionary> {
+    match value {
+        Object::Reference(id) => document.get_dictionary(*id).ok(),
+        Object::Dictionary(dict) => Some(dict),
+        _ => None,
+    }
+}
+
+fn unit_square(matrix: Matrix) -> [f64; 4] {
+    let corners = [
+        matrix.apply(0.0, 0.0),
+        matrix.apply(1.0, 0.0),
+        matrix.apply(1.0, 1.0),
+        matrix.apply(0.0, 1.0),
+    ];
+    let mut out = [
+        f64::INFINITY,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    for (x, y) in corners {
+        out[0] = out[0].min(x);
+        out[1] = out[1].min(y);
+        out[2] = out[2].max(x);
+        out[3] = out[3].max(y);
+    }
+    out
+}
+
+fn wholly_inside(box_: [f64; 4], regions: &[[f64; 4]]) -> bool {
+    const EPSILON: f64 = 0.5;
+    regions.iter().any(|region| {
+        let region = normalize(*region);
+        box_[0] >= region[0] - EPSILON
+            && box_[1] >= region[1] - EPSILON
+            && box_[2] <= region[2] + EPSILON
+            && box_[3] <= region[3] + EPSILON
+    })
+}
+
+fn matrix_from_numbers(operands: &[Object]) -> Option<Matrix> {
+    let values: Vec<f64> = operands
+        .iter()
+        .filter_map(|value| match value {
+            Object::Integer(number) => Some(*number as f64),
+            Object::Real(number) => Some(f64::from(*number)),
+            _ => None,
+        })
+        .collect();
+    if values.len() < 6 {
+        return None;
+    }
+    let values = &values[values.len() - 6..];
+    Some(Matrix([
+        values[0], values[1], values[2], values[3], values[4], values[5],
+    ]))
+}
+
+fn matrix_object(document: &Document, value: &Object) -> Option<Matrix> {
+    let array = match value {
+        Object::Reference(id) => document.get_object(*id).ok()?.as_array().ok()?,
+        _ => value.as_array().ok()?,
+    };
+    matrix_from_numbers(array)
+}
+
+fn prune_page_resources(
+    document: &mut Document,
+    page_id: ObjectId,
+    remove: &BTreeSet<ObjectId>,
+    visited: &mut BTreeSet<ObjectId>,
+) {
+    let Ok(page) = document.get_dictionary(page_id).cloned() else {
+        return;
+    };
+    let Ok(resources) = page.get(b"Resources").cloned() else {
+        return;
+    };
+    prune_resource_scope(document, &resources, remove, visited);
+}
+
+fn prune_resource_scope(
+    document: &mut Document,
+    resources: &Object,
+    remove: &BTreeSet<ObjectId>,
+    visited: &mut BTreeSet<ObjectId>,
+) {
+    let Ok(resources_id) = resources.as_reference() else {
+        return;
+    };
+    if !visited.insert(resources_id) {
+        return;
+    }
+    let Ok(mut dict) = document.get_dictionary(resources_id).cloned() else {
+        return;
+    };
+    let Ok(xobject_value) = dict.get(b"XObject").cloned() else {
+        return;
+    };
+    let (xobject_id, mut xobjects) = match &xobject_value {
+        Object::Reference(id) => match document.get_dictionary(*id).cloned() {
+            Ok(dict) => (Some(*id), dict),
+            Err(_) => return,
+        },
+        _ => match xobject_value.as_dict() {
+            Ok(dict) => (None, dict.clone()),
+            Err(_) => return,
+        },
+    };
+
+    let mut remove_names: Vec<Vec<u8>> = Vec::new();
+    let mut forms: Vec<ObjectId> = Vec::new();
+    for (name, value) in xobjects.iter() {
+        let Ok(id) = value.as_reference() else {
+            continue;
+        };
+        if remove.contains(&id) {
+            remove_names.push(name.as_slice().to_vec());
+            continue;
+        }
+        if document
+            .get_object(id)
+            .ok()
+            .and_then(|object| object.as_stream().ok())
+            .is_some_and(|stream| {
+                stream
+                    .dict
+                    .get(b"Subtype")
+                    .ok()
+                    .and_then(|value| value.as_name().ok())
+                    == Some(b"Form".as_slice())
+            })
+        {
+            forms.push(id);
+        }
+    }
+    for name in remove_names {
+        xobjects.remove(&name);
+    }
+    match xobject_id {
+        Some(id) => document.set_object(id, Object::Dictionary(xobjects)),
+        None => {
+            dict.set("XObject", Object::Dictionary(xobjects));
+            document.set_object(resources_id, Object::Dictionary(dict));
+        }
+    }
+
+    for form_id in forms {
+        let Some(stream) = document
+            .get_object(form_id)
+            .ok()
+            .and_then(|object| object.as_stream().ok())
+            .cloned()
+        else {
+            continue;
+        };
+        if let Ok(form_resources) = stream.dict.get(b"Resources").cloned() {
+            prune_resource_scope(document, &form_resources, remove, visited);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reachability sweep.
+// ---------------------------------------------------------------------------
+
+fn reachable_objects(document: &Document) -> Option<BTreeSet<ObjectId>> {
+    let root = document.trailer.get(b"Root").ok()?;
+    let mut stack = Vec::new();
+    collect_refs(root, &mut stack);
+    for key in [b"Info".as_slice(), b"Encrypt"] {
+        if let Ok(value) = document.trailer.get(key) {
+            collect_refs(value, &mut stack);
+        }
+    }
+    let mut seen = BTreeSet::new();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let Ok(object) = document.get_object(id) else {
+            continue;
+        };
+        collect_refs(object, &mut stack);
+    }
+    Some(seen)
+}
+
+fn collect_refs(object: &Object, out: &mut Vec<ObjectId>) {
+    match object {
+        Object::Reference(id) => out.push(*id),
+        Object::Array(array) => {
+            for item in array {
+                collect_refs(item, out);
+            }
+        }
+        Object::Dictionary(dict) => {
+            for (_key, value) in dict.iter() {
+                collect_refs(value, out);
+            }
+        }
+        Object::Stream(stream) => {
+            for (_key, value) in stream.dict.iter() {
+                collect_refs(value, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn effective_resources(document: &Document, page: &Dictionary) -> Option<Object> {
+    let mut current = Some(page.clone());
+    let mut guard = 0;
+    while let Some(dict) = current {
+        guard += 1;
+        if guard > 64 {
+            return None;
+        }
+        if let Ok(value) = dict.get(b"Resources") {
+            return Some(value.clone());
+        }
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|value| value.as_reference().ok())
+            .and_then(|id| document.get_dictionary(id).ok())
+            .cloned();
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use torcular_content::substitute::FontSearch;
+    use torcular_syntax::lopdf::{dictionary, Dictionary, Stream};
+
+    fn sample_pdf() -> Vec<u8> {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let font_id = document.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+            "Encoding" => "WinAnsiEncoding",
+        });
+        let image_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            vec![0, 0, 0],
+        ));
+        let resources_id = document.add_object(dictionary! {
+            "Font" => dictionary! { "F1" => font_id },
+            "XObject" => dictionary! { "Im1" => image_id },
+        });
+        let content = b"q 0.2 0.4 0.9 rg 20 20 572 752 re f Q\n\
+q 1 0 0 1 100 300 cm BT /F1 12 Tf 0 0 Td (SECRET) Tj ET Q\n\
+BT /F1 12 Tf 100 500 Td (PUBLIC) Tj ET\n\
+q 100 0 0 100 100 170 cm /Im1 Do Q"
+            .to_vec();
+        let content_id = document.add_object(Stream::new(dictionary! {}, content));
+        let redact_id = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Redact",
+            "Rect" => vec![90.into(), 280.into(), 220.into(), 320.into()],
+        });
+        let highlight_in = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Highlight",
+            "Rect" => vec![100.into(), 200.into(), 180.into(), 260.into()],
+        });
+        let highlight_out = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Highlight",
+            "Rect" => vec![100.into(), 600.into(), 180.into(), 650.into()],
+        });
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => resources_id,
+            "Contents" => content_id,
+            "Annots" => vec![
+                Object::Reference(redact_id),
+                Object::Reference(highlight_in),
+                Object::Reference(highlight_out),
+            ],
+        });
+        let pages = dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(page_id)],
+            "Count" => 1,
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+        };
+        document.objects.insert(pages_id, Object::Dictionary(pages));
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        bytes
+    }
+
+    fn plan() -> RedactionPlan {
+        RedactionPlan {
+            regions: vec![RedactionRegion {
+                page: 1,
+                rect: [80.0, 150.0, 260.0, 330.0],
+            }],
+            remove_annotations: true,
+            fill: [1.0, 1.0, 1.0],
+            from_annotations: false,
+        }
+    }
+
+    fn page_text(bytes: &[u8]) -> String {
+        let document = Document::load_mem(bytes).unwrap();
+        let info = torcular_content::document_info(&document).unwrap();
+        let page = &info.pages[0];
+        let mut interpreter = torcular_content::Interpreter::for_page_with_search(
+            &document,
+            page.object_id,
+            page.index,
+            page.page_box.clone(),
+            &FontSearch::default(),
+        );
+        interpreter.run_page(&document, page.object_id).unwrap();
+        let (layout, _) = interpreter.finish_page();
+        layout
+            .build_pdfium_text_page()
+            .lines
+            .iter()
+            .map(|line| line.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn raster(bytes: &[u8]) -> (Vec<u8>, u32, u32) {
+        let document = Document::load_mem(bytes).unwrap();
+        let info = torcular_content::document_info(&document).unwrap();
+        let page = &info.pages[0];
+        let mut interpreter = torcular_content::Interpreter::for_page_with_search(
+            &document,
+            page.object_id,
+            page.index,
+            page.page_box.clone(),
+            &FontSearch::default(),
+        );
+        interpreter.run_page(&document, page.object_id).unwrap();
+        let (_, display) = interpreter.finish_page();
+        let viewport = torcular_render::Viewport::from_page_box(
+            &torcular_layout::PageBox::default(),
+            72.0,
+        );
+        let pixmap = torcular_render::render(&display, &viewport).unwrap();
+        (
+            pixmap.data().to_vec(),
+            viewport.pixel_width(),
+            viewport.pixel_height(),
+        )
+    }
+
+    fn pixel(data: &[u8], width: u32, height: u32, x: u32, page_y: f64) -> [u8; 3] {
+        let py = (height as f64 - page_y) as u32;
+        let index = ((py * width + x) * 4) as usize;
+        [data[index], data[index + 1], data[index + 2]]
+    }
+
+    #[test]
+    fn text_under_the_region_is_removed_from_the_text_layer() {
+        let (output, report) = apply_redactions(&sample_pdf(), &plan()).unwrap();
+        let text = page_text(&output);
+        assert!(!text.contains("SECRET"), "text layer still holds SECRET: {text}");
+        assert!(text.contains("PUBLIC"), "text layer lost PUBLIC: {text}");
+        assert!(report.operations_removed >= 1);
+    }
+
+    #[test]
+    fn intersecting_annotations_are_dropped_and_outsiders_survive() {
+        let (output, report) = apply_redactions(&sample_pdf(), &plan()).unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let page = document.get_dictionary(page_id).unwrap();
+        let annots = page.get(b"Annots").unwrap().as_array().unwrap();
+        assert_eq!(annots.len(), 1, "expected only the outside highlight");
+        let kept = document
+            .get_dictionary(annots[0].as_reference().unwrap())
+            .unwrap();
+        assert_eq!(kept.get(b"Subtype").unwrap().as_name().unwrap(), b"Highlight");
+        assert_eq!(report.annotations_removed, 2);
+    }
+
+    #[test]
+    fn the_painted_region_is_opaque_white_over_a_coloured_background() {
+        let (output, _) = apply_redactions(&sample_pdf(), &plan()).unwrap();
+        let (data, width, height) = raster(&output);
+        let inside = pixel(&data, width, height, 170, 240.0);
+        assert_eq!(inside, [255, 255, 255], "redacted box is not paper-white");
+        let outside = pixel(&data, width, height, 500, 700.0);
+        assert_ne!(outside, [255, 255, 255], "background outside the box lost its colour");
+    }
+
+    #[test]
+    fn an_image_wholly_inside_the_region_leaves_the_object_store() {
+        let (output, report) = apply_redactions(&sample_pdf(), &plan()).unwrap();
+        let document = Document::load_mem(&output).unwrap();
+        let has_image = document.objects.values().any(|object| {
+            object
+                .as_stream()
+                .ok()
+                .and_then(|stream| stream.dict.get(b"Subtype").ok())
+                .and_then(|value| value.as_name().ok())
+                == Some(b"Image".as_slice())
+        });
+        assert!(!has_image, "image XObject survived the redaction");
+        assert!(report.objects_removed >= 1);
+    }
+
+    #[test]
+    fn applying_the_same_plan_twice_changes_nothing_the_second_time() {
+        let (first, first_report) = apply_redactions(&sample_pdf(), &plan()).unwrap();
+        let (second, second_report) = apply_redactions(&first, &plan()).unwrap();
+        assert!(first_report.operations_removed >= 1);
+        assert_eq!(second_report.operations_removed, 0);
+        assert_eq!(second_report.annotations_removed, 0);
+        assert_eq!(second_report.objects_removed, 0);
+        assert_eq!(page_text(&first), page_text(&second));
+    }
+
+    #[test]
+    fn regions_built_from_redact_annotations_match_the_mark() {
+        let mut plan = plan();
+        plan.regions.clear();
+        plan.from_annotations = true;
+        let (output, report) = apply_redactions(&sample_pdf(), &plan).unwrap();
+        assert_eq!(report.pages_touched, 1);
+        assert!(report.operations_removed >= 1);
+        assert!(!page_text(&output).contains("SECRET"));
+        assert!(report.annotations_removed >= 1);
+    }
+}

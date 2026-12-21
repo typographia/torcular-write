@@ -15,6 +15,14 @@ torcular-layout = { git = "https://github.com/typographia/torcular-layout.git", 
 torcular-js = { git = "https://github.com/typographia/torcular-js.git", rev = "6b4b4bc8e927eb969c9350b2c48a6b8a4ee078d8" }
 torcular-xfa = { git = "https://github.com/typographia/torcular-xfa.git", rev = "31297c4738c6ac03f93a17e99756b639b22ce967" }
 torcular-docmodel = { git = "https://github.com/typographia/torcular-docmodel.git", rev = "c5e54d4fb8e7dc514ac5e923985af5e6b7b83c83" }
+cms = { version = "0.3.0-rc.2", default-features = false, features = ["std"] }
+der = { version = "0.8", features = ["std", "derive", "oid", "alloc"] }
+x509-cert = { version = "0.3", default-features = false, features = ["pem", "std"] }
+rsa = { version = "0.10", default-features = false, features = ["std", "pkcs1v15", "encoding"] }
+sha2 = "0.11"
+const-oid = { version = "0.10", features = ["db"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
 skrifa = "0.45"
 rustybuzz = "0.20.1"
 subsetter = "0.2"
@@ -23,14 +31,14 @@ serde_json = "1"
 quick-xml = "0.42"
 jpeg-decoder = "0.3"
 png = { version = "0.18.1", optional = true }
-flate2 = { version = "1.1", optional = true }
+flate2 = "1.1"
 
 [features]
 default = []
-image-png = ["dep:png", "dep:flate2"]
-image-bmp = ["torcular-content/image-bmp", "dep:flate2"]
-image-gif = ["torcular-content/image-gif", "dep:flate2"]
-image-tiff = ["torcular-content/image-tiff", "dep:flate2"]
+image-png = ["dep:png"]
+image-bmp = ["torcular-content/image-bmp"]
+image-gif = ["torcular-content/image-gif"]
+image-tiff = ["torcular-content/image-tiff"]
 image-http-reqwest = ["dep:reqwest"]
 # Consume the derived TransDoc/placement overlay bridge.
 docmodel = []
