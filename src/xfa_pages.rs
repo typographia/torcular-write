@@ -25,11 +25,10 @@ use torcular_xfa::layout::{
 };
 use torcular_xfa::XfaForm;
 
-use crate::translate::insert_page_after;
 use crate::edit::EditTransaction;
+use crate::translate::insert_page_after;
 use crate::{
-    add_named_font_resource, add_named_page_resource, create_subset_font, WriteError,
-    WriteMode,
+    add_named_font_resource, add_named_page_resource, create_subset_font, WriteError, WriteMode,
 };
 
 /// Resolves an [XfaImageSource] to the bytes a writer embeds.  The default
@@ -207,7 +206,8 @@ pub fn write_xfa_pages_with_provider(
         flatten(&mut document)?
     };
 
-    let bytes = EditTransaction::save_document(document, input, original).map_err(WriteError::from)?;
+    let bytes =
+        EditTransaction::save_document(document, input, original).map_err(WriteError::from)?;
     Ok((
         bytes,
         XfaWriteReport {
@@ -247,7 +247,10 @@ enum ItemPlan {
     /// Operators shared with the painter (barcode grid, special UI mark).
     Ops(String),
     /// A barcode symbol plus its optional human-readable label.
-    Barcode { ops: String, text: Option<TextPlan> },
+    Barcode {
+        ops: String,
+        text: Option<TextPlan>,
+    },
     Text(TextPlan),
     Image(ImagePlan),
     Skip,
@@ -454,7 +457,9 @@ fn emit_text(
         ));
     }
     if !covered {
-        warnings.push(format!("{name}: a glyph is missing from the subset; run skipped"));
+        warnings.push(format!(
+            "{name}: a glyph is missing from the subset; run skipped"
+        ));
         return;
     }
     if shows.is_empty() {
@@ -1979,8 +1984,7 @@ mod tests {
         let document = output.document().expect("parse output");
 
         let actual = sorted(path_ops(&document, 1, &search));
-        let symbol = torcular_content::xfa_code39::encode_with_ratio("ABC-123", 2)
-            .expect("encode");
+        let symbol = torcular_content::xfa_code39::encode_with_ratio("ABC-123", 2).expect("encode");
         let bars = bar_paths(&actual);
         assert_eq!(
             bars.len(),
@@ -2022,10 +2026,9 @@ mod tests {
         // output page is no longer the XFA placeholder, so read the input.
         let source = input.document().expect("parse input");
         let page_id = *source.get_pages().values().next().expect("one page");
-        let layout = torcular_content::layout_xfa_pages(
-            &source, page_id, &search, false, false, false,
-        )
-        .expect("xfa pages");
+        let layout =
+            torcular_content::layout_xfa_pages(&source, page_id, &search, false, false, false)
+                .expect("xfa pages");
         let field = layout[0]
             .items
             .iter()
@@ -2058,8 +2061,14 @@ mod tests {
         assert!(written_label > 5, "no written label text: {written_label}");
         // The white strip replaces the bars, so only the glyphs stay dark;
         // a full 11 pt bar block would be roughly (x1 - x0) * 11 pixels.
-        assert!(painted_label < 1500, "painter strip not cleared: {painted_label}");
-        assert!(written_label < 1500, "writer strip not cleared: {written_label}");
+        assert!(
+            painted_label < 1500,
+            "painter strip not cleared: {painted_label}"
+        );
+        assert!(
+            written_label < 1500,
+            "writer strip not cleared: {written_label}"
+        );
         // Bars above the strip are untouched in both outputs.
         let bars_top = (f64::from(height as u32) - field.top).floor() as usize;
         assert!(dark_in(&painter, x0, x1, bars_top + 5, strip_top - 5) > 500);
@@ -2085,8 +2094,8 @@ mod tests {
         let document = output.document().expect("parse output");
 
         let actual = sorted(path_ops(&document, 1, &search));
-        let symbol = torcular_content::xfa_code39::encode_with_options("abc-123", 2, true)
-            .expect("encode");
+        let symbol =
+            torcular_content::xfa_code39::encode_with_options("abc-123", 2, true).expect("encode");
         let bars = bar_paths(&actual);
         assert_eq!(
             bars.len(),
@@ -2203,8 +2212,8 @@ mod tests {
         let document = output.document().expect("parse output");
 
         let actual = sorted(path_ops(&document, 1, &search));
-        let symbol = torcular_content::xfa_codabar::encode_with("987", 'B', 'C', 2)
-            .expect("encode");
+        let symbol =
+            torcular_content::xfa_codabar::encode_with("987", 'B', 'C', 2).expect("encode");
         let bars = bar_paths(&actual);
         assert_eq!(
             bars.len(),
@@ -2922,9 +2931,7 @@ mod tests {
         let mask = image_smask(&document, image);
         assert_eq!(
             mask.decompressed_content().expect("inflate smask"),
-            vec![
-                255u8, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255
-            ]
+            vec![255u8, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 255, 255, 255, 255, 255]
         );
     }
 
@@ -3301,7 +3308,12 @@ mod tests {
             "clip to frame: {fit}"
         );
         let height = image_ops(
-            &plan(XfaImageAspect::Height, XfaHAlign::Left, XfaVAlign::Top, 96.0),
+            &plan(
+                XfaImageAspect::Height,
+                XfaHAlign::Left,
+                XfaVAlign::Top,
+                96.0,
+            ),
             120,
             120,
             "XFI0",
@@ -3312,7 +3324,12 @@ mod tests {
         // vertical middle is 18 + (80 - 425) / 2 = -154.5.  The frame clip
         // keeps the visible 80 pt.
         let width = image_ops(
-            &plan(XfaImageAspect::Width, XfaHAlign::Center, XfaVAlign::Middle, 96.0),
+            &plan(
+                XfaImageAspect::Width,
+                XfaHAlign::Center,
+                XfaVAlign::Middle,
+                96.0,
+            ),
             120,
             120,
             "XFI0",
@@ -3321,7 +3338,12 @@ mod tests {
 
         // None: intrinsic 120x120, right/bottom anchored.
         let none = image_ops(
-            &plan(XfaImageAspect::None, XfaHAlign::Right, XfaVAlign::Bottom, 96.0),
+            &plan(
+                XfaImageAspect::None,
+                XfaHAlign::Right,
+                XfaVAlign::Bottom,
+                96.0,
+            ),
             120,
             120,
             "XFI0",
@@ -3330,14 +3352,24 @@ mod tests {
 
         // Actual at 96 dpi is 120 * 72/96 = 90x90; 72 dpi is the identity.
         let actual = image_ops(
-            &plan(XfaImageAspect::Actual, XfaHAlign::Left, XfaVAlign::Top, 96.0),
+            &plan(
+                XfaImageAspect::Actual,
+                XfaHAlign::Left,
+                XfaVAlign::Top,
+                96.0,
+            ),
             120,
             120,
             "XFI0",
         );
         assert!(actual.contains("90 0 0 90 18 8 cm"), "{actual}");
         let actual72 = image_ops(
-            &plan(XfaImageAspect::Actual, XfaHAlign::Left, XfaVAlign::Top, 72.0),
+            &plan(
+                XfaImageAspect::Actual,
+                XfaHAlign::Left,
+                XfaVAlign::Top,
+                72.0,
+            ),
             120,
             120,
             "XFI0",
@@ -3356,7 +3388,10 @@ mod tests {
         let input = build(&patched, 1, 0);
         let (output, report) = write(&input, XfaWriteOptions::default());
         assert!(
-            !report.warnings.iter().any(|warning| warning.contains("image")),
+            !report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("image")),
             "{:?}",
             report.warnings
         );
@@ -3495,7 +3530,10 @@ mod tests {
         let input = build_with_form_packet(&form_image_template(), &form_image_packet());
         let (output, report) = write(&input, XfaWriteOptions::default());
         assert!(
-            !report.warnings.iter().any(|warning| warning.contains("image")),
+            !report
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("image")),
             "{:?}",
             report.warnings
         );

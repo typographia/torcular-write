@@ -1,11 +1,11 @@
 #![cfg(feature = "docmodel")]
 
+use torcular_docmodel::LinePlacement;
 use torcular_docmodel::{
     LayoutBox, Placeholder, PlaceholderKind, Policy, Rect, SourceRef, TaggedText, TransDoc,
     TransUnit, UnitKind, UnitStatus,
 };
 use torcular_write::docmodel_overlay::{overlays_from_transdoc, UnitPlacement};
-use torcular_docmodel::LinePlacement;
 
 fn unit(id: u32, target: Option<TaggedText>, mcid: Option<u32>) -> TransUnit {
     TransUnit {
@@ -128,4 +128,3 @@ fn line_placements_emit_one_overlay_per_line() {
     assert_eq!(placed[1].mcid, None);
     assert_eq!(placed[1].y, 20.0);
 }
-

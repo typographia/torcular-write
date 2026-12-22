@@ -51,10 +51,7 @@ fn edit(error: impl std::fmt::Display) -> WriteError {
 /// Adds `attachment`, replacing an existing entry with the same `/F` (or the
 /// same display name).  The payload is Flate-compressed and the name tree is
 /// re-sorted.
-pub fn add_attachment(
-    document: &mut Document,
-    attachment: &Attachment,
-) -> Result<(), WriteError> {
+pub fn add_attachment(document: &mut Document, attachment: &Attachment) -> Result<(), WriteError> {
     let key = ascii_safe_name(&attachment.name).into_bytes();
     let mut entries = collect_entries(document)?;
     entries.retain(|(existing_key, value)| {
@@ -96,17 +93,19 @@ pub fn remove_attachment(document: &mut Document, name: &str) -> Result<bool, Wr
 /// Lists the embedded files through the existing read path in
 /// `torcular-content`.
 pub fn list_attachments(document: &Document) -> Result<Vec<AttachmentSummary>, WriteError> {
-    Ok(torcular_content::attachments::document_attachments(document)
-        .into_iter()
-        .map(|attachment| AttachmentSummary {
-            name: attachment.name,
-            description: attachment.description,
-            mime_type: attachment.mime_type,
-            size: attachment.size,
-            created: None,
-            modified: attachment.modification_date,
-        })
-        .collect())
+    Ok(
+        torcular_content::attachments::document_attachments(document)
+            .into_iter()
+            .map(|attachment| AttachmentSummary {
+                name: attachment.name,
+                description: attachment.description,
+                mime_type: attachment.mime_type,
+                size: attachment.size,
+                created: None,
+                modified: attachment.modification_date,
+            })
+            .collect(),
+    )
 }
 
 /// Builds the `/EmbeddedFile` stream and `/Filespec` dictionary as queued
@@ -210,10 +209,7 @@ fn name_tree_edits(
     };
     match slot {
         Slot::Reference(id) => {
-            let mut names = document
-                .get_dictionary(id)
-                .map_err(edit)?
-                .clone();
+            let mut names = document.get_dictionary(id).map_err(edit)?.clone();
             names.set("EmbeddedFiles", Object::Reference(tree_id));
             edits.push(Edit::SetObject {
                 id,
@@ -296,8 +292,14 @@ fn leaf_node(entries: &[(Vec<u8>, Object)]) -> Dictionary {
 }
 
 fn limits(entries: &[(Vec<u8>, Object)]) -> Object {
-    let first = entries.first().map(|entry| entry.0.clone()).unwrap_or_default();
-    let last = entries.last().map(|entry| entry.0.clone()).unwrap_or_default();
+    let first = entries
+        .first()
+        .map(|entry| entry.0.clone())
+        .unwrap_or_default();
+    let last = entries
+        .last()
+        .map(|entry| entry.0.clone())
+        .unwrap_or_default();
     Object::Array(vec![
         Object::string_literal(first),
         Object::string_literal(last),
@@ -369,7 +371,10 @@ fn entry_name(document: &Document, value: &Object, key: &[u8]) -> String {
     };
     if let Some(dict) = dict {
         for name_key in [b"UF".as_slice(), b"F".as_slice()] {
-            if let Some(bytes) = dict.get_opt(name_key).and_then(|object| object.as_str().ok()) {
+            if let Some(bytes) = dict
+                .get_opt(name_key)
+                .and_then(|object| object.as_str().ok())
+            {
                 return decode_pdf_string(bytes);
             }
         }
@@ -614,10 +619,7 @@ mod tests {
         Ok(Object::Reference(document.add_object(spec)))
     }
 
-    fn legacy_build_name_tree(
-        document: &mut Document,
-        entries: &[(Vec<u8>, Object)],
-    ) -> ObjectId {
+    fn legacy_build_name_tree(document: &mut Document, entries: &[(Vec<u8>, Object)]) -> ObjectId {
         let mut sorted = entries.to_vec();
         sorted.sort_by(|left, right| left.0.cmp(&right.0));
         sorted.dedup_by(|left, right| left.0 == right.0);
@@ -838,10 +840,7 @@ mod tests {
         assert!(remove_attachment(&mut document, "a.txt").unwrap());
         let file = saved(&mut document);
         let reopened = file.document().unwrap();
-        assert_eq!(
-            keys(&embedded_tree(&reopened)),
-            vec![b"b.txt".to_vec()]
-        );
+        assert_eq!(keys(&embedded_tree(&reopened)), vec![b"b.txt".to_vec()]);
 
         let mut document = reopened;
         assert!(remove_attachment(&mut document, "b.txt").unwrap());

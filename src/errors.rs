@@ -25,7 +25,9 @@ impl From<WriteError> for EngineError {
             WriteError::Serialize(_) => ErrorKind::Io,
             WriteError::Edit(_) => ErrorKind::Edit,
         };
-        EngineError::new(kind).with_context("pdf write").with_source(error)
+        EngineError::new(kind)
+            .with_context("pdf write")
+            .with_source(error)
     }
 }
 
@@ -35,13 +37,15 @@ impl From<EditError> for EngineError {
             EditError::NotPdf | EditError::Parse => ErrorKind::Parse,
             EditError::EncryptedInput => ErrorKind::Encryption,
             EditError::UnsupportedIncremental(_) => ErrorKind::Unsupported,
-            EditError::PageNotFound(_) | EditError::MissingCatalog | EditError::ObjectMissing(_) => {
-                ErrorKind::NotFound
-            }
+            EditError::PageNotFound(_)
+            | EditError::MissingCatalog
+            | EditError::ObjectMissing(_) => ErrorKind::NotFound,
             EditError::NotADictionary(_) => ErrorKind::Edit,
             EditError::Serialize => ErrorKind::Io,
         };
-        EngineError::new(kind).with_context("pdf edit").with_source(error)
+        EngineError::new(kind)
+            .with_context("pdf edit")
+            .with_source(error)
     }
 }
 
@@ -55,7 +59,9 @@ impl From<PageError> for EngineError {
             PageError::ObjectIdOverflow => ErrorKind::Limit,
             PageError::Edit(_) => ErrorKind::Edit,
         };
-        EngineError::new(kind).with_context("page operation").with_source(error)
+        EngineError::new(kind)
+            .with_context("page operation")
+            .with_source(error)
     }
 }
 
@@ -67,7 +73,9 @@ impl From<AnnotError> for EngineError {
             AnnotError::Unsupported(_) => ErrorKind::Unsupported,
             AnnotError::Page(_) => ErrorKind::Edit,
         };
-        EngineError::new(kind).with_context("annotation").with_source(error)
+        EngineError::new(kind)
+            .with_context("annotation")
+            .with_source(error)
     }
 }
 
@@ -88,7 +96,9 @@ impl From<SignError> for EngineError {
             | SignError::Signature => ErrorKind::Edit,
             SignError::Edit(error) => return error.clone().into(),
         };
-        EngineError::new(kind).with_context("signature").with_source(error)
+        EngineError::new(kind)
+            .with_context("signature")
+            .with_source(error)
     }
 }
 
@@ -100,7 +110,9 @@ impl From<RedactionError> for EngineError {
             RedactionError::PageNotFound(_) | RedactionError::MissingCatalog => ErrorKind::NotFound,
             RedactionError::Write(_) | RedactionError::Transaction(_) => ErrorKind::Edit,
         };
-        EngineError::new(kind).with_context("redaction").with_source(error)
+        EngineError::new(kind)
+            .with_context("redaction")
+            .with_source(error)
     }
 }
 

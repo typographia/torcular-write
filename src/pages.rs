@@ -125,11 +125,7 @@ pub fn remove_pages(dst: &mut Document, pages: &[u32]) -> Result<(), PageError> 
 
 /// Moves the pages named by `from` so that they start at the 1-based
 /// `to_index` of the resulting document.
-pub fn move_pages(
-    dst: &mut Document,
-    from: PageSelection,
-    to_index: u32,
-) -> Result<(), PageError> {
+pub fn move_pages(dst: &mut Document, from: PageSelection, to_index: u32) -> Result<(), PageError> {
     let old_order: Vec<ObjectId> = dst.get_pages().values().copied().collect();
     let selected = selection_indices(&from, old_order.len() as u32);
     if selected.is_empty() {
@@ -187,7 +183,9 @@ pub fn extract_pages(src: &Document, pages: &[u32]) -> Result<Vec<u8>, PageError
         .filter(|page| *page >= 1 && *page <= src_order.len() as u32)
         .collect();
     if selected.is_empty() {
-        return Err(PageError::PageOutOfRange(pages.first().copied().unwrap_or(0)));
+        return Err(PageError::PageOutOfRange(
+            pages.first().copied().unwrap_or(0),
+        ));
     }
 
     let (mut dst, root) = empty_document(&src.version)?;
@@ -217,7 +215,9 @@ pub fn merge(documents: &[Document]) -> Result<Vec<u8>, PageError> {
         let src_order: Vec<ObjectId> = src.get_pages().values().copied().collect();
         let selected: Vec<u32> = (1..=src_order.len() as u32).collect();
         let named = collect_named_destinations(src);
-        order.extend(import_selected(&mut dst, src, &src_order, &selected, root, &named)?);
+        order.extend(import_selected(
+            &mut dst, src, &src_order, &selected, root, &named,
+        )?);
     }
     rebuild_page_tree(&mut dst, &order)?;
 
@@ -285,19 +285,21 @@ fn ensure_pages_root(document: &mut Document) -> Result<ObjectId, PageError> {
     match existing {
         Some(Object::Reference(id)) => Ok(id),
         Some(Object::Dictionary(dict)) => {
-            let id = document.try_add_object(dict).map_err(|_| PageError::ObjectIdOverflow)?;
-            document.get_dictionary_mut(catalog).map_err(edit)?.set(
-                "Pages",
-                Object::Reference(id),
-            );
+            let id = document
+                .try_add_object(dict)
+                .map_err(|_| PageError::ObjectIdOverflow)?;
+            document
+                .get_dictionary_mut(catalog)
+                .map_err(edit)?
+                .set("Pages", Object::Reference(id));
             Ok(id)
         }
         _ => {
             let id = push_pages_root(document)?;
-            document.get_dictionary_mut(catalog).map_err(edit)?.set(
-                "Pages",
-                Object::Reference(id),
-            );
+            document
+                .get_dictionary_mut(catalog)
+                .map_err(edit)?
+                .set("Pages", Object::Reference(id));
             Ok(id)
         }
     }
@@ -791,7 +793,10 @@ fn clean_old_dests_value(
             Object::Reference(id)
         }
         Object::Dictionary(mut dict) => {
-            let keys: Vec<Vec<u8>> = dict.iter().map(|(key, _)| key.as_slice().to_vec()).collect();
+            let keys: Vec<Vec<u8>> = dict
+                .iter()
+                .map(|(key, _)| key.as_slice().to_vec())
+                .collect();
             for key in keys {
                 let Some(value) = dict.get_opt(&key).cloned() else {
                     continue;
@@ -814,7 +819,9 @@ fn clean_destinations_in_object(
     removed_names: &BTreeSet<Vec<u8>>,
 ) {
     match object {
-        Object::Dictionary(dict) => clean_destinations_in_dict(dict, document, valid, removed_names),
+        Object::Dictionary(dict) => {
+            clean_destinations_in_dict(dict, document, valid, removed_names)
+        }
         Object::Stream(stream) => {
             clean_destinations_in_dict(&mut stream.dict, document, valid, removed_names);
         }
@@ -845,7 +852,10 @@ fn clean_destinations_in_dict(
             }
         }
     }
-    let keys: Vec<Vec<u8>> = dict.iter().map(|(key, _)| key.as_slice().to_vec()).collect();
+    let keys: Vec<Vec<u8>> = dict
+        .iter()
+        .map(|(key, _)| key.as_slice().to_vec())
+        .collect();
     for key in keys {
         if let Ok(value) = dict.get_mut(&key) {
             clean_destinations_in_object(value, document, valid, removed_names);
@@ -889,11 +899,7 @@ fn destination_survives(
     }
 }
 
-fn remap_page_labels(
-    document: &mut Document,
-    old_order: &[ObjectId],
-    new_order: &[ObjectId],
-) {
+fn remap_page_labels(document: &mut Document, old_order: &[ObjectId], new_order: &[ObjectId]) {
     let Ok(catalog) = catalog_id(document) else {
         return;
     };
@@ -1222,10 +1228,7 @@ mod tests {
             .and_then(Object::as_array)
             .expect("names array");
         assert_eq!(entries.len(), 2);
-        assert_eq!(
-            named_key(&entries[0]).expect("name"),
-            b"toThird"
-        );
+        assert_eq!(named_key(&entries[0]).expect("name"), b"toThird");
 
         let nums = document
             .catalog()
@@ -1293,14 +1296,8 @@ mod tests {
         let before = page_ids(&document);
         move_pages(&mut document, PageSelection::Indices(vec![3]), 1).expect("move");
 
-        assert_eq!(
-            page_ids(&document),
-            vec![before[2], before[0], before[1]]
-        );
-        assert_eq!(
-            root_kids(&document),
-            vec![before[2], before[0], before[1]]
-        );
+        assert_eq!(page_ids(&document), vec![before[2], before[0], before[1]]);
+        assert_eq!(root_kids(&document), vec![before[2], before[0], before[1]]);
     }
 
     #[test]
@@ -1335,7 +1332,10 @@ mod tests {
         assert_ne!(resources, source_resources);
         assert!(destination.has_object(resources));
 
-        let annots = page.get(b"Annots").and_then(Object::as_array).expect("annots");
+        let annots = page
+            .get(b"Annots")
+            .and_then(Object::as_array)
+            .expect("annots");
         let to_third = annots[0].as_reference().expect("annot");
         let dest = destination
             .get_dictionary(to_third)
@@ -1344,9 +1344,6 @@ mod tests {
             .and_then(Object::as_array)
             .expect("dest");
         assert_eq!(dest[0].as_reference().expect("page"), imported_third);
-        assert_ne!(
-            dest[0].as_reference().expect("page"),
-            source_second_page
-        );
+        assert_ne!(dest[0].as_reference().expect("page"), source_second_page);
     }
 }

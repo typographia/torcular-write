@@ -19,19 +19,29 @@ use torcular_content::{
     page_fonts, scan_marked_content_spans, scan_text_spans, Font, TextPiece, TextSpans,
 };
 use torcular_layout::Rect;
-use unicode_normalization::UnicodeNormalization;
 use torcular_syntax::lopdf::content::{Content, Operation};
 use torcular_syntax::lopdf::{dictionary, Dictionary, ObjectId, Stream, StringFormat};
 use torcular_syntax::{Document, Object, PdfFile};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::select::ShowSelection;
-use crate::{add_font_resource, add_named_font_resource, create_subset_font, win_ansi_code, WriteError};
+use crate::{
+    add_font_resource, add_named_font_resource, create_subset_font, win_ansi_code, WriteError,
+};
 
 /// The stream-dictionary whitelist spliced content keeps: decoded bytes must
 /// not travel with a filter claim, and page/content identity stays put.
 fn stream_dict(dict: &Dictionary) -> Dictionary {
     let mut out = Dictionary::new();
-    for key in ["Type", "Subtype", "BBox", "Matrix", "Group", "Resources", "Metadata"] {
+    for key in [
+        "Type",
+        "Subtype",
+        "BBox",
+        "Matrix",
+        "Group",
+        "Resources",
+        "Metadata",
+    ] {
         if let Ok(value) = dict.get(key.as_bytes()) {
             out.set(key, value.clone());
         }
@@ -119,7 +129,10 @@ pub fn clone_page_without_text(
 
     // Resources: a fresh indirect object so later steps can add the output
     // font without touching anything the source page still points at.
-    let resources_value = source_dict.get(b"Resources").cloned().unwrap_or(Object::Null);
+    let resources_value = source_dict
+        .get(b"Resources")
+        .cloned()
+        .unwrap_or(Object::Null);
     let mut visited: std::collections::HashMap<ObjectId, Option<ObjectId>> = Default::default();
     let resources_id = clone_resources(document, &resources_value, &mut stats, &mut visited, None)?;
     page_dict.set("Resources", Object::Reference(resources_id));
@@ -304,13 +317,20 @@ fn spliced_contents(
             contents.push(Object::Reference(content_id));
             continue;
         }
-        stats.removed_text_objects += spans.objects.len()
-            - clip_objects.len()
+        stats.removed_text_objects += spans.objects.len() - clip_objects.len()
             + spans.stray_show_ops.len()
             + spans.inline_object_show_ops.len();
         stats.removed_bytes += op_spans.iter().map(|range| range.len()).sum::<usize>()
-            + spans.stray_show_ops.iter().map(|range| range.len()).sum::<usize>()
-            + spans.inline_object_show_ops.iter().map(|range| range.len()).sum::<usize>();
+            + spans
+                .stray_show_ops
+                .iter()
+                .map(|range| range.len())
+                .sum::<usize>()
+            + spans
+                .inline_object_show_ops
+                .iter()
+                .map(|range| range.len())
+                .sum::<usize>();
         let mut ranges: Vec<std::ops::Range<usize>> = op_spans;
         ranges.extend(spans.stray_show_ops.iter().cloned());
         ranges.extend(spans.inline_object_show_ops.iter().cloned());
@@ -412,7 +432,9 @@ fn strip_with_selection(
         .map_err(|error| WriteError::Edit(error.to_string()))?
         .clone();
     if !page_dict.get_type().is_ok_and(|kind| kind == b"Page") {
-        return Err(WriteError::Edit(format!("object {page_id:?} is not a page")));
+        return Err(WriteError::Edit(format!(
+            "object {page_id:?} is not a page"
+        )));
     }
 
     // Rewrite text-bearing forms before touching /Contents; the page keeps
@@ -471,13 +493,15 @@ fn cloned_resources_if_needed(
     visited: &mut std::collections::HashMap<ObjectId, Option<ObjectId>>,
     selection: Option<&ShowSelection>,
 ) -> Result<Option<ObjectId>, WriteError> {
-    let Some(dict) = resolve_object(document, resources)
-        .and_then(|resolved| resolved.as_dict().ok().cloned())
+    let Some(dict) =
+        resolve_object(document, resources).and_then(|resolved| resolved.as_dict().ok().cloned())
     else {
         return Ok(None);
     };
     let xobject_value = dict.get(b"XObject").ok();
-    let Some(xobjects) = cloned_xobject_dict(document, xobject_value, 0, stats, visited, selection)? else {
+    let Some(xobjects) =
+        cloned_xobject_dict(document, xobject_value, 0, stats, visited, selection)?
+    else {
         return Ok(None);
     };
     let mut new_dict = dict;
@@ -498,16 +522,22 @@ fn cloned_resources_if_needed(
 /// them would break the "no original text on the clone" invariant.
 pub(crate) fn splice_out_spans(data: &[u8], spans: &TextSpans) -> Vec<u8> {
     let mut ranges: Vec<std::ops::Range<usize>> = Vec::with_capacity(
-        spans.op_spans.len()
-            + spans.stray_show_ops.len()
-            + spans.inline_object_show_ops.len(),
+        spans.op_spans.len() + spans.stray_show_ops.len() + spans.inline_object_show_ops.len(),
     );
     ranges.extend(spans.op_spans.iter().cloned());
     ranges.extend(spans.stray_show_ops.iter().cloned());
     ranges.extend(spans.inline_object_show_ops.iter().cloned());
     let removed = spans.removed_bytes()
-        + spans.stray_show_ops.iter().map(|range| range.len()).sum::<usize>()
-        + spans.inline_object_show_ops.iter().map(|range| range.len()).sum::<usize>();
+        + spans
+            .stray_show_ops
+            .iter()
+            .map(|range| range.len())
+            .sum::<usize>()
+        + spans
+            .inline_object_show_ops
+            .iter()
+            .map(|range| range.len())
+            .sum::<usize>();
     splice_ranges(data, removed, ranges)
 }
 
@@ -636,7 +666,10 @@ fn is_pdf_space(b: u8) -> bool {
 }
 
 fn is_pdf_delimiter(b: u8) -> bool {
-    matches!(b, b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%')
+    matches!(
+        b,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
 }
 
 /// Copies a Resources value into a fresh indirect object, rewriting the
@@ -653,7 +686,9 @@ fn clone_resources(
         .and_then(|resolved| resolved.as_dict().ok().cloned())
         .unwrap_or_default();
     let xobject_value = dict.get(b"XObject").ok();
-    if let Some(xobjects) = cloned_xobject_dict(document, xobject_value, 0, stats, visited, selection)? {
+    if let Some(xobjects) =
+        cloned_xobject_dict(document, xobject_value, 0, stats, visited, selection)?
+    {
         dict.set("XObject", Object::Dictionary(xobjects));
     }
     Ok(document.add_object(Object::Dictionary(dict)))
@@ -688,9 +723,15 @@ fn cloned_xobject_dict(
                 Object::Reference(id) => Some(*id),
                 _ => None,
             };
-            if let Some(cloned) =
-                clone_form(document, &resolved, depth + 1, stats, visited, key, selection)?
-            {
+            if let Some(cloned) = clone_form(
+                document,
+                &resolved,
+                depth + 1,
+                stats,
+                visited,
+                key,
+                selection,
+            )? {
                 out.set(name.clone(), cloned);
                 changed = true;
             }
@@ -735,7 +776,8 @@ fn form_font_refs(document: &Document, page_id: ObjectId) -> Vec<FormFontRef> {
     let mut ancestor = document.get_dictionary(page_id).ok().cloned();
     while let Some(dict) = ancestor {
         if let Ok(value) = dict.get(b"Resources") {
-            if let Some(resources) = resolve_object(document, value).and_then(|o| o.as_dict().ok()) {
+            if let Some(resources) = resolve_object(document, value).and_then(|o| o.as_dict().ok())
+            {
                 stack.push(resources.clone());
             }
             break;
@@ -884,7 +926,11 @@ fn clone_form(
         (None, _) => Vec::new(),
     };
     let strip_all = selection.is_none();
-    let nothing_to_strip = if strip_all { !has_text } else { selected.is_empty() };
+    let nothing_to_strip = if strip_all {
+        !has_text
+    } else {
+        selected.is_empty()
+    };
     if nothing_to_strip && !nested_changed {
         if let Some(key) = key {
             visited.insert(key, None);
@@ -892,12 +938,19 @@ fn clone_form(
         return Ok(None);
     }
     if strip_all {
-        stats.removed_text_objects += spans.objects.len()
-            + spans.stray_show_ops.len()
-            + spans.inline_object_show_ops.len();
+        stats.removed_text_objects +=
+            spans.objects.len() + spans.stray_show_ops.len() + spans.inline_object_show_ops.len();
         stats.removed_bytes += spans.removed_bytes()
-            + spans.stray_show_ops.iter().map(|range| range.len()).sum::<usize>()
-            + spans.inline_object_show_ops.iter().map(|range| range.len()).sum::<usize>();
+            + spans
+                .stray_show_ops
+                .iter()
+                .map(|range| range.len())
+                .sum::<usize>()
+            + spans
+                .inline_object_show_ops
+                .iter()
+                .map(|range| range.len())
+                .sum::<usize>();
     } else {
         stats.removed_text_objects += spans
             .objects
@@ -1173,12 +1226,9 @@ pub fn detect_script(text: &str) -> TargetScript {
 /// the serif/sans/mono contrast of the original document for translated
 /// Latin text; CJK target text falls back to the main face (the companions
 /// do not map it).
-const COMPANION_SANS: &[u8] =
-    include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
-const COMPANION_SERIF: &[u8] =
-    include_bytes!("../tests/assets/fonts/LiberationSerif-Regular.ttf");
-const COMPANION_MONO: &[u8] =
-    include_bytes!("../tests/assets/fonts/LiberationMono-Regular.ttf");
+const COMPANION_SANS: &[u8] = include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+const COMPANION_SERIF: &[u8] = include_bytes!("../tests/assets/fonts/LiberationSerif-Regular.ttf");
+const COMPANION_MONO: &[u8] = include_bytes!("../tests/assets/fonts/LiberationMono-Regular.ttf");
 
 struct CompanionFace {
     font_id: ObjectId,
@@ -1267,21 +1317,21 @@ pub(crate) struct WidthCache<'a> {
 
 impl<'a> WidthCache<'a> {
     pub fn new(font: &'a FontRef<'a>) -> Self {
-        Self { font, cache: std::collections::HashMap::new() }
+        Self {
+            font,
+            cache: std::collections::HashMap::new(),
+        }
     }
 
     /// Advance width of one character at `size` points.
     pub fn width(&mut self, ch: char, size: f64) -> f64 {
-        let units = *self
-            .cache
-            .entry(ch)
-            .or_insert_with(|| {
-                let gid = self.font.charmap().map(ch).unwrap_or(GlyphId::NOTDEF);
-                self.font
-                    .glyph_metrics(Size::new(1000.0), LocationRef::default())
-                    .advance_width(gid)
-                    .unwrap_or(1000.0) as f64
-            });
+        let units = *self.cache.entry(ch).or_insert_with(|| {
+            let gid = self.font.charmap().map(ch).unwrap_or(GlyphId::NOTDEF);
+            self.font
+                .glyph_metrics(Size::new(1000.0), LocationRef::default())
+                .advance_width(gid)
+                .unwrap_or(1000.0) as f64
+        });
         units / 1000.0 * size
     }
 }
@@ -1303,13 +1353,72 @@ fn is_cjk_breakable(ch: char) -> bool {
 fn is_forbidden_line_start(ch: char) -> bool {
     matches!(
         ch,
-        '，' | '。' | '、' | '；' | '：' | '？' | '！' | '）' | '］' | '｝'
-            | '〉' | '》' | '」' | '』' | '】' | '〕' | '”' | '’' | '…' | '‥'
-            | '‰' | '°' | '′' | '″' | '℃' | '¢' | '·' | '．' | '，' | '、'
-            | '々' | 'ゝ' | 'ゞ' | '〆' | 'ヾ' | 'ー' | 'ぁ' | 'ぃ' | 'ぅ'
-            | 'ぇ' | 'ぉ' | 'っ' | 'ゃ' | 'ゅ' | 'ょ' | 'ゎ' | 'ァ' | 'ィ'
-            | 'ゥ' | 'ェ' | 'ォ' | 'ッ' | 'ャ' | 'ュ' | 'ョ' | 'ヮ' | 'ヵ'
-            | 'ヶ' | '.' | ',' | ';' | ':' | '?' | '!' | ')' | ']' | '}'
+        '，' | '。'
+            | '、'
+            | '；'
+            | '：'
+            | '？'
+            | '！'
+            | '）'
+            | '］'
+            | '｝'
+            | '〉'
+            | '》'
+            | '」'
+            | '』'
+            | '】'
+            | '〕'
+            | '”'
+            | '’'
+            | '…'
+            | '‥'
+            | '‰'
+            | '°'
+            | '′'
+            | '″'
+            | '℃'
+            | '¢'
+            | '·'
+            | '．'
+            | '，'
+            | '、'
+            | '々'
+            | 'ゝ'
+            | 'ゞ'
+            | '〆'
+            | 'ヾ'
+            | 'ー'
+            | 'ぁ'
+            | 'ぃ'
+            | 'ぅ'
+            | 'ぇ'
+            | 'ぉ'
+            | 'っ'
+            | 'ゃ'
+            | 'ゅ'
+            | 'ょ'
+            | 'ゎ'
+            | 'ァ'
+            | 'ィ'
+            | 'ゥ'
+            | 'ェ'
+            | 'ォ'
+            | 'ッ'
+            | 'ャ'
+            | 'ュ'
+            | 'ョ'
+            | 'ヮ'
+            | 'ヵ'
+            | 'ヶ'
+            | '.'
+            | ','
+            | ';'
+            | ':'
+            | '?'
+            | '!'
+            | ')'
+            | ']'
+            | '}'
             | '%'
     )
 }
@@ -1318,8 +1427,19 @@ fn is_forbidden_line_start(ch: char) -> bool {
 fn is_forbidden_line_end(ch: char) -> bool {
     matches!(
         ch,
-        '（' | '［' | '｛' | '〈' | '《' | '「' | '『' | '【' | '〔' | '“' | '‘'
-            | '(' | '[' | '{'
+        '（' | '［'
+            | '｛'
+            | '〈'
+            | '《'
+            | '「'
+            | '『'
+            | '【'
+            | '〔'
+            | '“'
+            | '‘'
+            | '('
+            | '['
+            | '{'
     )
 }
 
@@ -1423,7 +1543,11 @@ fn wrap_lines(widths: &mut WidthCache<'_>, text: &str, max_width: f64, size: f64
         // Only the source's own whitespace becomes a space: adjacent CJK
         // characters are separate tokens but must not read as spaced text.
         let mut needs_space = space_before && !current.is_empty();
-        let space_width = if needs_space { widths.width(' ', size) } else { 0.0 };
+        let space_width = if needs_space {
+            widths.width(' ', size)
+        } else {
+            0.0
+        };
         if !current.is_empty() && current_width + space_width + token_width > max_width {
             lines.push(std::mem::take(&mut current));
             current_width = 0.0;
@@ -1558,7 +1682,11 @@ pub fn cell_slot_output(
     for count in &source_chars {
         cumulative += count;
         let boundary = (target_total * cumulative + source_total / 2) / source_total.max(1);
-        boundaries.push(boundary.min(target_total).max(*boundaries.last().expect("non-empty")));
+        boundaries.push(
+            boundary
+                .min(target_total)
+                .max(*boundaries.last().expect("non-empty")),
+        );
     }
     let mut out_lines: Vec<TypesetLine> = Vec::with_capacity(slots.len());
     for (index, line) in slots.iter().enumerate() {
@@ -1680,14 +1808,14 @@ pub fn typeset_paragraph(
                     font: String::new(),
                     fill_rgb: [0, 0, 0],
                     italic: false,
-            bold: false,
-            advance_pt: 0.0,
-            glyphs: Vec::new(),
-            glyph_shift: 0.0,
-            rotation_deg: 0,
-            italic_shear: SYNTHETIC_ITALIC_SHEAR as f32,
-            bold_override: None,
-            family: 0,
+                    bold: false,
+                    advance_pt: 0.0,
+                    glyphs: Vec::new(),
+                    glyph_shift: 0.0,
+                    rotation_deg: 0,
+                    italic_shear: SYNTHETIC_ITALIC_SHEAR as f32,
+                    bold_override: None,
+                    family: 0,
                 })
                 .collect();
             return TypesetOutput {
@@ -1832,11 +1960,7 @@ fn push_original_glyphs(
             // same character (stretchy braces/parens) behind one Unicode
             // destination — pick the variant whose width matches the source
             // glyph's advance.
-            let Some(code) = font.pick_code_for_char(
-                chars[0],
-                Some(glyph.advance_pt),
-                size,
-            ) else {
+            let Some(code) = font.pick_code_for_char(chars[0], Some(glyph.advance_pt), size) else {
                 return false;
             };
             let be = code.to_be_bytes();
@@ -1991,17 +2115,12 @@ const PROBE_MIN_TOKENS: usize = 8;
 /// standard space width.  Mirror of the layout crate's
 /// `space_gap_threshold` (docs/notes/translate-numeric-coupling-audit.md
 /// §5.3).
-fn space_gap_threshold_pt(
-    line: &torcular_docmodel::SourceLine,
-    fallback_size: f64,
-) -> f64 {
+fn space_gap_threshold_pt(line: &torcular_docmodel::SourceLine, fallback_size: f64) -> f64 {
     let mut widths: Vec<f64> = line
         .runs_typography
         .iter()
         .flat_map(|run| run.glyphs.iter())
-        .filter(|glyph| {
-            !glyph.text.is_empty() && glyph.text.chars().all(char::is_whitespace)
-        })
+        .filter(|glyph| !glyph.text.is_empty() && glyph.text.chars().all(char::is_whitespace))
         .map(|glyph| glyph.advance_pt)
         .filter(|advance| *advance > 0.0)
         .collect();
@@ -2016,10 +2135,7 @@ fn space_gap_threshold_pt(
 /// delta divided by the paragraph's modal size, accepted only inside a
 /// sane leading band (1.0–3.0).  Replaces the fixed 1.5 line-skip guess
 /// wherever the paragraph still has its source lines.
-fn source_line_pitch(
-    lines: &[torcular_docmodel::SourceLine],
-    size_pt: f64,
-) -> Option<f64> {
+fn source_line_pitch(lines: &[torcular_docmodel::SourceLine], size_pt: f64) -> Option<f64> {
     if lines.len() < 2 || size_pt <= 0.0 {
         return None;
     }
@@ -2146,7 +2262,6 @@ fn probe_has_notation(text: &str) -> bool {
     })
 }
 
-
 /// Translates `text` while keeping protected tokens (URLs, DOIs, e-mail
 /// addresses, arXiv identifiers) byte-identical: only the prose between
 /// them reaches the provider.  These tokens are data, not language.
@@ -2154,10 +2269,7 @@ fn probe_has_notation(text: &str) -> bool {
 /// is the page-x component and is ~0 for a 90° label, so the length comes
 /// from the glyph origins projected on the text axis plus one glyph
 /// advance (the smallest positive gap between consecutive projections).
-fn rotated_line_length(
-    line: &torcular_docmodel::SourceLine,
-    orientation: i32,
-) -> Option<f64> {
+fn rotated_line_length(line: &torcular_docmodel::SourceLine, orientation: i32) -> Option<f64> {
     let theta = f64::from(orientation).to_radians();
     let (sin, cos) = theta.sin_cos();
     let mut origin: Option<(f64, f64)> = None;
@@ -2306,10 +2418,7 @@ fn last_token_span(text: &str) -> Option<(u32, u32)> {
 /// provider.  The tags are metadata for a structured-input LLM; the
 /// saturation mock passes them through untouched and the writer strips
 /// them from the result, so the instrument stays length-exact.
-fn wrap_style_tags(
-    text: &str,
-    style_spans: &[torcular_docmodel::SourceStyleSpan],
-) -> String {
+fn wrap_style_tags(text: &str, style_spans: &[torcular_docmodel::SourceStyleSpan]) -> String {
     if style_spans.is_empty() || text.trim().is_empty() {
         return text.to_string();
     }
@@ -2318,9 +2427,9 @@ fn wrap_style_tags(
     let mut index = 0usize;
     while index < chars.len() {
         // Find the covering (or nearest) styled span at this position.
-        let span = style_spans.iter().find(|span| {
-            (span.start as usize) <= index && index < (span.end as usize)
-        });
+        let span = style_spans
+            .iter()
+            .find(|span| (span.start as usize) <= index && index < (span.end as usize));
         match span {
             Some(span) => {
                 let end = (span.end as usize).min(chars.len());
@@ -2349,9 +2458,9 @@ fn wrap_style_tags(
                 // Extend over the unstyled run.
                 let mut end = index + 1;
                 while end < chars.len()
-                    && !style_spans.iter().any(|span| {
-                        (span.start as usize) <= end && end < (span.end as usize)
-                    })
+                    && !style_spans
+                        .iter()
+                        .any(|span| (span.start as usize) <= end && end < (span.end as usize))
                 {
                     end += 1;
                 }
@@ -2374,9 +2483,9 @@ fn strip_style_tags(text: &str) -> String {
             if let Some(end) = text[i..].find('>').map(|offset| i + offset) {
                 let inner = &text[i + 1..end];
                 let is_tag = !inner.is_empty()
-                    && inner.chars().all(|ch| {
-                        ch == '/' || ch.is_ascii_alphanumeric() || ch == '_'
-                    });
+                    && inner
+                        .chars()
+                        .all(|ch| ch == '/' || ch.is_ascii_alphanumeric() || ch == '_');
                 if is_tag {
                     i = end + 1;
                     continue;
@@ -2428,10 +2537,8 @@ fn translate_protected(
         if start > cursor {
             let piece: String = chars[cursor..start].iter().collect();
             let tagged = wrap_style_tags(&piece, style_spans);
-            let translated = provider.translate(
-                key.wrapping_mul(32).wrapping_add(index as u32 + 1),
-                &tagged,
-            );
+            let translated =
+                provider.translate(key.wrapping_mul(32).wrapping_add(index as u32 + 1), &tagged);
             out.push_str(&strip_style_tags(&translated));
         }
         out.extend(chars[start..end].iter());
@@ -2441,8 +2548,7 @@ fn translate_protected(
         let piece: String = chars[cursor..].iter().collect();
         let tagged = wrap_style_tags(&piece, style_spans);
         let translated = provider.translate(
-            key.wrapping_mul(32)
-                .wrapping_add(spans.len() as u32 + 1),
+            key.wrapping_mul(32).wrapping_add(spans.len() as u32 + 1),
             &tagged,
         );
         out.push_str(&strip_style_tags(&translated));
@@ -2507,10 +2613,7 @@ fn run_is_math_font(name: &str, text: &str) -> bool {
 /// must treat them as the same face.
 fn strip_subset_prefix(name: &str) -> &str {
     let bytes = name.as_bytes();
-    if bytes.len() > 7
-        && bytes[6] == b'+'
-        && bytes[..6].iter().all(u8::is_ascii_uppercase)
-    {
+    if bytes.len() > 7 && bytes[6] == b'+' && bytes[..6].iter().all(u8::is_ascii_uppercase) {
         &name[7..]
     } else {
         name
@@ -2663,9 +2766,7 @@ fn looks_like_code(text: &str) -> bool {
             signals += 1;
         }
     }
-    total > 0
-        && signals >= CODE_MIN_SIGNALS
-        && signals * CODE_SIGNAL_DENOM >= total
+    total > 0 && signals >= CODE_MIN_SIGNALS && signals * CODE_SIGNAL_DENOM >= total
 }
 
 /// Monospace share of a line's non-space characters (0..=1).
@@ -2732,8 +2833,22 @@ fn font_name_is_math(name: &str) -> bool {
     // Roman are ORDINARY prose faces; their math siblings contain "math"
     // and match through that fragment instead.
     [
-        "cmmi", "cmsy", "cmex", "cmr?no", "math", "mtmi", "mtsy", "mtex", "mjx",
-        "stix", "xits", "msam", "msbm", "euler", "asana", "mathematica",
+        "cmmi",
+        "cmsy",
+        "cmex",
+        "cmr?no",
+        "math",
+        "mtmi",
+        "mtsy",
+        "mtex",
+        "mjx",
+        "stix",
+        "xits",
+        "msam",
+        "msbm",
+        "euler",
+        "asana",
+        "mathematica",
     ]
     .iter()
     .any(|fragment| name.contains(fragment))
@@ -2765,18 +2880,17 @@ fn dominant_segment_run<'a>(
             if run.text.trim().is_empty() {
                 return None;
             }
-            let overlap =
-                (run.x_pt + run.advance_pt).min(right) - run.x_pt.max(left);
+            let overlap = (run.x_pt + run.advance_pt).min(right) - run.x_pt.max(left);
             (overlap > 0.0).then_some((overlap, run))
         })
-        .max_by(|a, b| {
-            a.0.partial_cmp(&b.0)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
+        .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal))
         .map(|(_, run)| run)
 }
 
-fn baseline_of_run(line: &torcular_docmodel::SourceLine, run: &torcular_docmodel::SourceRun) -> f64 {
+fn baseline_of_run(
+    line: &torcular_docmodel::SourceLine,
+    run: &torcular_docmodel::SourceRun,
+) -> f64 {
     if run.baseline_pt > 0.0 {
         run.baseline_pt
     } else {
@@ -2893,9 +3007,10 @@ fn line_anchored_output(
                     if run.text.trim().is_empty() {
                         continue;
                     }
-                    let encodable = run.text.chars().all(|ch| {
-                        ch == ' ' || font.charmap().map(ch).is_some()
-                    });
+                    let encodable = run
+                        .text
+                        .chars()
+                        .all(|ch| ch == ' ' || font.charmap().map(ch).is_some());
                     let keep_face = !encodable
                         || run_is_math_font(&run.font, &run.text)
                         || font_name_is_monospace(&run.font);
@@ -2927,9 +3042,7 @@ fn line_anchored_output(
                     });
                 }
             } else {
-                let key = paragraph_id
-                    .wrapping_mul(16)
-                    .wrapping_add(index as u32 + 1);
+                let key = paragraph_id.wrapping_mul(16).wrapping_add(index as u32 + 1);
                 let url_spans = url_context_spans(lines, index, source_text, true, true);
                 let mut translated =
                     translate_protected(provider, key, source_text, &url_spans, &line.style_spans);
@@ -2943,8 +3056,7 @@ fn line_anchored_output(
                 let mut size = line.size_pt.max(1.0);
                 let target = rotated_line_length(line, line.orientation_deg)
                     .unwrap_or((line.size_pt.max(1.0)) * 4.0);
-                let width: f64 =
-                    translated.chars().map(|ch| widths.width(ch, size)).sum();
+                let width: f64 = translated.chars().map(|ch| widths.width(ch, size)).sum();
                 let mut hscale = 1.0;
                 if width > 1.0 && target > 1.0 {
                     let ratio = target / width;
@@ -2976,10 +3088,7 @@ fn line_anchored_output(
             }
             continue;
         }
-        let inline_math = line
-            .style_spans
-            .iter()
-            .any(|span| span_is_math(line, span));
+        let inline_math = line.style_spans.iter().any(|span| span_is_math(line, span));
         // Only TRANSLATED prose bypasses its (spurious) segments: verbatim
         // formula lines keep the segment path, and table rows keep their
         // cell anchoring either way.
@@ -3081,15 +3190,13 @@ fn line_anchored_output(
                             if group_text.trim().is_empty() {
                                 continue;
                             }
-                            let group_key = key ^ 0x9E37_79B9u32.wrapping_mul(
-                                group_index as u32 + 1,
-                            );
-                            let piece = translate_protected(provider, group_key, &group_text, &[], &[]);
+                            let group_key =
+                                key ^ 0x9E37_79B9u32.wrapping_mul(group_index as u32 + 1);
+                            let piece =
+                                translate_protected(provider, group_key, &group_text, &[], &[]);
                             let piece: String = piece
                                 .chars()
-                                .filter(|ch| {
-                                    *ch == ' ' || font.charmap().map(*ch).is_some()
-                                })
+                                .filter(|ch| *ch == ' ' || font.charmap().map(*ch).is_some())
                                 .collect();
                             if piece.trim().is_empty() {
                                 continue;
@@ -3164,17 +3271,19 @@ fn line_anchored_output(
                         // right-aligned number: "W kˆ ∗ = v∗ (7)").
                         let segment_left = segment.x_pt - 0.5;
                         let segment_right = segment.x_pt + segment.width_pt + 0.5;
-                        for run in line.runs_typography.iter().filter(|run| {
-                            run.x_pt >= segment_left && run.x_pt <= segment_right
-                        }) {
+                        for run in line
+                            .runs_typography
+                            .iter()
+                            .filter(|run| run.x_pt >= segment_left && run.x_pt <= segment_right)
+                        {
                             if run.text.trim().is_empty() {
                                 continue;
                             }
                             let run_shifted = run.baseline_pt > 0.0
                                 && (run.baseline_pt - line.baseline_pt).abs()
                                     > (size * RUN_SHIFT_RATIO).max(0.5);
-                            let run_sized = run.size_pt > 0.0
-                                && (run.size_pt - size).abs() > size * 0.05;
+                            let run_sized =
+                                run.size_pt > 0.0 && (run.size_pt - size).abs() > size * 0.05;
                             let encodable = run
                                 .text
                                 .chars()
@@ -3274,16 +3383,15 @@ fn line_anchored_output(
             }
             continue;
         }
-        let key = paragraph_id
-            .wrapping_mul(16)
-            .wrapping_add(index as u32 + 1);
+        let key = paragraph_id.wrapping_mul(16).wrapping_add(index as u32 + 1);
         let source_text = line.translation_text();
         // Cross-line URLs: a reference URL can break after a scheme or a
         // slash.  The PDF gives us the neighbouring lines, so the trailing
         // token of this line and the leading token of the next stay
         // byte-identical instead of being "translated" into a broken URL.
         let url_spans = url_context_spans(lines, index, source_text, true, true);
-        let mut translated = translate_protected(provider, key, source_text, &url_spans, &line.style_spans);
+        let mut translated =
+            translate_protected(provider, key, source_text, &url_spans, &line.style_spans);
         // Span lines must keep the translated string's character count in
         // step with the source (span indices map by character count): the
         // math spans replace their own characters later, so filtering
@@ -3309,8 +3417,7 @@ fn line_anchored_output(
                     let run_shifted = run.baseline_pt > 0.0
                         && (run.baseline_pt - line.baseline_pt).abs()
                             > (size * RUN_SHIFT_RATIO).max(0.5);
-                    let run_sized = run.size_pt > 0.0
-                        && (run.size_pt - size).abs() > size * 0.05;
+                    let run_sized = run.size_pt > 0.0 && (run.size_pt - size).abs() > size * 0.05;
                     let encodable = run
                         .text
                         .chars()
@@ -3455,13 +3562,10 @@ fn line_anchored_output(
                 }
                 set
             };
-            let spans_aligned = line
-                .style_spans
-                .iter()
-                .all(|span| {
-                    boundaries.contains(&(span.start as usize))
-                        || span.start as usize >= source_text.chars().count()
-                });
+            let spans_aligned = line.style_spans.iter().all(|span| {
+                boundaries.contains(&(span.start as usize))
+                    || span.start as usize >= source_text.chars().count()
+            });
             let spans_aligned = spans_aligned
                 && line.style_spans.iter().all(|span| {
                     boundaries.contains(&(span.end as usize))
@@ -3516,8 +3620,7 @@ fn line_anchored_output(
                         });
                         continue;
                     }
-                    let token_width: f64 =
-                        token.chars().map(|ch| widths.width(ch, size)).sum();
+                    let token_width: f64 = token.chars().map(|ch| widths.width(ch, size)).sum();
                     let mut hscale = 1.0f64;
                     if token_width > 0.5 && word.width_pt > 0.5 {
                         hscale = (word.width_pt / token_width).clamp(0.5, 2.5);
@@ -3704,7 +3807,11 @@ fn line_anchored_output(
                 // A superscript span is set at the RUN's size, not the
                 // line's (author affiliations are 8 pt digits on an 12 pt
                 // line).
-                let span_size = if span_size_pt > 0.5 { span_size_pt } else { size };
+                let span_size = if span_size_pt > 0.5 {
+                    span_size_pt
+                } else {
+                    size
+                };
                 let mut span_hscale = hscale;
                 let mut span_width = piece_width * hscale;
                 let (glyphs, glyph_shift) = if math && !span_glyphs.is_empty() {
@@ -3788,8 +3895,13 @@ fn line_anchored_output(
 fn fold_glyph_variants(text: &str) -> String {
     text.chars()
         .map(|ch| match ch {
-            '\u{2010}'..='\u{2015}' | '\u{2212}' | '\u{2E3A}' | '\u{2E3B}' | '\u{FE58}'
-            | '\u{FF0D}' | '\u{2011}' => '-',
+            '\u{2010}'..='\u{2015}'
+            | '\u{2212}'
+            | '\u{2E3A}'
+            | '\u{2E3B}'
+            | '\u{FE58}'
+            | '\u{FF0D}'
+            | '\u{2011}' => '-',
             '\u{2022}' | '\u{2023}' | '\u{2025}' | '\u{2027}' | '\u{00B7}' | '\u{30FB}'
             | '\u{FF65}' | '\u{2E31}' => '\u{00B7}',
             '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' | '\u{2039}' | '\u{203A}' => '\'',
@@ -4062,8 +4174,7 @@ pub fn translate_dual_mono(
     seed: u64,
     mock: TranslateMock,
 ) -> Result<(Vec<u8>, DualTranslateReport), WriteError> {
-    let (dual, report) =
-        translate_dual_with_bold(input, font_data, None, options, seed, mock)?;
+    let (dual, report) = translate_dual_with_bold(input, font_data, None, options, seed, mock)?;
     let mono = strip_source_pages(&dual)?;
     Ok((mono, report))
 }
@@ -4079,14 +4190,7 @@ pub fn translate_dual_staged(
     stage: TranslateStage,
     pairs: Option<&[torcular_docmodel::TargetPair]>,
 ) -> Result<(Vec<u8>, DualTranslateReport), WriteError> {
-    translate_dual_staged_with_analysis(
-        input,
-        font_data,
-        options,
-        stage,
-        pairs,
-        None,
-    )
+    translate_dual_staged_with_analysis(input, font_data, options, stage, pairs, None)
 }
 
 /// The staged chain with an optional external layout analysis: the pages
@@ -4367,26 +4471,20 @@ fn translate_dual_core(
     let outline_items = torcular_content::document_outlines(&document).unwrap_or_default();
 
     // Phase A: interpret every page and build the semantic paragraphs.
-    let info = document_info(&document)
-        .map_err(|error| WriteError::Edit(error.to_string()))?;
+    let info = document_info(&document).map_err(|error| WriteError::Edit(error.to_string()))?;
     let mut pages: Vec<SourcePage> = Vec::new();
     let mut page_meta: Vec<(ObjectId, [f64; 4])> = Vec::new();
     // The Trans layer owns the grids from here on.
     let mut page_grid_sets: Vec<Vec<TableGrid>> = Vec::new();
     let mut auto_grids = 0usize;
     for page in &info.pages {
-        let mut interpreter = Interpreter::for_page(
-            &document,
-            page.object_id,
-            page.index,
-            page.page_box.clone(),
-        );
+        let mut interpreter =
+            Interpreter::for_page(&document, page.object_id, page.index, page.page_box.clone());
         interpreter
             .run_page(&document, page.object_id)
             .map_err(|error| WriteError::Edit(format!("page {}: {error}", page.index)))?;
         let (layout, display_list) = interpreter.finish_page();
-        let height_pt = (page.page_box.crop.top - page.page_box.crop.bottom) as f64
-            / 1_000_000.0;
+        let height_pt = (page.page_box.crop.top - page.page_box.crop.bottom) as f64 / 1_000_000.0;
         // PageInfo.index is 1-based; grids are indexed by page order.
         let page_grids = grids
             .and_then(|grids| grids.get((page.index as usize).saturating_sub(1)))
@@ -4406,8 +4504,7 @@ fn translate_dual_core(
         // detector carries tables, those tables win.  Heuristic tables still
         // fill in when the detector only labeled regions.
         let rules = page_rules(&display_list);
-        let heuristic =
-            torcular_docmodel::analysis::heuristic::analyze_page(&page_source, &rules);
+        let heuristic = torcular_docmodel::analysis::heuristic::analyze_page(&page_source, &rules);
         let analyzed = match analysis.and_then(|analysis| analysis.page(page.index)) {
             Some(external) => {
                 let mut combined = external.clone();
@@ -4555,8 +4652,12 @@ fn translate_dual_core(
                         .expect("LLM mode requires ANTHROPIC_AUTH_TOKEN environment variable");
                     eprintln!(
                         "LLM provider: base={} model={}",
-                        std::env::var("ANTHROPIC_BASE_URL").as_deref().unwrap_or("default"),
-                        std::env::var("ANTHROPIC_MODEL").as_deref().unwrap_or("deepseek-chat"),
+                        std::env::var("ANTHROPIC_BASE_URL")
+                            .as_deref()
+                            .unwrap_or("default"),
+                        std::env::var("ANTHROPIC_MODEL")
+                            .as_deref()
+                            .unwrap_or("deepseek-chat"),
                     );
                     Box::new(llm)
                 }
@@ -4685,9 +4786,7 @@ fn translate_dual_core(
                 .collect()
         })
         .collect();
-    for (page_position, (page, (_, page_region))) in
-        pages.iter().zip(&page_meta).enumerate()
-    {
+    for (page_position, (page, (_, page_region))) in pages.iter().zip(&page_meta).enumerate() {
         let mut page_out = Vec::new();
         let mut page_verbatim = Vec::new();
 
@@ -4808,14 +4907,11 @@ fn translate_dual_core(
             // "baseline" is an x-projection; anchoring is horizontal).
             // Only the saturation mock (Shift) guarantees equal-length
             // translations; the LLM produces variable-length text.
-            let force_anchored = matches!(mock, TranslateMock::Shift)
-                && !unit.vertical;
+            let force_anchored = matches!(mock, TranslateMock::Shift) && !unit.vertical;
             // Cell paragraphs must re-flow inside their cell box: line
             // anchoring would emit each source line separately and break
             // the cell's translation unit.
-            let rotated = paragraph_lines
-                .iter()
-                .any(|line| line.orientation_deg != 0);
+            let rotated = paragraph_lines.iter().any(|line| line.orientation_deg != 0);
             // NATIVE layout: prose re-flows naturally; only CONTENT
             // (formula lines / code listings / rotated labels) and
             // TYPOGRAPHY-CARRYING lines (per-run bold/italic/colour/size
@@ -4832,9 +4928,7 @@ fn translate_dual_core(
             // are flattened to the paragraph's dominant face — this is
             // the native-reading-experience trade-off).  Only CONTENT
             // (formulas, code, rotated labels) keeps line anchoring.
-            let native_prose = options.layout == LayoutStrategy::Native
-                && !is_content
-                && !is_cell;
+            let native_prose = options.layout == LayoutStrategy::Native && !is_content && !is_cell;
             // Explicit pairs carry no per-line alignment: line anchoring
             // would repeat the paragraph target on every source line, so a
             // paired run reflows the paragraph as a unit instead.
@@ -4853,7 +4947,7 @@ fn translate_dual_core(
                 let page_bottom = page_h * 0.06; // 6% bottom margin
                 [
                     region_pt[0], // left: column left
-                    page_bottom, // bottom: page bottom margin
+                    page_bottom,  // bottom: page bottom margin
                     region_pt[2], // right: column right
                     region_pt[3], // top: paragraph top (unchanged)
                 ]
@@ -4917,8 +5011,7 @@ fn translate_dual_core(
                         .map(|line| font_name_is_bold(&line.font))
                         .unwrap_or(false);
                     let mut reflow_options = *options;
-                    if let Some(pitch) = source_line_pitch(&paragraph_lines, unit.size)
-                    {
+                    if let Some(pitch) = source_line_pitch(&paragraph_lines, unit.size) {
                         reflow_options.line_skip = pitch;
                     }
                     (
@@ -4937,8 +5030,7 @@ fn translate_dual_core(
                 }
             } else {
                 let mut reflow_options = *options;
-                if let Some(pitch) = source_line_pitch(&paragraph_lines, unit.size)
-                {
+                if let Some(pitch) = source_line_pitch(&paragraph_lines, unit.size) {
                     reflow_options.line_skip = pitch;
                 }
                 (
@@ -4961,8 +5053,17 @@ fn translate_dual_core(
                 // so the left padding page shows the matching tail of the
                 // paragraph's OWN source lines, re-emitted in the original
                 // typography (font resource, size and baselines).
-                let placed_chars: usize = output.lines.iter().map(|line| line.text.chars().count()).sum();
-                let total_chars = placed_chars + output.remainder_lines.iter().map(|line| line.chars().count()).sum::<usize>();
+                let placed_chars: usize = output
+                    .lines
+                    .iter()
+                    .map(|line| line.text.chars().count())
+                    .sum();
+                let total_chars = placed_chars
+                    + output
+                        .remainder_lines
+                        .iter()
+                        .map(|line| line.chars().count())
+                        .sum::<usize>();
                 let keep = if total_chars > 0 {
                     ((paragraph_lines.len() as u64 * placed_chars as u64)
                         / total_chars.max(1) as u64) as usize
@@ -5117,9 +5218,7 @@ fn translate_dual_core(
     }
 
     if stage == TranslateStage::Inspect {
-        let mut fits = Vec::with_capacity(
-            pages.iter().map(|page| page.paragraphs.len()).sum(),
-        );
+        let mut fits = Vec::with_capacity(pages.iter().map(|page| page.paragraphs.len()).sum());
         let mut overflowed = 0usize;
         for (index, ((page, page_out), out_page)) in
             pages.iter().zip(&typeset).zip(&out_pages).enumerate()
@@ -5485,11 +5584,11 @@ fn translate_dual_core(
                 let family = (line.family as usize).min(3);
                 let mut face_index = 0usize;
                 if family != 0 {
-                    if let Some(companion) = companions.get(family).and_then(|face| face.as_ref())
-                    {
-                        let encodable = line.text.chars().all(|ch| {
-                            ch == ' ' || companion.font.charmap().map(ch).is_some()
-                        });
+                    if let Some(companion) = companions.get(family).and_then(|face| face.as_ref()) {
+                        let encodable = line
+                            .text
+                            .chars()
+                            .all(|ch| ch == ' ' || companion.font.charmap().map(ch).is_some());
                         if encodable {
                             face_index = family;
                         }
@@ -5582,8 +5681,7 @@ fn translate_dual_core(
                                 {
                                     let mut candidate_index = imported_fonts.len();
                                     let name = loop {
-                                        let candidate =
-                                            format!("FT{candidate_index}").into_bytes();
+                                        let candidate = format!("FT{candidate_index}").into_bytes();
                                         let taken = clone_fonts.contains_key(&candidate)
                                             || imported_fonts
                                                 .values()
@@ -5624,12 +5722,9 @@ fn translate_dual_core(
                                 })
                                 .collect();
                             if candidates.len() > 1 {
-                                if let Some(index) = candidates
-                                    .iter()
-                                    .position(|(_, found)| {
-                                        found.encodes_text_faithfully(&line.text)
-                                    })
-                                {
+                                if let Some(index) = candidates.iter().position(|(_, found)| {
+                                    found.encodes_text_faithfully(&line.text)
+                                }) {
                                     candidates.swap(0, index);
                                 }
                             }
@@ -5706,9 +5801,7 @@ fn translate_dual_core(
                                 // glyph replay path above is exact per
                                 // glyph and does not need this fit.
                                 let natural_pt = natural_units / 1000.0 * line.size.max(0.1);
-                                let run_scale = if line.advance_pt > 0.5
-                                    && natural_pt > 0.5
-                                {
+                                let run_scale = if line.advance_pt > 0.5 && natural_pt > 0.5 {
                                     (line.advance_pt / natural_pt).clamp(0.5, 2.5)
                                 } else {
                                     1.0
@@ -5805,7 +5898,10 @@ fn translate_dual_core(
                 operations.push(Operation::new("BT", vec![]));
                 operations.push(Operation::new(
                     "Tf",
-                    vec![Object::Name(font_name.to_vec().into()), Object::Real(line.size.max(0.1) as f32)],
+                    vec![
+                        Object::Name(font_name.to_vec().into()),
+                        Object::Real(line.size.max(0.1) as f32),
+                    ],
                 ));
                 if synthetic_bold {
                     operations.push(Operation::new("Tr", vec![Object::Integer(2)]));
@@ -5878,22 +5974,26 @@ fn translate_dual_core(
         // page chains after it).
         let mut anchors = clone_ids.clone();
         let text_area = {
-            let (_, first_region) = page_meta.first().ok_or_else(|| {
-                WriteError::Edit("padding jobs without page geometry".into())
-            })?;
-            [first_region[0] + 36.0, first_region[1] + 36.0, first_region[2] - 36.0, first_region[3] - 36.0]
+            let (_, first_region) = page_meta
+                .first()
+                .ok_or_else(|| WriteError::Edit("padding jobs without page geometry".into()))?;
+            [
+                first_region[0] + 36.0,
+                first_region[1] + 36.0,
+                first_region[2] - 36.0,
+                first_region[3] - 36.0,
+            ]
         };
         let page_size = page_meta
             .first()
             .map(|(_, region)| *region)
             .unwrap_or([0.0, 0.0, 612.0, 792.0]);
         for job in &padding_jobs {
-            let make_padding_page =
-                |resources_id: ObjectId,
-                 label: &str,
-                 body_ops: &[Operation],
-                 document: &mut Document|
-                 -> Result<ObjectId, WriteError> {
+            let make_padding_page = |resources_id: ObjectId,
+                                     label: &str,
+                                     body_ops: &[Operation],
+                                     document: &mut Document|
+             -> Result<ObjectId, WriteError> {
                 let size = page_size;
                 let mut operations: Vec<Operation> = Vec::new();
                 operations.push(Operation::new("q", vec![]));
@@ -5921,7 +6021,10 @@ fn translate_dual_core(
                 }
                 operations.push(Operation::new(
                     "Tj",
-                    vec![Object::String(label_bytes.into(), StringFormat::Hexadecimal)],
+                    vec![Object::String(
+                        label_bytes.into(),
+                        StringFormat::Hexadecimal,
+                    )],
                 ));
                 operations.push(Operation::new("ET", vec![]));
                 operations.push(Operation::new("Q", vec![]));
@@ -5984,8 +6087,7 @@ fn translate_dual_core(
             let left_resources = Object::Dictionary(dictionary! {
                 "Font" => Object::Dictionary(font_entries),
             });
-            let left_resources_id =
-                document.add_object(left_resources);
+            let left_resources_id = document.add_object(left_resources);
 
             let mut left_body: Vec<Operation> = Vec::new();
             let source_fonts = page_fonts(&document, orig_page_id);
@@ -6031,7 +6133,10 @@ fn translate_dual_core(
                 left_body.push(Operation::new("BT", vec![]));
                 left_body.push(Operation::new(
                     "Tf",
-                    vec![Object::Name(resource_name.into()), Object::Real(line.size_pt.max(0.1) as f32)],
+                    vec![
+                        Object::Name(resource_name.into()),
+                        Object::Real(line.size_pt.max(0.1) as f32),
+                    ],
                 ));
                 left_body.push(Operation::new(
                     "Tm",
@@ -6064,7 +6169,10 @@ fn translate_dual_core(
                 right_body.push(Operation::new("BT", vec![]));
                 right_body.push(Operation::new(
                     "Tf",
-                    vec![Object::Name(b"FOverlay".to_vec().into()), Object::Real(10.0)],
+                    vec![
+                        Object::Name(b"FOverlay".to_vec().into()),
+                        Object::Real(10.0),
+                    ],
                 ));
                 right_body.push(Operation::new(
                     "Tm",
@@ -6074,7 +6182,9 @@ fn translate_dual_core(
                         Object::Real(0.0),
                         Object::Real(1.0),
                         Object::Real(text_area[0] as f32),
-                        Object::Real((text_area[3] - 24.0 - line_index as f64 * right_line_advance) as f32),
+                        Object::Real(
+                            (text_area[3] - 24.0 - line_index as f64 * right_line_advance) as f32,
+                        ),
                     ],
                 ));
                 right_body.push(Operation::new(
@@ -6085,8 +6195,12 @@ fn translate_dual_core(
                 right_body.push(Operation::new("Q", vec![]));
             }
 
-            let left_page =
-                make_padding_page(left_resources_id, &pair.left_label, &left_body, &mut document)?;
+            let left_page = make_padding_page(
+                left_resources_id,
+                &pair.left_label,
+                &left_body,
+                &mut document,
+            )?;
             insert_page_after(&mut document, anchors[anchor_index], left_page)?;
             anchors[anchor_index] = left_page;
             let right_resources = Object::Dictionary(dictionary! {
@@ -6266,7 +6380,6 @@ fn translate_dual_core(
         .map_err(|error| WriteError::Serialize(error.to_string()))?;
     Ok((output, report))
 }
-
 
 const ASSOCIATION_FILENAME: &[u8] = b"torcular_associations.json";
 const ASSOCIATION_NAME_LITERAL: &str = "torcular_associations.json";
@@ -6464,7 +6577,10 @@ pub fn verify_dual(
     let mut checked = 0usize;
     for check in &report.checks {
         checked += 1;
-        let Some(clone_id) = document.page_iter().nth(check.out_page.saturating_sub(1) as usize) else {
+        let Some(clone_id) = document
+            .page_iter()
+            .nth(check.out_page.saturating_sub(1) as usize)
+        else {
             missing.push((check.out_page, check.sample.clone()));
             continue;
         };
@@ -6729,7 +6845,7 @@ mod tests {
         // The form plus the show op inside the inline-object.
         assert_eq!(cloned.stats.removed_text_objects, 2);
         assert_eq!(cloned.stats.shared_streams, 0); // spliced, not shared
-        // The clone stream keeps the image (BI..ID..EI) and drops the text.
+                                                    // The clone stream keeps the image (BI..ID..EI) and drops the text.
         let ids = document.get_page_contents(cloned.page_id);
         let spliced = ids
             .iter()
@@ -6754,10 +6870,7 @@ mod tests {
     fn appended_stream_extends_contents_and_tree_count_tracks_clones() {
         let (mut document, page_id) = page_with_text(b"BT (a) Tj ET");
         let cloned = clone_page_without_text(&mut document, page_id).expect("clone");
-        let ops = vec![Operation::new(
-            "Tj",
-            vec![Object::string_literal("hi")],
-        )];
+        let ops = vec![Operation::new("Tj", vec![Object::string_literal("hi")])];
         let bytes = encode_operations(ops).expect("encode");
         let stream_id =
             append_content_stream(&mut document, cloned.page_id, &bytes).expect("append");
@@ -6777,19 +6890,27 @@ mod tests {
         insert_page_after(&mut document, cloned.page_id, second).expect("insert");
         let cloned2 = clone_page_without_text(&mut document, second).expect("clone2");
         let pages: Vec<ObjectId> = document.page_iter().collect();
-        assert_eq!(pages, vec![page_id, cloned.page_id, second, cloned2.page_id]);
+        assert_eq!(
+            pages,
+            vec![page_id, cloned.page_id, second, cloned2.page_id]
+        );
         assert_eq!(root_page_count(&document), 4);
     }
 
     #[test]
     fn typesetting_scales_down_and_clips_overflow() {
-        let font_data =
-            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let font_data = include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let font = FontRef::new(font_data).expect("font");
         let options = TypesetOptions::default();
 
         // A comfortable region: 300x100 pt with 12 pt text fits at scale 1.
-        let out = typeset_paragraph(&font, "Hello world, this fits.", [0.0, 0.0, 300.0, 100.0], 12.0, &options);
+        let out = typeset_paragraph(
+            &font,
+            "Hello world, this fits.",
+            [0.0, 0.0, 300.0, 100.0],
+            12.0,
+            &options,
+        );
         assert!(!out.overflow);
         assert!((out.scale - 1.0).abs() < 1e-9);
 
@@ -6807,8 +6928,7 @@ mod tests {
 
     #[test]
     fn wrap_breaks_cjk_per_character() {
-        let font_data =
-            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let font_data = include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let font = FontRef::new(font_data).expect("font");
         let mut widths = WidthCache::new(&font);
         // 5 CJK chars at 10 pt in a 25 pt-wide region: at most 2 per line
@@ -6831,8 +6951,7 @@ mod tests {
 
     #[test]
     fn bookmarks_migrate_to_the_translated_clone_pages() {
-        let font_data =
-            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let font_data = include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let mut document = Document::new();
         let font_id = document.add_object(Object::Dictionary(dictionary! {
             "Type" => Object::Name("Font".into()),
@@ -6896,11 +7015,18 @@ mod tests {
         document.save_to(&mut bytes).expect("save");
 
         let input = PdfFile::from_bytes(bytes);
-        let (output, report) =
-            translate_dual(&input, font_data, &TypesetOptions::default(), 7, TranslateMock::Shift)
-                .expect("dual");
+        let (output, report) = translate_dual(
+            &input,
+            font_data,
+            &TypesetOptions::default(),
+            7,
+            TranslateMock::Shift,
+        )
+        .expect("dual");
         assert!(report.warnings.is_empty(), "{:?}", report.warnings);
-        let out_document = PdfFile::from_bytes(output).document().expect("parse output");
+        let out_document = PdfFile::from_bytes(output)
+            .document()
+            .expect("parse output");
         let outlines = torcular_content::document_outlines(&out_document).expect("outlines");
         assert!(!outlines.is_empty(), "outline must migrate");
         assert_eq!(outlines[0].title, "Dibqufs", "title is mock-shifted");
@@ -6937,8 +7063,7 @@ mod tests {
 
     #[test]
     fn wrap_respects_kinsoku_for_cjk_text() {
-        let font_data =
-            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let font_data = include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let font = FontRef::new(font_data).expect("font");
         let mut widths = WidthCache::new(&font);
         // Narrow region forces several breaks; no line may begin with a
@@ -6960,8 +7085,7 @@ mod tests {
 
     #[test]
     fn verify_gate_passes_on_good_output_and_fails_on_tampered() {
-        let font_data =
-            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let font_data = include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         // Reuse the canonical one-page fixture by building it here.
         let mut document = Document::new();
         let font_ref = document.add_object(Object::Dictionary(dictionary! {
@@ -6995,10 +7119,19 @@ mod tests {
         document.save_to(&mut bytes).expect("save");
         let input = PdfFile::from_bytes(bytes);
 
-        let (output, report) =
-            translate_dual(&input, font_data, &TypesetOptions::default(), 7, TranslateMock::Perturb).expect("dual");
+        let (output, report) = translate_dual(
+            &input,
+            font_data,
+            &TypesetOptions::default(),
+            7,
+            TranslateMock::Perturb,
+        )
+        .expect("dual");
         let verification = verify_dual(&output, &report).expect("verify runs");
-        assert!(verification.passed, "good output must pass: {verification:?}");
+        assert!(
+            verification.passed,
+            "good output must pass: {verification:?}"
+        );
         assert_eq!(verification.pages_found, 2);
         assert_eq!(verification.checked, report.checks.len());
         // The traceability link exists on the clone: /Annots with a GoTo
@@ -7034,19 +7167,28 @@ mod tests {
                 .expect("GoTo action");
             assert_eq!(action.get(b"S").and_then(Object::as_name).unwrap(), b"GoTo");
             let dest = action.get(b"D").and_then(Object::as_array).expect("dest");
-            assert!(matches!(dest.first(), Some(Object::Reference(_))), "dest to original page");
+            assert!(
+                matches!(dest.first(), Some(Object::Reference(_))),
+                "dest to original page"
+            );
         }
 
         // Tampered output: blank the clone's overlay text → verify fails.
         let mut tampered = output.clone();
         let needle = b"FOverlay";
-        if let Some(at) = tampered.windows(needle.len()).position(|window| window == needle) {
+        if let Some(at) = tampered
+            .windows(needle.len())
+            .position(|window| window == needle)
+        {
             for byte in &mut tampered[at..at + needle.len()] {
                 *byte = b'X';
             }
         }
         let verification = verify_dual(&tampered, &report).expect("verify runs");
-        assert!(!verification.passed, "tampered output must fail: {verification:?}");
+        assert!(
+            !verification.passed,
+            "tampered output must fail: {verification:?}"
+        );
     }
 
     /// A line that mixes a regular and an oblique run in ONE text object:
@@ -7054,8 +7196,7 @@ mod tests {
     /// shear and the regular span upright, positioned sequentially.
     #[test]
     fn inline_style_spans_keep_italic_within_a_translated_line() {
-        let font_data =
-            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let font_data = include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let mut document = Document::new();
         let regular = document.add_object(Object::Dictionary(dictionary! {
             "Type" => Object::Name("Font".into()),
@@ -7108,8 +7249,7 @@ mod tests {
         );
         let out_document = Document::load_mem(&output).expect("parse");
         let clone_id = out_document.page_iter().nth(1).expect("clone page");
-        let parsed =
-            Content::decode(&out_document.get_page_content(clone_id)).expect("decode");
+        let parsed = Content::decode(&out_document.get_page_content(clone_id)).expect("decode");
         let shears: Vec<f32> = parsed
             .operations
             .iter()
@@ -7118,7 +7258,9 @@ mod tests {
             .filter_map(|object| object.as_float().ok())
             .collect();
         assert!(
-            shears.iter().any(|value| (value - SYNTHETIC_ITALIC_SHEAR as f32).abs() < 1e-4),
+            shears
+                .iter()
+                .any(|value| (value - SYNTHETIC_ITALIC_SHEAR as f32).abs() < 1e-4),
             "the italic span must be sheared: {shears:?}"
         );
         assert!(
@@ -7129,10 +7271,9 @@ mod tests {
 
     #[test]
     fn cell_text_fills_the_source_line_slots() {
-        use torcular_docmodel::SourceRun;
         use torcular_docmodel::SourceLine;
-        let font_data =
-            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        use torcular_docmodel::SourceRun;
+        let font_data = include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let font = FontRef::new(font_data).expect("font");
         let slot = |text: &str, y: f64| SourceLine {
             text: text.to_string(),
@@ -7169,7 +7310,10 @@ mod tests {
         assert_eq!(out.lines[1].y, 90.0);
         assert_eq!(out.lines[0].x, 10.0);
         let first_chars: usize = out.lines[0].text.chars().count();
-        assert_eq!(first_chars, 15, "slot share follows the source line lengths");
+        assert_eq!(
+            first_chars, 15,
+            "slot share follows the source line lengths"
+        );
         assert!(!out.overflow, "a slot mirror never spills to padding pages");
     }
 
@@ -7178,8 +7322,8 @@ mod tests {
     /// and only the passed-in slots can place the two tokens.
     #[test]
     fn word_slots_come_from_the_trans_unit_not_the_line() {
-        use torcular_docmodel::{SourceLine, SourceRun};
         use torcular_docmodel::translate::WordSlot;
+        use torcular_docmodel::{SourceLine, SourceRun};
         let font_data = include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let font = FontRef::new(font_data).expect("font");
         let line = SourceLine {
@@ -7246,8 +7390,7 @@ mod tests {
     /// the verify gate still finds every cell's text.
     #[test]
     fn cell_grid_splits_a_table_into_cell_paragraphs() {
-        let font_data =
-            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let font_data = include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let mut document = Document::new();
         let font_ref = document.add_object(Object::Dictionary(dictionary! {
             "Type" => Object::Name("Font".into()),
@@ -7311,14 +7454,8 @@ mod tests {
         let options = TypesetOptions::default();
 
         // Without a grid the four labels join one paragraph.
-        let (_, plain_report) = translate_dual(
-            &input,
-            font_data,
-            &options,
-            7,
-            TranslateMock::Shift,
-        )
-        .expect("dual");
+        let (_, plain_report) =
+            translate_dual(&input, font_data, &options, 7, TranslateMock::Shift).expect("dual");
         // With the grid: one paragraph per cell.
         let grids = vec![vec![grid]];
         let (grid_output, grid_report) = translate_dual_with_grid(
@@ -7343,14 +7480,16 @@ mod tests {
             "merged cell + residual replace one paragraph"
         );
         let verification = verify_dual(&grid_output, &grid_report).expect("verify runs");
-        assert!(verification.passed, "cell output must verify: {verification:?}");
+        assert!(
+            verification.passed,
+            "cell output must verify: {verification:?}"
+        );
 
         // The multi-line cell was translated as a unit: both shifted words
         // sit in the left-top cell, wrapped inside it.
         let out_document = Document::load_mem(&grid_output).expect("parse");
         let clone_id = out_document.page_iter().nth(1).expect("clone page");
-        let parsed =
-            Content::decode(&out_document.get_page_content(clone_id)).expect("decode");
+        let parsed = Content::decode(&out_document.get_page_content(clone_id)).expect("decode");
         let mut placed: Vec<(f32, f32, String)> = Vec::new();
         for operation in &parsed.operations {
             if operation.operator != "Tm" {
@@ -7379,9 +7518,18 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        assert!(clone_text.contains("Npefm B"), "shifted cell text: {clone_text:?}");
-        assert!(clone_text.contains("Pvst"), "second cell line: {clone_text:?}");
-        assert!(clone_text.contains("Tdpsf"), "right cell text: {clone_text:?}");
+        assert!(
+            clone_text.contains("Npefm B"),
+            "shifted cell text: {clone_text:?}"
+        );
+        assert!(
+            clone_text.contains("Pvst"),
+            "second cell line: {clone_text:?}"
+        );
+        assert!(
+            clone_text.contains("Tdpsf"),
+            "right cell text: {clone_text:?}"
+        );
         let _ = placed;
     }
 
@@ -7391,8 +7539,7 @@ mod tests {
     fn staged_ocr_regions_inventory_in_analysis_order() {
         use torcular_docmodel::{AnalyzedLine, AnalyzedPage, AnalyzedRegion, LayoutAnalysis};
 
-        let font_data =
-            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let font_data = include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let mut document = Document::new();
         let content = b"0 0 1 rg 40 480 480 200 re f";
         let content_id = document.add_object(Stream::new(Dictionary::new(), content.to_vec()));
@@ -7469,8 +7616,7 @@ mod tests {
     fn ocr_analysis_translates_a_textless_page() {
         use torcular_docmodel::{AnalyzedLine, AnalyzedPage, AnalyzedRegion, LayoutAnalysis};
 
-        let font_data =
-            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let font_data = include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let mut document = Document::new();
         let content = b"0 0 1 rg 40 560 480 120 re f";
         let content_id = document.add_object(Stream::new(Dictionary::new(), content.to_vec()));
@@ -7563,15 +7709,17 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        assert!(clone_text.contains("Ifmmp"), "shifted OCR text: {clone_text:?}");
+        assert!(
+            clone_text.contains("Ifmmp"),
+            "shifted OCR text: {clone_text:?}"
+        );
     }
 
     /// The heuristic analyzer alone (no --cell-grid, no --analysis) must
     /// find the vector-rule table and drive the pipeline end to end.
     #[test]
     fn heuristic_rule_grid_runs_without_external_input() {
-        let font_data =
-            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let font_data = include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let mut document = Document::new();
         let font_ref = document.add_object(Object::Dictionary(dictionary! {
             "Type" => Object::Name("Font".into()),
@@ -7610,9 +7758,8 @@ mod tests {
         let input = PdfFile::from_bytes(bytes);
 
         let options = TypesetOptions::default();
-        let (output, report) =
-            translate_dual(&input, font_data, &options, 7, TranslateMock::Shift)
-                .expect("heuristic dual");
+        let (output, report) = translate_dual(&input, font_data, &options, 7, TranslateMock::Shift)
+            .expect("heuristic dual");
         assert!(
             verify_dual(&output, &report).expect("verify runs").passed,
             "heuristic rule-grid output must verify"
@@ -7640,8 +7787,14 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        assert!(clone_text.contains("Npefm"), "shifted left cell: {clone_text:?}");
-        assert!(clone_text.contains("Pvst"), "shifted second left cell: {clone_text:?}");
+        assert!(
+            clone_text.contains("Npefm"),
+            "shifted left cell: {clone_text:?}"
+        );
+        assert!(
+            clone_text.contains("Pvst"),
+            "shifted second left cell: {clone_text:?}"
+        );
     }
 
     /// The table fixture again, but the cells come from an external layout
@@ -7651,8 +7804,7 @@ mod tests {
     fn layout_analysis_tables_split_cells_like_an_explicit_grid() {
         use torcular_docmodel::{AnalyzedCell, AnalyzedPage, AnalyzedTable, LayoutAnalysis};
 
-        let font_data =
-            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let font_data = include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let mut document = Document::new();
         let font_ref = document.add_object(Object::Dictionary(dictionary! {
             "Type" => Object::Name("Font".into()),
@@ -7725,14 +7877,8 @@ mod tests {
             }],
         };
         let options = TypesetOptions::default();
-        let (_, plain_report) = translate_dual(
-            &input,
-            font_data,
-            &options,
-            7,
-            TranslateMock::Shift,
-        )
-        .expect("dual");
+        let (_, plain_report) =
+            translate_dual(&input, font_data, &options, 7, TranslateMock::Shift).expect("dual");
         let (output, report) = translate_dual_with_layout(
             &input,
             font_data,
@@ -7751,7 +7897,10 @@ mod tests {
             "analysis tables split the table paragraph exactly like a grid"
         );
         let verification = verify_dual(&output, &report).expect("verify runs");
-        assert!(verification.passed, "analysis cell output must verify: {verification:?}");
+        assert!(
+            verification.passed,
+            "analysis cell output must verify: {verification:?}"
+        );
 
         let out_document = Document::load_mem(&output).expect("parse");
         let clone_id = out_document.page_iter().nth(1).expect("clone page");
@@ -7771,14 +7920,19 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         };
-        assert!(clone_text.contains("Npefm B"), "shifted cell text: {clone_text:?}");
-        assert!(clone_text.contains("Pvst"), "second cell line: {clone_text:?}");
+        assert!(
+            clone_text.contains("Npefm B"),
+            "shifted cell text: {clone_text:?}"
+        );
+        assert!(
+            clone_text.contains("Pvst"),
+            "second cell line: {clone_text:?}"
+        );
     }
 
     #[test]
     fn italic_source_line_gets_synthetic_oblique_shear() {
-        let font_data =
-            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let font_data = include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let build = |base_font: &str| {
             let mut document = Document::new();
             let font_ref = document.add_object(Object::Dictionary(dictionary! {
@@ -7836,7 +7990,11 @@ mod tests {
                 .filter_map(|operation| operation.operands.get(2))
                 .filter_map(|object| object.as_float().ok())
                 .collect();
-            let wanted = if expected { SYNTHETIC_ITALIC_SHEAR as f32 } else { 0.0 };
+            let wanted = if expected {
+                SYNTHETIC_ITALIC_SHEAR as f32
+            } else {
+                0.0
+            };
             assert!(
                 shears.iter().any(|value| (value - wanted).abs() < 1e-4),
                 "{base_font}: expected Tm shear {wanted}, got {shears:?}"
@@ -7849,8 +8007,7 @@ mod tests {
 
     #[test]
     fn association_file_embeds_and_drives_mono_conversion() {
-        let font_data =
-            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let font_data = include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let mut document = Document::new();
         let font_ref = document.add_object(Object::Dictionary(dictionary! {
             "Type" => Object::Name("Font".into()),
@@ -7883,8 +8040,14 @@ mod tests {
         document.save_to(&mut bytes).expect("save");
         let input = PdfFile::from_bytes(bytes);
 
-        let (dual, report) =
-            translate_dual(&input, font_data, &TypesetOptions::default(), 7, TranslateMock::Perturb).expect("dual");
+        let (dual, report) = translate_dual(
+            &input,
+            font_data,
+            &TypesetOptions::default(),
+            7,
+            TranslateMock::Perturb,
+        )
+        .expect("dual");
 
         // The association file round-trips through a fresh parse.
         let association = read_association_file(&dual).expect("association json");
@@ -7933,8 +8096,7 @@ mod tests {
 
     #[test]
     fn dual_to_mono_drops_dangling_structure_tree() {
-        let font_data =
-            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let font_data = include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
         let mut document = Document::new();
         let font_ref = document.add_object(Object::Dictionary(dictionary! {
             "Type" => Object::Name("Font".into()),
@@ -8044,13 +8206,22 @@ mod tests {
         document.save_to(&mut bytes).expect("save fixture");
         let input = PdfFile::from_bytes(bytes);
 
-        let font_data =
-            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
-        let options = TypesetOptions { line_skip: 1.5, scale_floor: 1.0, usable_height: 0.1, ..Default::default() };
-        let (output, report) = translate_dual(&input, font_data, &options, 11, TranslateMock::Perturb).expect("dual");
+        let font_data = include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let options = TypesetOptions {
+            line_skip: 1.5,
+            scale_floor: 1.0,
+            usable_height: 0.1,
+            ..Default::default()
+        };
+        let (output, report) =
+            translate_dual(&input, font_data, &options, 11, TranslateMock::Perturb).expect("dual");
         let _ = std::fs::write("/tmp/dual_overflow.pdf", &output);
 
-        assert!(report.overflowed >= 1, "forced overflow: {}", report.overflowed);
+        assert!(
+            report.overflowed >= 1,
+            "forced overflow: {}",
+            report.overflowed
+        );
         assert_eq!(report.padding_pairs, report.overflowed);
         // Page order: [orig, clone, padL, padR].
         let result = PdfFile::from_bytes(output);
@@ -8079,7 +8250,10 @@ mod tests {
                 })
                 .collect();
             assert!(text.contains("FOverlay"), "pad page {index} draws text");
-            assert!(!text.contains("Repeated words to overflow"), "pad page {index} must not carry original WinAnsi text");
+            assert!(
+                !text.contains("Repeated words to overflow"),
+                "pad page {index} must not carry original WinAnsi text"
+            );
         }
     }
 
@@ -8123,11 +8297,15 @@ mod tests {
         document.save_to(&mut bytes).expect("save fixture");
         let input = PdfFile::from_bytes(bytes);
 
-        let font_data =
-            include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
-        let (output, report) =
-            translate_dual(&input, font_data, &TypesetOptions::default(), 7, TranslateMock::Perturb)
-                .expect("dual translate");
+        let font_data = include_bytes!("../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let (output, report) = translate_dual(
+            &input,
+            font_data,
+            &TypesetOptions::default(),
+            7,
+            TranslateMock::Perturb,
+        )
+        .expect("dual translate");
         let _ = std::fs::write("/tmp/dual_out.pdf", &output);
 
         // Report: one paragraph found, translated by the perturbation
@@ -8148,7 +8326,10 @@ mod tests {
         let mut clone_has_overlay = false;
         let mut clone_has_original_text = false;
         for id in document.get_page_contents(pages[1]) {
-            let stream = document.get_object(id).and_then(Object::as_stream).expect("stream");
+            let stream = document
+                .get_object(id)
+                .and_then(Object::as_stream)
+                .expect("stream");
             let data = stream.get_plain_content().expect("content");
             let text = String::from_utf8_lossy(&data);
             if text.contains("FOverlay") {
@@ -8159,7 +8340,10 @@ mod tests {
             }
         }
         assert!(clone_has_overlay, "clone carries the translation stream");
-        assert!(!clone_has_original_text, "clone must not carry the original text");
+        assert!(
+            !clone_has_original_text,
+            "clone must not carry the original text"
+        );
 
         // The embedded font: a Type0 with Identity-H in the clone resources.
         let page_dict = document.get_dictionary(pages[1]).expect("page dict");
@@ -8206,9 +8390,7 @@ mod tests {
                 })),
             ],
         ));
-        let page_dict = document
-            .get_dictionary_mut(page_id)
-            .expect("page dict");
+        let page_dict = document.get_dictionary_mut(page_id).expect("page dict");
         let resources = page_dict
             .get_mut(b"Resources")
             .and_then(Object::as_dict_mut)
@@ -8228,7 +8410,8 @@ mod tests {
 
     #[test]
     fn strip_in_place_keeps_page_identity_annots_and_graphics() {
-        let (mut document, page_id) = page_with_text(b"BT (hello world) Tj ET 0 0 1 rg 10 20 m 30 40 l S");
+        let (mut document, page_id) =
+            page_with_text(b"BT (hello world) Tj ET 0 0 1 rg 10 20 m 30 40 l S");
         // Annotations and structure linkage must survive the rewrite.
         let annot_id = document.add_object(Object::Dictionary(dictionary! {
             "Type" => Object::Name("Annot".into()),
@@ -8260,7 +8443,12 @@ mod tests {
             .and_then(Object::as_array)
             .expect("annots kept");
         assert_eq!(annots, &vec![Object::Reference(annot_id)]);
-        assert_eq!(page.get(b"StructParents").and_then(Object::as_i64).expect("struct parents"), 7);
+        assert_eq!(
+            page.get(b"StructParents")
+                .and_then(Object::as_i64)
+                .expect("struct parents"),
+            7
+        );
         assert!(page.get(b"MediaBox").is_ok());
 
         // The page no longer shows text but keeps the rule-drawing operators.
@@ -8310,7 +8498,10 @@ mod tests {
         }));
         {
             let parent = document.get_dictionary_mut(parent_id).expect("pages");
-            let kids = parent.get_mut(b"Kids").and_then(Object::as_array_mut).expect("kids");
+            let kids = parent
+                .get_mut(b"Kids")
+                .and_then(Object::as_array_mut)
+                .expect("kids");
             kids.push(Object::Reference(second_page));
             parent.set("Count", Object::Integer(2));
         }
@@ -8365,7 +8556,10 @@ mod tests {
         let stats = strip_text_in_place(&mut document, page_id).expect("strip");
         assert_eq!(stats.kept_inline_text_objects, 1);
         let text = page_text(&document, page_id);
-        assert!(text.contains("BI /W 1 /H 1 ID"), "inline image lost: {text}");
+        assert!(
+            text.contains("BI /W 1 /H 1 ID"),
+            "inline image lost: {text}"
+        );
         assert!(!text.contains("(x) Tj"), "text left: {text}");
     }
 
@@ -8422,24 +8616,27 @@ mod tests {
     fn selective_strip_removes_only_the_selected_row() {
         // Two lines in ONE text object: the strip must split at the show
         // operator, not delete the whole object.
-        let content = b"BT /F1 12 Tf 1 0 0 1 50 700 Tm (First line) Tj 0 -20 Td (Second line) Tj ET";
+        let content =
+            b"BT /F1 12 Tf 1 0 0 1 50 700 Tm (First line) Tj 0 -20 Td (Second line) Tj ET";
         let (mut document, page_id) = page_with_text(content);
         let selection = [Rect::new(40_000_000, 690_000_000, 200_000_000, 715_000_000)];
-        let stats = strip_text_spans_in_place(
-            &mut document,
-            page_id,
-            &selection,
-            &FontSearch::default(),
-        )
-        .expect("strip");
+        let stats =
+            strip_text_spans_in_place(&mut document, page_id, &selection, &FontSearch::default())
+                .expect("strip");
         let text = page_text(&document, page_id);
         assert!(!text.contains("First line"), "selected line left: {text}");
-        assert!(text.contains("Second line"), "unselected line removed: {text}");
+        assert!(
+            text.contains("Second line"),
+            "unselected line removed: {text}"
+        );
         assert_eq!(stats.selected_show_ops, 1);
         assert!(stats.removed_bytes > 0);
         // The shared text state survives, so the remaining line still paints.
         assert!(text.contains("/F1 12 Tf"), "text state lost: {text}");
-        assert!(text.contains("1 0 0 1 50 700 Tm"), "text matrix lost: {text}");
+        assert!(
+            text.contains("1 0 0 1 50 700 Tm"),
+            "text matrix lost: {text}"
+        );
     }
 
     #[test]
@@ -8460,13 +8657,9 @@ mod tests {
         let (mut document, page_id) = page_with_text(content);
         let before = page_text(&document, page_id);
         let selection = [Rect::new(0, 0, 10_000_000, 10_000_000)];
-        let stats = strip_text_spans_in_place(
-            &mut document,
-            page_id,
-            &selection,
-            &FontSearch::default(),
-        )
-        .expect("strip");
+        let stats =
+            strip_text_spans_in_place(&mut document, page_id, &selection, &FontSearch::default())
+                .expect("strip");
         assert_eq!(stats.removed_bytes, 0);
         assert_eq!(stats.selected_show_ops, 0);
         assert_eq!(page_text(&document, page_id), before);
@@ -8486,7 +8679,8 @@ mod tests {
     #[test]
     fn whole_page_strip_still_removes_every_row() {
         // The rectangle-scoped path must not change the legacy behaviour.
-        let content = b"BT /F1 12 Tf 1 0 0 1 50 700 Tm (First line) Tj 0 -20 Td (Second line) Tj ET";
+        let content =
+            b"BT /F1 12 Tf 1 0 0 1 50 700 Tm (First line) Tj 0 -20 Td (Second line) Tj ET";
         let (mut document, page_id) = page_with_text(content);
         strip_text_in_place(&mut document, page_id).expect("strip");
         let text = page_text(&document, page_id);
@@ -8501,13 +8695,9 @@ mod tests {
         let content = b"BT /F1 12 Tf 7 Tr 1 0 0 1 50 700 Tm (Clip) Tj ET";
         let (mut document, page_id) = page_with_text(content);
         let selection = [Rect::new(0, 0, 612_000_000, 792_000_000)];
-        let stats = strip_text_spans_in_place(
-            &mut document,
-            page_id,
-            &selection,
-            &FontSearch::default(),
-        )
-        .expect("strip");
+        let stats =
+            strip_text_spans_in_place(&mut document, page_id, &selection, &FontSearch::default())
+                .expect("strip");
         let text = page_text(&document, page_id);
         assert!(text.contains("Clip"), "clip text removed: {text}");
         assert_eq!(stats.selected_show_ops, 0);
@@ -8567,13 +8757,9 @@ mod tests {
         let (mut document, page_id, form_id) = page_with_form_text();
         // Select the form line (y 490..515) only.
         let selection = [Rect::new(40_000_000, 490_000_000, 200_000_000, 515_000_000)];
-        let stats = strip_text_spans_in_place(
-            &mut document,
-            page_id,
-            &selection,
-            &FontSearch::default(),
-        )
-        .expect("strip");
+        let stats =
+            strip_text_spans_in_place(&mut document, page_id, &selection, &FontSearch::default())
+                .expect("strip");
         assert_eq!(stats.cloned_forms, 1);
         assert!(stats.removed_bytes > 0);
         let page = page_text(&document, page_id);
@@ -8617,13 +8803,9 @@ mod tests {
     fn selective_strip_leaves_a_form_alone_when_its_line_is_not_selected() {
         let (mut document, page_id, form_id) = page_with_form_text();
         let selection = [Rect::new(40_000_000, 690_000_000, 200_000_000, 715_000_000)];
-        let stats = strip_text_spans_in_place(
-            &mut document,
-            page_id,
-            &selection,
-            &FontSearch::default(),
-        )
-        .expect("strip");
+        let stats =
+            strip_text_spans_in_place(&mut document, page_id, &selection, &FontSearch::default())
+                .expect("strip");
         assert_eq!(stats.cloned_forms, 0);
         let form = document
             .get_object(form_id)
@@ -8760,8 +8942,7 @@ mod pdf_native_tests {
         // Liberation Serif/Sans carry the full Cyrillic block: the
         // companion's encodable check passes for Russian text, so the
         // serif companion face is used (not the CJK main font).
-        let font_data =
-            include_bytes!("../tests/assets/fonts/LiberationSerif-Regular.ttf");
+        let font_data = include_bytes!("../tests/assets/fonts/LiberationSerif-Regular.ttf");
         let font = FontRef::new(font_data).expect("font");
         for ch in "РусскийтекстЁё".chars() {
             assert!(
@@ -8777,8 +8958,7 @@ mod pdf_native_tests {
     fn kana_and_hangul_fall_back_to_the_main_font() {
         // Liberation companions do NOT carry CJK: kana and hangul fail
         // the encodable check and the main --font face handles them.
-        let font_data =
-            include_bytes!("../tests/assets/fonts/LiberationSerif-Regular.ttf");
+        let font_data = include_bytes!("../tests/assets/fonts/LiberationSerif-Regular.ttf");
         let font = FontRef::new(font_data).expect("font");
         for ch in "あいうえおアイウエオ".chars() {
             assert!(
@@ -8800,7 +8980,10 @@ mod pdf_native_tests {
         if let Ok(main_data) = std::fs::read(main_font_path) {
             let main = FontRef::new(&main_data).expect("main font");
             assert!(main.charmap().map('あ').is_some(), "main font covers kana");
-            assert!(main.charmap().map('한').is_some(), "main font covers hangul");
+            assert!(
+                main.charmap().map('한').is_some(),
+                "main font covers hangul"
+            );
         }
         // Script detection.
         assert_eq!(detect_script("これは日本語です"), TargetScript::Kana);
@@ -8811,7 +8994,9 @@ mod pdf_native_tests {
     #[test]
     fn open_url_tail_is_recognised_for_line_broken_urls() {
         assert!(ends_in_open_url("URL: https:"));
-        assert!(ends_in_open_url("see https://www.sciencedirect.com/science/"));
+        assert!(ends_in_open_url(
+            "see https://www.sciencedirect.com/science/"
+        ));
         assert!(!ends_in_open_url("a normal sentence."));
         assert!(starts_url_continuation("//dx.doi.org/10.1"));
         assert!(!starts_url_continuation(" Next sentence"));

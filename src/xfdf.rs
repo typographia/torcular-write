@@ -5,8 +5,8 @@
 //! set into a copy of the document; the actual filling, appearance generation
 //! and flattening stay in [`crate::formfill`].
 
-use quick_xml::Reader;
 use quick_xml::events::Event;
+use quick_xml::Reader;
 use torcular_content::forms::{FieldType, FormField};
 
 use crate::formfill::FieldValue;

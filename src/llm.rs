@@ -92,8 +92,8 @@ impl AnthropicProvider {
         let api_key = std::env::var("ANTHROPIC_AUTH_TOKEN").ok()?;
         let base_url = std::env::var("ANTHROPIC_BASE_URL")
             .unwrap_or_else(|_| "https://api.anthropic.com".to_string());
-        let model = std::env::var("ANTHROPIC_MODEL")
-            .unwrap_or_else(|_| "deepseek-chat".to_string());
+        let model =
+            std::env::var("ANTHROPIC_MODEL").unwrap_or_else(|_| "deepseek-chat".to_string());
         Some(Self::new(api_key, base_url, model, lang_out))
     }
 
@@ -154,7 +154,8 @@ impl AnthropicProvider {
                 msg
             })?;
         let data: serde_json::Value =
-            serde_json::from_str(&resp.into_string().map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+            serde_json::from_str(&resp.into_string().map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
         // Extract the text from the first content block.
         let text = data["content"]
             .as_array()
@@ -169,10 +170,7 @@ impl AnthropicProvider {
             // We can't mutate self in a non-&mut method, but the caller
             // (translate, which is &mut self) reads these after the call.
             // Use interior mutability or restructure.  For now, print.
-            eprintln!(
-                "LLM: {} in / {} out tokens",
-                input, output
-            );
+            eprintln!("LLM: {} in / {} out tokens", input, output);
         }
         Ok(text)
     }

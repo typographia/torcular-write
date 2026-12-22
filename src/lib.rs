@@ -3,24 +3,24 @@
 //! The writer edits the object graph and serialises it.  It deliberately does
 //! not consume the renderer's display list: incremental updates, signatures,
 //! annotations and metadata all need the original object structure.
-pub mod docmodel_overlay;
-pub mod annotation;
 pub mod annot_model;
 pub mod annot_spec;
+pub mod annotation;
 pub mod attachments;
 mod content_edit;
+pub mod docmodel_overlay;
 pub mod edit;
 mod errors;
 use crate::edit::EditTransaction;
+pub mod formfill;
 pub mod llm;
 pub mod metadata;
 pub mod pages;
 pub mod redact;
+mod select;
 pub mod shaping;
 pub mod sign;
-mod select;
 pub mod translate;
-pub mod formfill;
 pub mod xfa_datasets;
 pub mod xfa_image;
 pub mod xfa_pages;
@@ -386,9 +386,7 @@ impl PdfWriter {
         font_data: Option<&[u8]>,
         mode: WriteMode,
     ) -> Result<Vec<u8>, WriteError> {
-        Self::append_text_overlay_with_options_and_annotations(
-            input, items, font_data, mode, &[],
-        )
+        Self::append_text_overlay_with_options_and_annotations(input, items, font_data, mode, &[])
     }
 
     /// Overlay plus annotation text edits in one serialisation pass.  Empty
@@ -459,7 +457,13 @@ impl PdfWriter {
         mode: WriteMode,
     ) -> Result<SurgicalWrite, WriteError> {
         Self::append_text_overlay_surgical_selected_and_annotations(
-            input, items, selection, search, font_data, mode, &[],
+            input,
+            items,
+            selection,
+            search,
+            font_data,
+            mode,
+            &[],
         )
     }
 
@@ -520,7 +524,8 @@ impl PdfWriter {
             search,
             font_data,
         )?;
-        let bytes = EditTransaction::save_document(document, input, original).map_err(WriteError::from)?;
+        let bytes =
+            EditTransaction::save_document(document, input, original).map_err(WriteError::from)?;
         Ok(SurgicalWrite {
             bytes,
             pages: stripped,
@@ -618,14 +623,7 @@ impl PdfWriter {
         mode: WriteMode,
         annotations: &[annotation::AnnotationTextEdit],
     ) -> Result<Vec<u8>, WriteError> {
-        Self::replace_text_in_place_impl(
-            input,
-            replacements,
-            search,
-            font_data,
-            mode,
-            annotations,
-        )
+        Self::replace_text_in_place_impl(input, replacements, search, font_data, mode, annotations)
     }
 
     fn replace_text_in_place_impl(
@@ -1727,7 +1725,10 @@ fn replace_operation_with_bytes(
     if chunks.len() > 1 {
         let per_gap = adjustment / (chunks.len() - 1) as f64;
         for (index, chunk) in chunks.iter().enumerate() {
-            items.push(Object::String(chunk.to_vec().into(), StringFormat::Hexadecimal));
+            items.push(Object::String(
+                chunk.to_vec().into(),
+                StringFormat::Hexadecimal,
+            ));
             if index + 1 < chunks.len() && per_gap.abs() > 1e-4 {
                 items.push(Object::Real(per_gap as f32));
             }
@@ -3837,8 +3838,7 @@ mod tests {
     fn joined_arabic_is_still_not_shaped() {
         // The Arabic fixture has joined glyphs, but the run is right-to-left:
         // the guard declines and the bytes equal the unshaped writer's.
-        let arabic =
-            include_bytes!("../tests/assets/fonts/noto-arabic-subset.ttf");
+        let arabic = include_bytes!("../tests/assets/fonts/noto-arabic-subset.ttf");
         let shaped = overlay_with_font_data("السلام", true, arabic);
         let unshaped = overlay_with_font_data("السلام", false, arabic);
         assert_eq!(shaped, unshaped, "guarded run must keep the unshaped bytes");

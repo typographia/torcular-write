@@ -329,7 +329,10 @@ fn filter_annotations(
     Ok(removed)
 }
 
-fn resolve_annotation_dict<'a>(document: &'a Document, entry: &'a Object) -> Option<&'a Dictionary> {
+fn resolve_annotation_dict<'a>(
+    document: &'a Document,
+    entry: &'a Object,
+) -> Option<&'a Dictionary> {
     match entry {
         Object::Reference(id) => document.get_dictionary(*id).ok(),
         Object::Dictionary(dict) => Some(dict),
@@ -546,7 +549,9 @@ fn resolve_xobject<'a>(
     let xobjects = resolve_dict_ref(document, xobjects)?;
     let value = xobjects.get(name).ok()?;
     match value {
-        Object::Reference(id) => Some((Some(*id), document.get_object(*id).ok()?.as_stream().ok()?)),
+        Object::Reference(id) => {
+            Some((Some(*id), document.get_object(*id).ok()?.as_stream().ok()?))
+        }
         Object::Stream(stream) => Some((None, stream)),
         _ => None,
     }
@@ -911,10 +916,8 @@ q 100 0 0 100 100 170 cm /Im1 Do Q"
         );
         interpreter.run_page(&document, page.object_id).unwrap();
         let (_, display) = interpreter.finish_page();
-        let viewport = torcular_render::Viewport::from_page_box(
-            &torcular_layout::PageBox::default(),
-            72.0,
-        );
+        let viewport =
+            torcular_render::Viewport::from_page_box(&torcular_layout::PageBox::default(), 72.0);
         let pixmap = torcular_render::render(&display, &viewport).unwrap();
         (
             pixmap.data().to_vec(),
@@ -933,7 +936,10 @@ q 100 0 0 100 100 170 cm /Im1 Do Q"
     fn text_under_the_region_is_removed_from_the_text_layer() {
         let (output, report) = apply_redactions(&sample_pdf(), &plan()).unwrap();
         let text = page_text(&output);
-        assert!(!text.contains("SECRET"), "text layer still holds SECRET: {text}");
+        assert!(
+            !text.contains("SECRET"),
+            "text layer still holds SECRET: {text}"
+        );
         assert!(text.contains("PUBLIC"), "text layer lost PUBLIC: {text}");
         assert!(report.operations_removed >= 1);
     }
@@ -949,7 +955,10 @@ q 100 0 0 100 100 170 cm /Im1 Do Q"
         let kept = document
             .get_dictionary(annots[0].as_reference().unwrap())
             .unwrap();
-        assert_eq!(kept.get(b"Subtype").unwrap().as_name().unwrap(), b"Highlight");
+        assert_eq!(
+            kept.get(b"Subtype").unwrap().as_name().unwrap(),
+            b"Highlight"
+        );
         assert_eq!(report.annotations_removed, 2);
     }
 
@@ -960,7 +969,11 @@ q 100 0 0 100 100 170 cm /Im1 Do Q"
         let inside = pixel(&data, width, height, 170, 240.0);
         assert_eq!(inside, [255, 255, 255], "redacted box is not paper-white");
         let outside = pixel(&data, width, height, 500, 700.0);
-        assert_ne!(outside, [255, 255, 255], "background outside the box lost its colour");
+        assert_ne!(
+            outside,
+            [255, 255, 255],
+            "background outside the box lost its colour"
+        );
     }
 
     #[test]

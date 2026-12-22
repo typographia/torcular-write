@@ -365,9 +365,7 @@ fn generate_free_text_appearance_with_face(
             })?;
             hex.push_str(&format!("{subset_gid:04X}"));
         }
-        content.push_str(&format!(
-            "1 0 0 1 {x:.2} {baseline_y:.2} Tm <{hex}> Tj\n"
-        ));
+        content.push_str(&format!("1 0 0 1 {x:.2} {baseline_y:.2} Tm <{hex}> Tj\n"));
         baseline_y -= line_height;
     }
     content.push_str("ET\n");
@@ -634,8 +632,10 @@ pub fn create_ink_annotation(
                 point[1] - origin_y
             ));
         }
-        content.push_str("S
-");
+        content.push_str(
+            "S
+",
+        );
     }
     let width = spec.rect[2] - spec.rect[0];
     let height = spec.rect[3] - spec.rect[1];
@@ -824,11 +824,12 @@ pub fn create_caret_annotation(
 {:.4} {:.4} {:.4} rg
 0.5 w
 ",
-        spec.color[0], spec.color[1], spec.color[2],
-        spec.color[0], spec.color[1], spec.color[2]
+        spec.color[0], spec.color[1], spec.color[2], spec.color[0], spec.color[1], spec.color[2]
     ));
-    content.push_str(&format!("{left:.3} {bottom:.3} m
-"));
+    content.push_str(&format!(
+        "{left:.3} {bottom:.3} m
+"
+    ));
     content.push_str(&format!(
         "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c
 ",
@@ -958,7 +959,8 @@ pub fn refresh_rich_text_appearances(document: &mut Document) -> Result<usize, S
             if runs.is_empty() {
                 continue;
             }
-            let content = torcular_content::rich_text::generate_content(&runs, width, height, align);
+            let content =
+                torcular_content::rich_text::generate_content(&runs, width, height, align);
             let resources = rich_text_resources(document);
             let appearance = document.add_object(Stream::new(
                 appearance_dictionary(width, height, resources),
@@ -1036,7 +1038,10 @@ fn da_size(da: &str) -> Option<f32> {
     if position == 0 {
         return None;
     }
-    tokens[position - 1].parse::<f32>().ok().filter(|size| *size > 0.0)
+    tokens[position - 1]
+        .parse::<f32>()
+        .ok()
+        .filter(|size| *size > 0.0)
 }
 
 fn rich_text_resources(document: &mut Document) -> Dictionary {
@@ -1130,7 +1135,8 @@ pub fn write_with_edit(
         .map_err(|error| WriteError::Parse(error.to_string()))?;
     let original = incremental.then(|| document.clone());
     edit(&mut document).map_err(WriteError::Edit)?;
-    crate::edit::EditTransaction::save_document(document, input, original).map_err(crate::WriteError::from)
+    crate::edit::EditTransaction::save_document(document, input, original)
+        .map_err(crate::WriteError::from)
 }
 
 pub fn write_with_annotations(
@@ -1153,8 +1159,7 @@ pub fn write_with_annotations(
     } else {
         crate::edit::SaveMode::Full
     };
-    let transaction =
-        crate::edit::EditTransaction::from_file_with_base(&mut document, input, base);
+    let transaction = crate::edit::EditTransaction::from_file_with_base(&mut document, input, base);
     transaction.save(mode).map_err(crate::WriteError::from)
 }
 
@@ -1501,7 +1506,9 @@ fn update_annotation_texts_impl(
             .map(|name| String::from_utf8_lossy(name).into_owned())
             .unwrap_or_default();
         if subtype == "Widget" {
-            let Ok(plan) = plan_text_widget(document, edit.annotation, &edit.text, search, font_data) else {
+            let Ok(plan) =
+                plan_text_widget(document, edit.annotation, &edit.text, search, font_data)
+            else {
                 continue;
             };
             apply_text_widget(document, plan)?;
@@ -1577,10 +1584,8 @@ fn update_annotation_texts_impl(
                     continue;
                 }
                 current.ensure_subset(document, &texts)?;
-                let (font_id, remapper) = current
-                    .built
-                    .as_ref()
-                    .expect("the subset was just built");
+                let (font_id, remapper) =
+                    current.built.as_ref().expect("the subset was just built");
                 let content = generate_free_text_appearance_with_face(
                     &spec,
                     &current.font,
@@ -1588,19 +1593,17 @@ fn update_annotation_texts_impl(
                     FREE_TEXT_RESOURCE,
                 )?;
                 let mut fonts = Dictionary::new();
-                fonts.set(FREE_TEXT_RESOURCE.as_bytes().to_vec(), Object::Reference(*font_id));
+                fonts.set(
+                    FREE_TEXT_RESOURCE.as_bytes().to_vec(),
+                    Object::Reference(*font_id),
+                );
                 let mut resources = Dictionary::new();
                 resources.set(b"Font", Object::Dictionary(fonts));
-                free_text_painted = Some((
-                    appearance_dictionary(width, height, resources),
-                    content,
-                ));
+                free_text_painted =
+                    Some((appearance_dictionary(width, height, resources), content));
                 embedded_da = Some(format!(
                     "/{FREE_TEXT_RESOURCE} {:.2} Tf {} {} {} rg",
-                    spec.font_size,
-                    spec.text_color[0],
-                    spec.text_color[1],
-                    spec.text_color[2]
+                    spec.font_size, spec.text_color[0], spec.text_color[1], spec.text_color[2]
                 ));
             }
         }
@@ -2177,9 +2180,8 @@ fn rewrite_opt_displays(
                 // A plain string is both export and display.  Keep the source
                 // text as the export by promoting the entry to an
                 // [export, display] pair, so only the visible label changes.
-                (decode_pdf_string(bytes) != *display).then(|| {
-                    Object::Array(vec![current.clone(), pdf_text_string(display)])
-                })
+                (decode_pdf_string(bytes) != *display)
+                    .then(|| Object::Array(vec![current.clone(), pdf_text_string(display)]))
             }
             Some(Object::Array(values)) => {
                 let existing = values
@@ -2211,11 +2213,7 @@ fn rewrite_opt_displays(
 
 /// Reads key from widget or the nearest /Parent that defines it,
 /// dereferencing a reference so the caller sees the array/dictionary itself.
-fn inherited_deref(
-    document: &Document,
-    widget: AnnotationTarget,
-    key: &[u8],
-) -> Option<Object> {
+fn inherited_deref(document: &Document, widget: AnnotationTarget, key: &[u8]) -> Option<Object> {
     let mut current = Some(widget);
     let mut depth = 0;
     while let Some(target) = current {
@@ -2251,7 +2249,10 @@ pub struct ChoiceOptionEntry {
 /// layer can rewrite unselected rows as well as the selected ones.  Invalid
 /// entries are skipped but keep their original indexes, matching
 /// `choice_selections`; an absent /Opt yields no entries.
-pub fn choice_options(document: &Document, widget: impl Into<AnnotationTarget>) -> Vec<ChoiceOptionEntry> {
+pub fn choice_options(
+    document: &Document,
+    widget: impl Into<AnnotationTarget>,
+) -> Vec<ChoiceOptionEntry> {
     let widget = widget.into();
     let Some(opt) = inherited_deref(document, widget, b"Opt") else {
         return Vec::new();
@@ -2276,7 +2277,10 @@ pub fn choice_options(document: &Document, widget: impl Into<AnnotationTarget>) 
 /// Returns the selected options of a /FT /Ch field, in /I order.  When /I is
 /// absent the selection is resolved from /V (the export value or display text
 /// of each option), matching pdfium's CPDF_FormField::GetSelectedItems.
-pub fn choice_selections(document: &Document, widget: impl Into<AnnotationTarget>) -> Vec<ChoiceSelection> {
+pub fn choice_selections(
+    document: &Document,
+    widget: impl Into<AnnotationTarget>,
+) -> Vec<ChoiceSelection> {
     let widget = widget.into();
     let options = match inherited_deref(document, widget, b"Opt")
         .as_ref()
@@ -2295,10 +2299,7 @@ pub fn choice_selections(document: &Document, widget: impl Into<AnnotationTarget
         .as_ref()
         .and_then(|object| object.as_array().ok())
     {
-        Some(array) => array
-            .iter()
-            .filter_map(|item| item.as_i64().ok())
-            .collect(),
+        Some(array) => array.iter().filter_map(|item| item.as_i64().ok()).collect(),
         None => Vec::new(),
     };
     let values: Vec<String> = match inherited_deref(document, widget, b"V") {
@@ -2547,8 +2548,10 @@ fn plan_choice(
     }
     // The written /V is an array when the field is multi-select: originally
     // an array, or more than one option selected.
-    let multi = matches!(inherited_deref(document, widget, b"V"), Some(Object::Array(_)))
-        || selections.len() > 1;
+    let multi = matches!(
+        inherited_deref(document, widget, b"V"),
+        Some(Object::Array(_))
+    ) || selections.len() > 1;
     let selected: Vec<i64> = selections.iter().map(|selection| selection.index).collect();
     let widget_dict =
         annotation_dictionary(document, widget).ok_or_else(|| widget_value_skip("not_a_widget"))?;
@@ -2567,7 +2570,11 @@ fn plan_choice(
     // Option-level rewrites cover every matched /Opt row, including rows that
     // are not selected.  They follow the selected entries so an explicit row
     // update wins if both address the same index.
-    opt_updates.extend(options.iter().map(|option| (option.index, option.display.as_str())));
+    opt_updates.extend(
+        options
+            .iter()
+            .map(|option| (option.index, option.display.as_str())),
+    );
     let opt_update: Option<(AnnotationTarget, Object)> =
         opt_owner(document, widget).and_then(|owner| {
             let opt = inherited_deref(document, widget, b"Opt")?;
@@ -2588,7 +2595,12 @@ fn plan_choice(
     }
     render_dict.set(
         "I",
-        Object::Array(selected.iter().map(|index| Object::Integer(*index)).collect()),
+        Object::Array(
+            selected
+                .iter()
+                .map(|index| Object::Integer(*index))
+                .collect(),
+        ),
     );
     let acroform = acroform_dictionary(document);
     let da_text = facts
@@ -2614,7 +2626,10 @@ fn plan_choice(
         return Err(skip);
     };
     let font = Font::from_dict_with_search(document, &font_dict, search);
-    let display_value = values.first().map(|value| value.value.clone()).unwrap_or_default();
+    let display_value = values
+        .first()
+        .map(|value| value.value.clone())
+        .unwrap_or_default();
     let generated = generate_text_field_appearance(
         document,
         &render_dict,
@@ -2657,7 +2672,12 @@ fn apply_choice(document: &mut Document, plan: ChoicePlan) -> Result<(), WriteEr
                 .collect(),
         )
     } else {
-        pdf_text_string(plan.values.first().map(|value| value.value.as_str()).unwrap_or(""))
+        pdf_text_string(
+            plan.values
+                .first()
+                .map(|value| value.value.as_str())
+                .unwrap_or(""),
+        )
     };
     set_annotation_key(document, plan.value_owner, "V", value)?;
     let mut font_map = Dictionary::default();
@@ -2697,7 +2717,12 @@ fn apply_choice(document: &mut Document, plan: ChoicePlan) -> Result<(), WriteEr
     widget.set("AP", Object::Dictionary(appearance));
     widget.set(
         "I",
-        Object::Array(plan.selected.iter().map(|index| Object::Integer(*index)).collect()),
+        Object::Array(
+            plan.selected
+                .iter()
+                .map(|index| Object::Integer(*index))
+                .collect(),
+        ),
     );
     replace_annotation_dictionary(document, plan.widget, widget)?;
     if let Some((owner, opt)) = plan.opt_update {
@@ -2761,7 +2786,11 @@ fn plan_button(
     if facts.hidden {
         return Err(widget_value_skip("hidden"));
     }
-    if state != "Off" && !button_on_states(document, widget).iter().any(|name| name == state) {
+    if state != "Off"
+        && !button_on_states(document, widget)
+            .iter()
+            .any(|name| name == state)
+    {
         let mut skip = widget_value_skip("unmatched_state");
         skip.detail = Some(state.to_string());
         return Err(skip);
@@ -2857,7 +2886,8 @@ pub fn write_with_widget_values(
         .map_err(|error| WriteError::Parse(error.to_string()))?;
     let original = (mode == crate::WriteMode::Incremental).then(|| document.clone());
     update_widget_values(&mut document, edits, search)?;
-    crate::edit::EditTransaction::save_document(document, input, original).map_err(crate::WriteError::from)
+    crate::edit::EditTransaction::save_document(document, input, original)
+        .map_err(crate::WriteError::from)
 }
 
 /// Why a text widget cannot be edited: the field is not a writable text
@@ -3154,7 +3184,8 @@ mod tests {
         for spec in specs {
             create_free_text_annotation(&mut document, spec).map_err(crate::WriteError::Edit)?;
         }
-        crate::edit::EditTransaction::save_document(document, input, original).map_err(crate::WriteError::from)
+        crate::edit::EditTransaction::save_document(document, input, original)
+            .map_err(crate::WriteError::from)
     }
 
     #[test]
@@ -3208,10 +3239,18 @@ mod tests {
             },
         )
         .unwrap();
-        let annot = document.get_object(ink.annotation).unwrap().as_dict().unwrap();
+        let annot = document
+            .get_object(ink.annotation)
+            .unwrap()
+            .as_dict()
+            .unwrap();
         assert_eq!(annot.get(b"Subtype").unwrap().as_name().unwrap(), b"Ink");
         assert!(matches!(annot.get(b"InkList"), Ok(Object::Array(_))));
-        let stream = document.get_object(ink.appearance).unwrap().as_stream().unwrap();
+        let stream = document
+            .get_object(ink.appearance)
+            .unwrap()
+            .as_stream()
+            .unwrap();
         let content = String::from_utf8_lossy(&stream.content);
         assert!(content.contains("0.0000 0.0000 0.0000 RG"), "{content}");
         assert!(content.contains(" l\n"), "{content}");
@@ -3535,8 +3574,7 @@ mod tests {
     }
     /// A 2-glyph CJK face (U+65E5, U+672C) from the renderer's test fixtures;
     /// using it keeps the unit test independent of installed system fonts.
-    const TEST_CJK_FONT: &[u8] =
-        include_bytes!("../tests/assets/fonts/droid-fallback-subset.ttf");
+    const TEST_CJK_FONT: &[u8] = include_bytes!("../tests/assets/fonts/droid-fallback-subset.ttf");
 
     fn free_text_dict(contents: &str) -> Dictionary {
         dictionary! {
@@ -3594,10 +3632,7 @@ mod tests {
         let Object::String(contents, _) = dict.get_deref(b"Contents", &doc).unwrap() else {
             panic!("/Contents is a string");
         };
-        assert_eq!(
-            contents.as_slice(),
-            [0xFE, 0xFF, 0x65, 0xE5, 0x67, 0x2C]
-        );
+        assert_eq!(contents.as_slice(), [0xFE, 0xFF, 0x65, 0xE5, 0x67, 0x2C]);
         // /DA now names the embedded face so a viewer editing the annotation
         // resolves a real font, not the old /Helv.
         let da = dict
@@ -3618,10 +3653,7 @@ mod tests {
         let resources = stream_dict.get(b"Resources").unwrap().as_dict().unwrap();
         let font_id = type0_font_id(&doc, resources);
         let font = doc.get_dictionary(font_id).unwrap();
-        assert_eq!(
-            font.get(b"Subtype").unwrap().as_name().unwrap(),
-            b"Type0"
-        );
+        assert_eq!(font.get(b"Subtype").unwrap().as_name().unwrap(), b"Type0");
         assert_eq!(
             font.get(b"Encoding").unwrap().as_name().unwrap(),
             b"Identity-H"
@@ -3719,11 +3751,7 @@ mod tests {
         assert_eq!(skip.reason, "font_coverage");
         assert_eq!(skip.missing_glyphs.len(), 2);
         assert!(preflight_free_text("\u{65E5}\u{672C}", Some(TEST_CJK_FONT)).is_none());
-        let skip = preflight_free_text(
-            "\u{4F60}\u{597D}",
-            Some(TEST_CJK_FONT),
-        )
-        .unwrap();
+        let skip = preflight_free_text("\u{4F60}\u{597D}", Some(TEST_CJK_FONT)).unwrap();
         assert_eq!(skip.missing_glyphs.len(), 2);
     }
 
@@ -3764,8 +3792,7 @@ mod tests {
 
 #[cfg(test)]
 mod widget_tests {
-    const TEST_CJK_FONT: &[u8] =
-        include_bytes!("../tests/assets/fonts/droid-fallback-subset.ttf");
+    const TEST_CJK_FONT: &[u8] = include_bytes!("../tests/assets/fonts/droid-fallback-subset.ttf");
     use super::*;
 
     fn literal(text: &str) -> Object {
@@ -3920,8 +3947,7 @@ mod widget_tests {
         set(&mut doc, widget, "FT", Object::Name(b"Tx".to_vec().into()));
         set(&mut doc, widget, "V", literal("test"));
 
-        let problem =
-            preflight_text_widget(&mut doc, widget, "测试", &FontSearch::default(), None)
+        let problem = preflight_text_widget(&mut doc, widget, "测试", &FontSearch::default(), None)
             .unwrap_err();
         assert_eq!(problem.reason, "font_coverage");
         assert_eq!(problem.missing_glyphs, vec!['测', '试']);
@@ -3942,7 +3968,6 @@ mod widget_tests {
         assert_eq!(text_of(&doc, widget, b"V").as_deref(), Some("test"));
         assert!(doc.get_dictionary(widget).unwrap().get(b"AP").is_err());
     }
-
 
     #[test]
     fn cjk_text_widget_uses_the_supplied_face() {
@@ -3983,19 +4008,22 @@ mod widget_tests {
         set(&mut doc, field, "V", literal("test"));
         set(&mut doc, field, "Ff", Object::Integer(1));
         let problem =
-            preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default(), None).unwrap_err();
+            preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default(), None)
+                .unwrap_err();
         assert_eq!(problem.reason, "read_only");
 
         set(&mut doc, field, "Ff", Object::Integer(0));
         set(&mut doc, widget, "F", Object::Integer(2));
         let problem =
-            preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default(), None).unwrap_err();
+            preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default(), None)
+                .unwrap_err();
         assert_eq!(problem.reason, "hidden");
 
         set(&mut doc, widget, "F", Object::Integer(4));
         set(&mut doc, field, "FT", Object::Name(b"Btn".to_vec().into()));
         let problem =
-            preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default(), None).unwrap_err();
+            preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default(), None)
+                .unwrap_err();
         assert_eq!(problem.reason, "not_text_field");
         assert_eq!(problem.detail.as_deref(), Some("Btn"));
     }
@@ -4107,7 +4135,10 @@ mod widget_tests {
         let edit = WidgetValueEdit {
             page: 1,
             widget: widget.into(),
-            target: WidgetValueTarget::Choice { values: vec![choice_value("gamma", None)], options: Vec::new() },
+            target: WidgetValueTarget::Choice {
+                values: vec![choice_value("gamma", None)],
+                options: Vec::new(),
+            },
         };
         let applied = update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
         assert_eq!(applied.len(), 1);
@@ -4120,9 +4151,8 @@ mod widget_tests {
 
     #[test]
     fn choice_option_pair_uses_the_display_text() {
-        let pair = |export: &str, display: &str| {
-            Object::Array(vec![literal(export), literal(display)])
-        };
+        let pair =
+            |export: &str, display: &str| Object::Array(vec![literal(export), literal(display)]);
         let (doc, _, widget) = choice_document(
             Object::Array(vec![pair("e1", "Alpha"), pair("e2", "Beta")]),
             literal("e2"),
@@ -4145,13 +4175,19 @@ mod widget_tests {
         );
         let selections = choice_selections(&doc, widget);
         assert_eq!(
-            selections.iter().map(|s| s.display.as_str()).collect::<Vec<_>>(),
+            selections
+                .iter()
+                .map(|s| s.display.as_str())
+                .collect::<Vec<_>>(),
             vec!["a", "c"]
         );
         let edit = WidgetValueEdit {
             page: 1,
             widget: widget.into(),
-            target: WidgetValueTarget::Choice { values: vec![choice_value("A", None), choice_value("C", None)], options: Vec::new() },
+            target: WidgetValueTarget::Choice {
+                values: vec![choice_value("A", None), choice_value("C", None)],
+                options: Vec::new(),
+            },
         };
         update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
         assert_eq!(
@@ -4172,7 +4208,10 @@ mod widget_tests {
         let edit = WidgetValueEdit {
             page: 1,
             widget: widget.into(),
-            target: WidgetValueTarget::Choice { values: vec![choice_value("deux", None)], options: Vec::new() },
+            target: WidgetValueTarget::Choice {
+                values: vec![choice_value("deux", None)],
+                options: Vec::new(),
+            },
         };
         update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
         let content = appearance_content(&doc, widget);
@@ -4199,7 +4238,12 @@ mod widget_tests {
     #[test]
     fn check_box_state_writes_value_and_as_without_touching_ap() {
         let (mut doc, field, widget) = button_document(0, &["Yes"]);
-        let before = doc.get_dictionary(widget).unwrap().get(b"AP").unwrap().clone();
+        let before = doc
+            .get_dictionary(widget)
+            .unwrap()
+            .get(b"AP")
+            .unwrap()
+            .clone();
         let edit = WidgetValueEdit {
             page: 1,
             widget: widget.into(),
@@ -4210,7 +4254,10 @@ mod widget_tests {
         assert!(!applied[0].appearance_regenerated);
         assert_eq!(name_of(&doc, field, b"V").as_deref(), Some("Yes"));
         assert_eq!(name_of(&doc, widget, b"AS").as_deref(), Some("Yes"));
-        assert_eq!(doc.get_dictionary(widget).unwrap().get(b"AP").unwrap(), &before);
+        assert_eq!(
+            doc.get_dictionary(widget).unwrap().get(b"AP").unwrap(),
+            &before
+        );
     }
 
     #[test]
@@ -4298,7 +4345,10 @@ mod widget_tests {
         let edit = WidgetValueEdit {
             page: 1,
             widget: widget.into(),
-            target: WidgetValueTarget::Choice { values: vec![choice_value("Gamma", Some("Gamma"))], options: Vec::new() },
+            target: WidgetValueTarget::Choice {
+                values: vec![choice_value("Gamma", Some("Gamma"))],
+                options: Vec::new(),
+            },
         };
         update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
         assert_eq!(text_of(&doc, widget, b"V").as_deref(), Some("Gamma"));
@@ -4317,9 +4367,8 @@ mod widget_tests {
 
     #[test]
     fn translated_display_keeps_a_pair_export_and_other_entries() {
-        let pair = |export: &str, display: &str| {
-            Object::Array(vec![literal(export), literal(display)])
-        };
+        let pair =
+            |export: &str, display: &str| Object::Array(vec![literal(export), literal(display)]);
         let (mut doc, _field, widget) = choice_document(
             Object::Array(vec![pair("e1", "Alpha"), pair("e2", "Beta")]),
             literal("e2"),
@@ -4330,14 +4379,21 @@ mod widget_tests {
         let edit = WidgetValueEdit {
             page: 1,
             widget: widget.into(),
-            target: WidgetValueTarget::Choice { values: vec![choice_value("Beta2", Some("Beta2"))], options: Vec::new() },
+            target: WidgetValueTarget::Choice {
+                values: vec![choice_value("Beta2", Some("Beta2"))],
+                options: Vec::new(),
+            },
         };
         update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
         assert_eq!(text_of(&doc, widget, b"V").as_deref(), Some("Beta2"));
         let after = opt_array(&doc, widget);
         assert_eq!(after[0], before[0], "an unselected option keeps its pair");
         let translated = after[1].as_array().unwrap();
-        assert_eq!(translated[0], literal("e2"), "the export value is preserved");
+        assert_eq!(
+            translated[0],
+            literal("e2"),
+            "the export value is preserved"
+        );
         assert_eq!(translated[1], literal("Beta2"));
         let content = appearance_content(&doc, widget);
         // A list box paints every row from /Opt, so the new label is the row
@@ -4427,10 +4483,17 @@ mod widget_tests {
         let edit = WidgetValueEdit {
             page: 1,
             widget: widget.into(),
-            target: WidgetValueTarget::Choice { values: vec![choice_value("deux", None)], options: Vec::new() },
+            target: WidgetValueTarget::Choice {
+                values: vec![choice_value("deux", None)],
+                options: Vec::new(),
+            },
         };
         update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
-        assert_eq!(opt_array(&doc, widget), before, "/Opt keeps the source label");
+        assert_eq!(
+            opt_array(&doc, widget),
+            before,
+            "/Opt keeps the source label"
+        );
         let content = appearance_content(&doc, widget);
         assert!(content.contains("(two) Tj"), "{content}");
     }
@@ -4446,7 +4509,10 @@ mod widget_tests {
         let edit = WidgetValueEdit {
             page: 1,
             widget: widget.into(),
-            target: WidgetValueTarget::Choice { values: vec![choice_value("deux", Some("deux"))], options: Vec::new() },
+            target: WidgetValueTarget::Choice {
+                values: vec![choice_value("deux", Some("deux"))],
+                options: Vec::new(),
+            },
         };
         update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
         let content = appearance_content(&doc, widget);
@@ -4471,9 +4537,8 @@ mod widget_tests {
 
     #[test]
     fn choice_options_reads_every_entry_with_its_index() {
-        let pair = |export: &str, display: &str| {
-            Object::Array(vec![literal(export), literal(display)])
-        };
+        let pair =
+            |export: &str, display: &str| Object::Array(vec![literal(export), literal(display)]);
         let (doc, _, widget) = choice_document(
             Object::Array(vec![literal("one"), pair("e2", "Two"), literal("three")]),
             literal("one"),
@@ -4484,7 +4549,11 @@ mod widget_tests {
         assert_eq!(
             options
                 .iter()
-                .map(|option| (option.index, option.export.as_str(), option.display.as_str()))
+                .map(|option| (
+                    option.index,
+                    option.export.as_str(),
+                    option.display.as_str()
+                ))
                 .collect::<Vec<_>>(),
             vec![(0, "one", "one"), (1, "e2", "Two"), (2, "three", "three")]
         );
@@ -4534,9 +4603,8 @@ mod widget_tests {
 
     #[test]
     fn option_translation_keeps_a_pair_export() {
-        let pair = |export: &str, display: &str| {
-            Object::Array(vec![literal(export), literal(display)])
-        };
+        let pair =
+            |export: &str, display: &str| Object::Array(vec![literal(export), literal(display)]);
         let (mut doc, _field, widget) = choice_document(
             Object::Array(vec![pair("e1", "Alpha"), pair("e2", "Beta")]),
             literal("e2"),
@@ -4665,7 +4733,10 @@ mod widget_tests {
             "the shared object keeps its original labels"
         );
         let shadow = doc.get_dictionary(widget).unwrap().get(b"Opt").unwrap();
-        assert!(matches!(shadow, Object::Array(_)), "the field gets its own array");
+        assert!(
+            matches!(shadow, Object::Array(_)),
+            "the field gets its own array"
+        );
         assert_eq!(
             opt_pairs(&doc, widget),
             vec![
@@ -4737,10 +4808,7 @@ mod inline_tests {
     }
 
     fn inline_dict(doc: &Document, page: ObjectId, index: usize) -> Dictionary {
-        page_annots(doc, page)[index]
-            .as_dict()
-            .unwrap()
-            .clone()
+        page_annots(doc, page)[index].as_dict().unwrap().clone()
     }
 
     fn ap_content(doc: &Document, dict: &Dictionary) -> String {
@@ -4794,10 +4862,7 @@ mod inline_tests {
         let page_before = doc.get_dictionary(page).unwrap().clone();
         let found = page_annotations(&doc, 1, page);
         assert_eq!(found.len(), 2);
-        assert_eq!(
-            found[0].object,
-            AnnotationTarget::Inline { page, index: 0 }
-        );
+        assert_eq!(found[0].object, AnnotationTarget::Inline { page, index: 0 });
         assert_eq!(found[0].object.label(), "annots[0]");
         assert!(matches!(found[1].object, AnnotationTarget::Indirect(_)));
 
@@ -4938,10 +5003,16 @@ mod inline_tests {
         assert_eq!(applied.len(), 1);
         assert!(applied[0].appearance_regenerated);
         let dict = inline_dict(&doc, page_id, 0);
-        assert_eq!(contents_of_field(&dict, &doc, b"V").as_deref(), Some("Alice"));
+        assert_eq!(
+            contents_of_field(&dict, &doc, b"V").as_deref(),
+            Some("Alice")
+        );
         let content = ap_content(&doc, &dict);
         assert!(content.contains("(Alice) Tj"), "{content}");
-        assert!(matches!(page_annots(&doc, page_id)[0], Object::Dictionary(_)));
+        assert!(matches!(
+            page_annots(&doc, page_id)[0],
+            Object::Dictionary(_)
+        ));
     }
 
     fn contents_of_field(dict: &Dictionary, doc: &Document, key: &[u8]) -> Option<String> {
@@ -5009,7 +5080,10 @@ mod inline_tests {
         assert_eq!(applied.len(), 1);
         assert!(applied[0].appearance_regenerated);
         let dict = inline_dict(&doc, page_id, 0);
-        assert_eq!(contents_of_field(&dict, &doc, b"V").as_deref(), Some("gamma"));
+        assert_eq!(
+            contents_of_field(&dict, &doc, b"V").as_deref(),
+            Some("gamma")
+        );
         let indices = dict
             .get(b"I")
             .unwrap()

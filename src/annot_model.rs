@@ -41,7 +41,9 @@ impl std::fmt::Display for AnnotError {
             }
             Self::InvalidRect => formatter.write_str("annotation /Rect is not four numbers"),
             Self::InvalidGeometry(what) => write!(formatter, "annotation geometry: {what}"),
-            Self::Unsupported(subtype) => write!(formatter, "unsupported annotation subtype {subtype}"),
+            Self::Unsupported(subtype) => {
+                write!(formatter, "unsupported annotation subtype {subtype}")
+            }
             Self::Page(message) => write!(formatter, "{message}"),
         }
     }
@@ -319,7 +321,10 @@ fn annotation_from_dict(document: &Document, dict: &Dictionary) -> Result<Annota
         if let Ok(style) = bs.get_deref(b"S", document).and_then(Object::as_name) {
             border.style = Some(String::from_utf8_lossy(style).into_owned());
         }
-    } else if let Ok(array) = dict.get_deref(b"Border", document).and_then(Object::as_array) {
+    } else if let Ok(array) = dict
+        .get_deref(b"Border", document)
+        .and_then(Object::as_array)
+    {
         if let Some(width) = array.get(2).and_then(|value| value.as_float().ok()) {
             border.width = width.clamp(0.0, 100.0);
         }
@@ -523,7 +528,9 @@ pub fn delete_annotation(document: &mut Document, annot_id: ObjectId) -> Result<
         }
     }
     if !removed {
-        return Err(format!("annotation {annot_id:?} is not in any /Annots array"));
+        return Err(format!(
+            "annotation {annot_id:?} is not in any /Annots array"
+        ));
     }
     document.objects.remove(&annot_id);
     Ok(())
@@ -587,8 +594,8 @@ pub fn create_annotation(
     spec: &NewAnnotation,
 ) -> Result<CreatedAnnotation, AnnotError> {
     validate_rect(&spec.rect)?;
-    let page_id = crate::annotation::page_object_id(document, spec.page)
-        .map_err(AnnotError::Page)?;
+    let page_id =
+        crate::annotation::page_object_id(document, spec.page).map_err(AnnotError::Page)?;
     let mut model = Annotation {
         subtype: spec.subtype.as_str().to_string(),
         rect: spec.rect,
@@ -641,7 +648,12 @@ pub fn create_annotation(
             }
             annot.set(
                 "QuadPoints",
-                Object::Array(quad_points.iter().map(|value| Object::Real(*value)).collect()),
+                Object::Array(
+                    quad_points
+                        .iter()
+                        .map(|value| Object::Real(*value))
+                        .collect(),
+                ),
             );
             annot.set("C", colour_object(&spec.colour));
             annot.set("CA", Object::Real(spec.opacity));
@@ -653,9 +665,7 @@ pub fn create_annotation(
             annot.set("BS", border_dictionary(spec));
         }
         AnnotSubtype::Line => {
-            let line = spec
-                .line
-                .ok_or(AnnotError::InvalidGeometry("/L"))?;
+            let line = spec.line.ok_or(AnnotError::InvalidGeometry("/L"))?;
             annot.set(
                 "L",
                 Object::Array(line.iter().map(|value| Object::Real(*value)).collect()),
@@ -838,7 +848,14 @@ fn build_appearance_from_spec(
             } else {
                 spec.rects.clone()
             };
-            let content = markup_ap(spec.subtype, &quads, origin, spec.colour, spec.opacity, spec.border_width);
+            let content = markup_ap(
+                spec.subtype,
+                &quads,
+                origin,
+                spec.colour,
+                spec.opacity,
+                spec.border_width,
+            );
             let stream = appearance_form(width, height, opacity_resources(spec.opacity), content);
             Ok(Some(document.add_object(stream)))
         }
@@ -891,7 +908,12 @@ fn build_appearance_from_spec(
                 }),
             };
             let content = crate::annotation::generate_free_text_appearance(&free);
-            let stream = appearance_form(width, height, resources, String::from_utf8_lossy(&content).into_owned());
+            let stream = appearance_form(
+                width,
+                height,
+                resources,
+                String::from_utf8_lossy(&content).into_owned(),
+            );
             Ok(Some(document.add_object(stream)))
         }
     }
@@ -995,7 +1017,13 @@ fn markup_ap(
     content
 }
 
-fn shape_ap(spec: &NewAnnotation, width: f32, height: f32, origin: (f32, f32), _model: &Annotation) -> String {
+fn shape_ap(
+    spec: &NewAnnotation,
+    width: f32,
+    height: f32,
+    origin: (f32, f32),
+    _model: &Annotation,
+) -> String {
     let border = spec.border_width.max(0.0);
     let half = border / 2.0;
     let mut content = String::from("/GS gs\n");
@@ -1013,7 +1041,13 @@ fn shape_ap(spec: &NewAnnotation, width: f32, height: f32, origin: (f32, f32), _
             ));
         }
         AnnotSubtype::Circle => {
-            ellipse_path(&mut content, width / 2.0, height / 2.0, (width - border) / 2.0, (height - border) / 2.0);
+            ellipse_path(
+                &mut content,
+                width / 2.0,
+                height / 2.0,
+                (width - border) / 2.0,
+                (height - border) / 2.0,
+            );
             content.push_str("S\n");
         }
         _ => {}
@@ -1029,19 +1063,39 @@ fn ellipse_path(content: &mut String, cx: f32, cy: f32, rx: f32, ry: f32) {
     content.push_str(&format!("{:.3} {:.3} m\n", cx, cy + ry));
     content.push_str(&format!(
         "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c\n",
-        cx + dx, cy + ry, cx + rx, cy + dy, cx + rx, cy
+        cx + dx,
+        cy + ry,
+        cx + rx,
+        cy + dy,
+        cx + rx,
+        cy
     ));
     content.push_str(&format!(
         "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c\n",
-        cx + rx, cy - dy, cx + dx, cy - ry, cx, cy - ry
+        cx + rx,
+        cy - dy,
+        cx + dx,
+        cy - ry,
+        cx,
+        cy - ry
     ));
     content.push_str(&format!(
         "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c\n",
-        cx - dx, cy - ry, cx - rx, cy - dy, cx - rx, cy
+        cx - dx,
+        cy - ry,
+        cx - rx,
+        cy - dy,
+        cx - rx,
+        cy
     ));
     content.push_str(&format!(
         "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c\nh\n",
-        cx - rx, cy + dy, cx - dx, cy + ry, cx, cy + ry
+        cx - rx,
+        cy + dy,
+        cx - dx,
+        cy + ry,
+        cx,
+        cy + ry
     ));
 }
 
@@ -1079,10 +1133,18 @@ fn polygon_ap(spec: &NewAnnotation, origin: (f32, f32), closed: bool) -> String 
     }
     let mut points = spec.vertices.iter();
     if let Some(first) = points.next() {
-        content.push_str(&format!("{:.3} {:.3} m\n", first[0] - origin.0, first[1] - origin.1));
+        content.push_str(&format!(
+            "{:.3} {:.3} m\n",
+            first[0] - origin.0,
+            first[1] - origin.1
+        ));
     }
     for point in points {
-        content.push_str(&format!("{:.3} {:.3} l\n", point[0] - origin.0, point[1] - origin.1));
+        content.push_str(&format!(
+            "{:.3} {:.3} l\n",
+            point[0] - origin.0,
+            point[1] - origin.1
+        ));
     }
     content.push_str(if closed { "B\nQ\n" } else { "S\nQ\n" });
     content
@@ -1100,10 +1162,18 @@ fn ink_ap(spec: &NewAnnotation, origin: (f32, f32)) -> String {
     for stroke in &spec.strokes {
         let mut points = stroke.iter();
         if let Some(first) = points.next() {
-            content.push_str(&format!("{:.3} {:.3} m\n", first[0] - origin.0, first[1] - origin.1));
+            content.push_str(&format!(
+                "{:.3} {:.3} m\n",
+                first[0] - origin.0,
+                first[1] - origin.1
+            ));
         }
         for point in points {
-            content.push_str(&format!("{:.3} {:.3} l\n", point[0] - origin.0, point[1] - origin.1));
+            content.push_str(&format!(
+                "{:.3} {:.3} l\n",
+                point[0] - origin.0,
+                point[1] - origin.1
+            ));
         }
         content.push_str("S\n");
     }
@@ -1150,7 +1220,11 @@ mod tests {
         let dict = document.get_dictionary(id).unwrap();
         let ap = dict.get(b"AP").unwrap().as_dict().unwrap();
         let appearance = ap.get(b"N").unwrap().as_reference().unwrap();
-        let stream = document.get_object(appearance).unwrap().as_stream().unwrap();
+        let stream = document
+            .get_object(appearance)
+            .unwrap()
+            .as_stream()
+            .unwrap();
         String::from_utf8_lossy(&stream.content).into_owned()
     }
 
@@ -1204,13 +1278,21 @@ mod tests {
         )
         .unwrap();
         let after = document.get_dictionary(created.annotation).unwrap();
-        assert_eq!(after.get(b"Contents").unwrap(), before.get(b"Contents").unwrap());
+        assert_eq!(
+            after.get(b"Contents").unwrap(),
+            before.get(b"Contents").unwrap()
+        );
         assert_eq!(after.get(b"T").unwrap(), before.get(b"T").unwrap());
         assert_eq!(after.get(b"Rect").unwrap(), before.get(b"Rect").unwrap());
-        assert_eq!(after.get(b"Subtype").unwrap(), before.get(b"Subtype").unwrap());
+        assert_eq!(
+            after.get(b"Subtype").unwrap(),
+            before.get(b"Subtype").unwrap()
+        );
         assert_ne!(after.get(b"C").unwrap(), before.get(b"C").unwrap());
         assert_eq!(
-            after.get(b"C").unwrap().as_array().unwrap()[1].as_float().unwrap(),
+            after.get(b"C").unwrap().as_array().unwrap()[1]
+                .as_float()
+                .unwrap(),
             1.0
         );
     }
@@ -1251,9 +1333,7 @@ mod tests {
             );
             assert!(dict.has(b"Rect"));
             match subtype {
-                AnnotSubtype::Underline
-                | AnnotSubtype::StrikeOut
-                | AnnotSubtype::Squiggly => {
+                AnnotSubtype::Underline | AnnotSubtype::StrikeOut | AnnotSubtype::Squiggly => {
                     assert!(dict.has(b"QuadPoints"), "{subtype:?}");
                 }
                 AnnotSubtype::Line => assert!(dict.has(b"L"), "{subtype:?}"),
@@ -1266,8 +1346,12 @@ mod tests {
             let content = ap_content(&document, created.annotation);
             assert!(!content.is_empty(), "{subtype:?} AP is empty");
             match subtype {
-                AnnotSubtype::Underline => assert_eq!(content.matches(" re\n").count(), 2, "{content}"),
-                AnnotSubtype::StrikeOut => assert_eq!(content.matches(" re\n").count(), 1, "{content}"),
+                AnnotSubtype::Underline => {
+                    assert_eq!(content.matches(" re\n").count(), 2, "{content}")
+                }
+                AnnotSubtype::StrikeOut => {
+                    assert_eq!(content.matches(" re\n").count(), 1, "{content}")
+                }
                 AnnotSubtype::Squiggly => assert!(content.contains(" l\n"), "{content}"),
                 AnnotSubtype::Square => assert!(content.contains(" re S"), "{content}"),
                 AnnotSubtype::Circle => assert!(content.contains(" c\n"), "{content}"),
@@ -1304,7 +1388,10 @@ mod tests {
         )
         .unwrap();
         let after = document.get_dictionary(created.annotation).unwrap();
-        assert_eq!(after.get(b"Subtype").unwrap(), before.get(b"Subtype").unwrap());
+        assert_eq!(
+            after.get(b"Subtype").unwrap(),
+            before.get(b"Subtype").unwrap()
+        );
         assert_eq!(after.get(b"BS").unwrap(), before.get(b"BS").unwrap());
         assert_eq!(after.get(b"C").unwrap(), before.get(b"C").unwrap());
         assert_ne!(after.get(b"Rect").unwrap(), before.get(b"Rect").unwrap());

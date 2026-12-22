@@ -92,7 +92,10 @@ impl std::fmt::Display for EditError {
                     write!(f, "incremental save needs the original file bytes")
                 }
                 IncrementalLimit::ReconstructedXref => {
-                    write!(f, "incremental save of a reconstructed cross-reference table")
+                    write!(
+                        f,
+                        "incremental save of a reconstructed cross-reference table"
+                    )
                 }
                 IncrementalLimit::ObjectRemoval => {
                     write!(f, "incremental save cannot record object removal yet")
@@ -229,7 +232,6 @@ impl<'a> EditTransaction<'a> {
         transaction.save(mode)
     }
 
-
     /// Whether a catalog edit has been applied since the transaction started.
     pub fn catalog_changed(&self) -> bool {
         !self.catalog_keys.is_empty()
@@ -249,7 +251,10 @@ impl<'a> EditTransaction<'a> {
                 self.removed.push(id);
             }
             Edit::SetCatalog { key, value } => {
-                let catalog = self.document.catalog_mut().map_err(|_| EditError::MissingCatalog)?;
+                let catalog = self
+                    .document
+                    .catalog_mut()
+                    .map_err(|_| EditError::MissingCatalog)?;
                 set_or_remove(catalog, &key, value);
                 self.catalog_keys.insert(key);
             }

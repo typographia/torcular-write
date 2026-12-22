@@ -20,7 +20,7 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use torcular_content::substitute::FontSearch;
-use torcular_content::{Font, fonts_for_resources};
+use torcular_content::{fonts_for_resources, Font};
 use torcular_layout::Rect;
 use torcular_syntax::lopdf::ObjectId;
 use torcular_syntax::{Document, Object};

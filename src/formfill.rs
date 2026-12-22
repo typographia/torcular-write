@@ -2600,13 +2600,11 @@ mod tests {
             .find(|field| field.name == "name")
             .expect("field");
         let field_id = field.object_id.expect("indirect field");
-        assert!(
-            document
-                .get_dictionary(field_id)
-                .unwrap()
-                .get(b"V")
-                .is_err()
-        );
+        assert!(document
+            .get_dictionary(field_id)
+            .unwrap()
+            .get(b"V")
+            .is_err());
         let content = appearance_content(&document, "name");
         assert!(!content.contains("filled value"), "{content}");
 
@@ -3291,9 +3289,7 @@ mod tests {
         let mut provider = CallbackProvider::new(|request: &JsRequest<'_>| {
             match (request.action, request.field_name) {
                 (ActionKind::Calculate, "b") => Ok(JsValue::String("2".to_string())),
-                (ActionKind::Validate, "b") => {
-                    Ok(JsValue::String("[true,\"2!\"]".to_string()))
-                }
+                (ActionKind::Validate, "b") => Ok(JsValue::String("[true,\"2!\"]".to_string())),
                 _ => Ok(JsValue::Undefined),
             }
         });

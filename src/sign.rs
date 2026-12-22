@@ -14,8 +14,8 @@
 use cms::cert::{CertificateChoices, IssuerAndSerialNumber};
 use cms::content_info::{CmsVersion, ContentInfo};
 use cms::signed_data::{
-    CertificateSet, DigestAlgorithmIdentifiers, EncapsulatedContentInfo, SignedData, SignerIdentifier,
-    SignerInfo, SignerInfos,
+    CertificateSet, DigestAlgorithmIdentifiers, EncapsulatedContentInfo, SignedData,
+    SignerIdentifier, SignerInfo, SignerInfos,
 };
 use der::asn1::{GeneralizedTime, ObjectIdentifier, OctetString, SetOfVec};
 use der::{Any, Encode};
@@ -222,7 +222,10 @@ pub fn sign(
 }
 
 fn parse_certificate(options: &SignOptions) -> Result<Certificate, SignError> {
-    let pem = options.cert_pem.as_deref().ok_or(SignError::MissingCertificate)?;
+    let pem = options
+        .cert_pem
+        .as_deref()
+        .ok_or(SignError::MissingCertificate)?;
     Certificate::from_pem(pem.as_bytes()).map_err(|_| SignError::InvalidCertificate)
 }
 
@@ -262,7 +265,10 @@ fn signature_dictionary(options: &SignOptions, capacity: usize) -> Dictionary {
         "ByteRange",
         Object::Array(vec![Object::Integer(BYTE_RANGE_PLACEHOLDER); 4]),
     );
-    dict.set("Contents", Object::string_literal(placeholder_contents(capacity)));
+    dict.set(
+        "Contents",
+        Object::string_literal(placeholder_contents(capacity)),
+    );
     if let Some(name) = &options.name {
         dict.set("Name", Object::string_literal(name.as_bytes().to_vec()));
     }
@@ -340,15 +346,16 @@ fn field_edits(
         Some(rect) => {
             field.set(
                 "Rect",
-                Object::Array(rect.iter().map(|value| Object::Real(*value as f32)).collect()),
+                Object::Array(
+                    rect.iter()
+                        .map(|value| Object::Real(*value as f32))
+                        .collect(),
+                ),
             );
             field.set("F", Object::Integer(4));
         }
         None => {
-            field.set(
-                "Rect",
-                Object::Array(vec![Object::Integer(0); 4]),
-            );
+            field.set("Rect", Object::Array(vec![Object::Integer(0); 4]));
             field.set("F", Object::Integer(2));
         }
     }
@@ -466,8 +473,8 @@ fn patch_byte_range(
     contents_end: usize,
 ) -> Result<[i64; 4], SignError> {
     let key = b"/ByteRange";
-    let position = find_last_bytes(&output[..contents_start], key)
-        .ok_or(SignError::PlaceholderMissing)?;
+    let position =
+        find_last_bytes(&output[..contents_start], key).ok_or(SignError::PlaceholderMissing)?;
     let mut cursor = position + key.len();
     while cursor < output.len() && output[cursor] != b'[' {
         cursor += 1;
@@ -756,7 +763,11 @@ mod tests {
         let result = signature.verify(&output);
         assert!(result.verified, "{:?}", result.error);
         assert_eq!(result.status, "verified");
-        assert!(result.signer_subject.as_deref().unwrap_or_default().contains(subject));
+        assert!(result
+            .signer_subject
+            .as_deref()
+            .unwrap_or_default()
+            .contains(subject));
 
         // Recompute the digest over the two ranges and compare it with the
         // CMS messageDigest signed attribute.
@@ -793,8 +804,7 @@ mod tests {
         let mut reader = der::SliceReader::new(contents).expect("reader");
         let info = cms::content_info::ContentInfo::decode(&mut reader).expect("CMS");
         let encoded = info.content.to_der().expect("content DER");
-        let signed_data =
-            cms::signed_data::SignedData::from_der(&encoded).expect("SignedData");
+        let signed_data = cms::signed_data::SignedData::from_der(&encoded).expect("SignedData");
         let signer = signed_data.signer_infos.0.iter().next().expect("signer");
         let attributes = signer.signed_attrs.as_ref().expect("attrs");
         for attribute in attributes.iter() {

@@ -16,8 +16,7 @@ use torcular_syntax::lopdf::{Document, ObjectId};
 use torcular_syntax::Object;
 
 use crate::annot_model::{
-    create_annotation, delete_annotation, update_annotation, AnnotEdit, AnnotSubtype,
-    NewAnnotation,
+    create_annotation, delete_annotation, update_annotation, AnnotEdit, AnnotSubtype, NewAnnotation,
 };
 fn json_rect(value: &serde_json::Value) -> Result<[f32; 4], String> {
     let array = value.as_array().ok_or("rect must be an array")?;
@@ -30,7 +29,6 @@ fn json_rect(value: &serde_json::Value) -> Result<[f32; 4], String> {
     }
     Ok(rect)
 }
-
 
 fn json_colour(value: Option<&serde_json::Value>) -> [f32; 3] {
     let mut colour = [0.0f32; 3];
@@ -57,7 +55,10 @@ pub fn apply_annotation_spec(
             .get("type")
             .and_then(|value| value.as_str())
             .ok_or("annotation needs a type")?;
-        let page = entry.get("page").and_then(|value| value.as_u64()).unwrap_or(1) as u32;
+        let page = entry
+            .get("page")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(1) as u32;
         let rect = match entry.get("rect") {
             Some(value) => Some(json_rect(value)?),
             None => None,
@@ -252,11 +253,8 @@ pub fn apply_annotation_spec(
                         })
                 });
                 let line = line.or_else(|| {
-                    (points.len() >= 2).then(|| {
-                        [
-                            points[0][0], points[0][1], points[1][0], points[1][1],
-                        ]
-                    })
+                    (points.len() >= 2)
+                        .then(|| [points[0][0], points[0][1], points[1][0], points[1][1]])
                 });
                 let line_endings = entry.get("lineEndings").and_then(|value| {
                     let array = value.as_array()?;

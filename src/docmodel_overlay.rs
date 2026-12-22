@@ -49,7 +49,13 @@ pub fn overlays_from_transdoc(trans: &TransDoc, placements: &[UnitPlacement]) ->
         let size = placement
             .map(|item| item.size)
             .filter(|size| *size > 0.0)
-            .unwrap_or_else(|| if unit.size > 0.0 { unit.size as f32 } else { 10.0 });
+            .unwrap_or_else(|| {
+                if unit.size > 0.0 {
+                    unit.size as f32
+                } else {
+                    10.0
+                }
+            });
         let (page, x, y) = placement.map_or_else(
             || {
                 (
@@ -112,6 +118,7 @@ pub fn append_transdoc_overlay(
     if items.is_empty() {
         return Ok(input.bytes.clone());
     }
-    let written = PdfWriter::append_text_overlay_surgical(input, &items, font_data, WriteMode::Full)?;
+    let written =
+        PdfWriter::append_text_overlay_surgical(input, &items, font_data, WriteMode::Full)?;
     Ok(written.bytes)
 }
