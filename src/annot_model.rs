@@ -41,7 +41,9 @@ impl std::fmt::Display for AnnotError {
             }
             Self::InvalidRect => formatter.write_str("annotation /Rect is not four numbers"),
             Self::InvalidGeometry(what) => write!(formatter, "annotation geometry: {what}"),
-            Self::Unsupported(subtype) => write!(formatter, "unsupported annotation subtype {subtype}"),
+            Self::Unsupported(subtype) => {
+                write!(formatter, "unsupported annotation subtype {subtype}")
+            }
             Self::Page(message) => write!(formatter, "{message}"),
         }
     }
@@ -63,6 +65,8 @@ pub enum AnnotSubtype {
     PolyLine,
     Highlight,
     Ink,
+    Caret,
+    Stamp,
     FreeText,
 }
 
@@ -81,6 +85,8 @@ impl AnnotSubtype {
             Self::PolyLine => "PolyLine",
             Self::Highlight => "Highlight",
             Self::Ink => "Ink",
+            Self::Caret => "Caret",
+            Self::Stamp => "Stamp",
             Self::FreeText => "FreeText",
         }
     }
@@ -99,6 +105,8 @@ impl AnnotSubtype {
             "PolyLine" => Self::PolyLine,
             "Highlight" => Self::Highlight,
             "Ink" => Self::Ink,
+            "Caret" => Self::Caret,
+            "Stamp" => Self::Stamp,
             "FreeText" => Self::FreeText,
             _ => return None,
         })
@@ -132,6 +140,8 @@ impl std::str::FromStr for AnnotSubtype {
             "polyline" => Self::PolyLine,
             "highlight" => Self::Highlight,
             "ink" => Self::Ink,
+            "caret" => Self::Caret,
+            "stamp" => Self::Stamp,
             "freetext" => Self::FreeText,
             _ => return Err(()),
         })
@@ -175,6 +185,14 @@ pub struct Annotation {
     /// `/InkList` strokes in page space, kept so appearance regeneration
     /// repaints an Ink annotation from its original geometry.
     pub strokes: Vec<Vec<[f32; 2]>>,
+    /// `/DA` text colour when the annotation carries a default appearance.
+    pub text_color: Option<[f32; 3]>,
+    /// `/DA` font size when present.
+    pub font_size: Option<f32>,
+    /// `/Q` alignment for FreeText.
+    pub align: Option<u8>,
+    /// `/MK /BC` border colour when present.
+    pub border_colour: Option<[f32; 3]>,
 }
 
 impl Default for Annotation {
@@ -192,6 +210,10 @@ impl Default for Annotation {
             uri: None,
             appearance: None,
             strokes: Vec::new(),
+            text_color: None,
+            font_size: None,
+            align: None,
+            border_colour: None,
         }
     }
 }
@@ -206,6 +228,8 @@ pub struct AnnotEdit {
     pub flags: Option<u32>,
     pub contents: Option<String>,
     pub rect: Option<[f32; 4]>,
+    /// Replacement `/InkList` strokes in PDF page space (Ink only).
+    pub strokes: Option<Vec<Vec<[f32; 2]>>>,
     /// Rebuild `/AP /N` from the (edited) model.
     pub regenerate_appearance: bool,
 }
@@ -256,6 +280,11 @@ fn colour_from_values(values: &[f32]) -> Option<[f32; 3]> {
         }
         _ => None,
     }
+}
+
+fn colour_of(document: &Document, dict: &Dictionary, key: &[u8]) -> Option<[f32; 3]> {
+    let value = dict.get_deref(key, document).ok()?;
+    colour_from_values(&float_array(document, value))
 }
 
 fn text_of(document: &Document, dict: &Dictionary, key: &[u8]) -> Option<String> {
@@ -323,7 +352,10 @@ fn annotation_from_dict(document: &Document, dict: &Dictionary) -> Result<Annota
         if let Ok(style) = bs.get_deref(b"S", document).and_then(Object::as_name) {
             border.style = Some(String::from_utf8_lossy(style).into_owned());
         }
-    } else if let Ok(array) = dict.get_deref(b"Border", document).and_then(Object::as_array) {
+    } else if let Ok(array) = dict
+        .get_deref(b"Border", document)
+        .and_then(Object::as_array)
+    {
         if let Some(width) = array.get(2).and_then(|value| value.as_float().ok()) {
             border.width = width.clamp(0.0, 100.0);
         }
@@ -356,6 +388,23 @@ fn annotation_from_dict(document: &Document, dict: &Dictionary) -> Result<Annota
                 .collect()
         })
         .unwrap_or_default();
+    let default_appearance = dict
+        .get_deref(b"DA", document)
+        .ok()
+        .and_then(|value| value.as_str().ok())
+        .map(decode_pdf_string)
+        .unwrap_or_default();
+    let appearance_style = crate::annotation::parse_default_appearance(&default_appearance);
+    let align = dict
+        .get_deref(b"Q", document)
+        .ok()
+        .and_then(|value| value.as_i64().ok())
+        .map(|value| value.clamp(0, 2) as u8);
+    let border_colour = dict
+        .get_deref(b"MK", document)
+        .ok()
+        .and_then(|value| value.as_dict().ok())
+        .and_then(|mk| colour_of(document, mk, b"BC"));
     Ok(Annotation {
         subtype,
         rect,
@@ -369,6 +418,10 @@ fn annotation_from_dict(document: &Document, dict: &Dictionary) -> Result<Annota
         uri,
         appearance,
         strokes,
+        text_color: appearance_style.colour,
+        font_size: (appearance_style.size > 0.0).then_some(appearance_style.size),
+        align,
+        border_colour,
     })
 }
 
@@ -438,6 +491,12 @@ pub fn update_annotation(
         .get_dictionary(annot_id)
         .map_err(|_| AnnotError::NotFound(annot_id))?
         .clone();
+    let subtype = dict
+        .get_deref(b"Subtype", document)
+        .ok()
+        .and_then(|value| value.as_name().ok())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .unwrap_or_default();
     if let Some(colour) = edit.colour {
         dict.set("C", colour_object(&colour));
     }
@@ -465,21 +524,147 @@ pub fn update_annotation(
     if let Some(contents) = &edit.contents {
         dict.set("Contents", text_string(contents));
     }
+    if let Some(strokes) = &edit.strokes {
+        if subtype != "Ink" {
+            return Err(AnnotError::InvalidGeometry("/InkList"));
+        }
+        let strokes: Vec<Vec<[f32; 2]>> = strokes
+            .iter()
+            .filter(|stroke| stroke.len() >= 2)
+            .cloned()
+            .collect();
+        if strokes.is_empty()
+            || !strokes
+                .iter()
+                .flatten()
+                .all(|point| point.iter().all(|value| value.is_finite()))
+        {
+            return Err(AnnotError::InvalidGeometry("/InkList"));
+        }
+        let ink_list = strokes
+            .iter()
+            .map(|stroke| {
+                Object::Array(
+                    stroke
+                        .iter()
+                        .flat_map(|point| [Object::Real(point[0]), Object::Real(point[1])])
+                        .collect(),
+                )
+            })
+            .collect::<Vec<_>>();
+        dict.set("InkList", Object::Array(ink_list));
+        if edit.rect.is_none() {
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            for stroke in &strokes {
+                for point in stroke {
+                    min_x = min_x.min(point[0]);
+                    min_y = min_y.min(point[1]);
+                    max_x = max_x.max(point[0]);
+                    max_y = max_y.max(point[1]);
+                }
+            }
+            let border_width = dict
+                .get_deref(b"BS", document)
+                .ok()
+                .and_then(|value| value.as_dict().ok())
+                .and_then(|bs| bs.get_deref(b"W", document).ok())
+                .and_then(|value| value.as_float().ok())
+                .map(|width| width.clamp(0.0, 100.0))
+                .unwrap_or(1.0);
+            let pad = if max_x <= min_x || max_y <= min_y {
+                (border_width / 2.0).max(0.5)
+            } else {
+                0.0
+            };
+            let rect = [
+                min_x - if max_x <= min_x { pad } else { 0.0 },
+                min_y - if max_y <= min_y { pad } else { 0.0 },
+                max_x + if max_x <= min_x { pad } else { 0.0 },
+                max_y + if max_y <= min_y { pad } else { 0.0 },
+            ];
+            dict.set("Rect", rect_object(&rect));
+        }
+    }
     if let Some(rect) = edit.rect {
         validate_rect(&rect)?;
         dict.set("Rect", rect_object(&rect));
     }
     if edit.regenerate_appearance {
-        let model = annotation_from_dict(document, &dict)?;
-        if let Some(appearance) = build_appearance(document, &model)? {
-            let mut ap = dict
-                .get_deref(b"AP", document)
-                .ok()
-                .and_then(|value| value.as_dict().ok())
-                .cloned()
-                .unwrap_or_default();
-            ap.set("N", Object::Reference(appearance));
-            dict.set("AP", Object::Dictionary(ap));
+        match subtype.as_str() {
+            "FreeText" => {
+                let text = text_of(document, &dict, b"Contents").unwrap_or_default();
+                let spec = crate::annotation::free_text_spec_for_text(
+                    document, &dict, 1, "FreeText", &text,
+                )
+                .map_err(AnnotError::Page)?;
+                let width = spec.rect[2] - spec.rect[0];
+                let height = spec.rect[3] - spec.rect[1];
+                let (resources, content) =
+                    crate::annotation::free_text_appearance_parts(document, &spec);
+                let appearance = document.add_object(Stream::new(
+                    crate::annotation::appearance_dictionary(width, height, resources),
+                    content,
+                ));
+                let mut ap = dict
+                    .get_deref(b"AP", document)
+                    .ok()
+                    .and_then(|value| value.as_dict().ok())
+                    .cloned()
+                    .unwrap_or_default();
+                ap.set("N", Object::Reference(appearance));
+                dict.set("AP", Object::Dictionary(ap));
+            }
+            "Caret" => {
+                let model = annotation_from_dict(document, &dict)?;
+                let width = model.rect[2] - model.rect[0];
+                let height = model.rect[3] - model.rect[1];
+                let border_width = dict
+                    .get_deref(b"BS", document)
+                    .ok()
+                    .and_then(|value| value.as_dict().ok())
+                    .and_then(|bs| bs.get_deref(b"W", document).ok())
+                    .and_then(|value| value.as_float().ok())
+                    .unwrap_or(0.5);
+                let (resources, content) = crate::annotation::caret_appearance_parts(
+                    width,
+                    height,
+                    model.colour.unwrap_or([0.0, 0.0, 0.0]),
+                    model.opacity.unwrap_or(1.0),
+                    border_width,
+                );
+                let appearance = document.add_object(Stream::new(
+                    crate::annotation::appearance_dictionary(width, height, resources),
+                    content,
+                ));
+                let mut ap = dict
+                    .get_deref(b"AP", document)
+                    .ok()
+                    .and_then(|value| value.as_dict().ok())
+                    .cloned()
+                    .unwrap_or_default();
+                ap.set("N", Object::Reference(appearance));
+                dict.set("AP", Object::Dictionary(ap));
+            }
+            "Stamp" => {
+                crate::annotation::refresh_stamp_appearance(document, &mut dict)
+                    .map_err(AnnotError::Page)?;
+            }
+            _ => {
+                let model = annotation_from_dict(document, &dict)?;
+                if let Some(appearance) = build_appearance(document, &model)? {
+                    let mut ap = dict
+                        .get_deref(b"AP", document)
+                        .ok()
+                        .and_then(|value| value.as_dict().ok())
+                        .cloned()
+                        .unwrap_or_default();
+                    ap.set("N", Object::Reference(appearance));
+                    dict.set("AP", Object::Dictionary(ap));
+                }
+            }
         }
     }
     *document
@@ -545,7 +730,9 @@ pub fn delete_annotation(document: &mut Document, annot_id: ObjectId) -> Result<
         }
     }
     if !removed {
-        return Err(format!("annotation {annot_id:?} is not in any /Annots array"));
+        return Err(format!(
+            "annotation {annot_id:?} is not in any /Annots array"
+        ));
     }
     document.objects.remove(&annot_id);
     Ok(())
@@ -609,8 +796,8 @@ pub fn create_annotation(
     spec: &NewAnnotation,
 ) -> Result<CreatedAnnotation, AnnotError> {
     validate_rect(&spec.rect)?;
-    let page_id = crate::annotation::page_object_id(document, spec.page)
-        .map_err(AnnotError::Page)?;
+    let page_id =
+        crate::annotation::page_object_id(document, spec.page).map_err(AnnotError::Page)?;
     let mut model = Annotation {
         subtype: spec.subtype.as_str().to_string(),
         rect: spec.rect,
@@ -631,6 +818,10 @@ pub fn create_annotation(
         uri: spec.uri.clone(),
         appearance: None,
         strokes: spec.strokes.clone(),
+        text_color: None,
+        font_size: None,
+        align: None,
+        border_colour: None,
     };
     let mut annot = dictionary! {
         "Type" => Object::Name(b"Annot".to_vec().into()),
@@ -664,7 +855,12 @@ pub fn create_annotation(
             }
             annot.set(
                 "QuadPoints",
-                Object::Array(quad_points.iter().map(|value| Object::Real(*value)).collect()),
+                Object::Array(
+                    quad_points
+                        .iter()
+                        .map(|value| Object::Real(*value))
+                        .collect(),
+                ),
             );
             annot.set("C", colour_object(&spec.colour));
             annot.set("CA", Object::Real(spec.opacity));
@@ -676,9 +872,7 @@ pub fn create_annotation(
             annot.set("BS", border_dictionary(spec));
         }
         AnnotSubtype::Line => {
-            let line = spec
-                .line
-                .ok_or(AnnotError::InvalidGeometry("/L"))?;
+            let line = spec.line.ok_or(AnnotError::InvalidGeometry("/L"))?;
             annot.set(
                 "L",
                 Object::Array(line.iter().map(|value| Object::Real(*value)).collect()),
@@ -733,10 +927,50 @@ pub fn create_annotation(
             annot.set("CA", Object::Real(spec.opacity));
             annot.set("BS", border_dictionary(spec));
         }
+        AnnotSubtype::Caret => {
+            annot.set("C", colour_object(&spec.colour));
+            annot.set("CA", Object::Real(spec.opacity));
+            annot.set("BS", border_dictionary(spec));
+        }
+        AnnotSubtype::Stamp => {
+            if spec.name.as_deref().map_or(true, str::is_empty) {
+                return Err(AnnotError::InvalidGeometry("/Name"));
+            }
+            annot.set(
+                "Name",
+                Object::Name(
+                    spec.name
+                        .as_deref()
+                        .unwrap_or("Draft")
+                        .as_bytes()
+                        .to_vec()
+                        .into(),
+                ),
+            );
+            annot.set("C", colour_object(&spec.colour));
+            annot.set("CA", Object::Real(spec.opacity));
+            annot.set("BS", border_dictionary(spec));
+            annot.set(
+                crate::annotation::TEXT_STAMP_TEXT_KEY,
+                text_string(spec.name.as_deref().unwrap_or("Draft")),
+            );
+        }
         AnnotSubtype::FreeText => {
             annot.set("C", colour_object(&spec.colour));
             annot.set("CA", Object::Real(spec.opacity));
             annot.set("BS", border_dictionary(spec));
+            annot.set(
+                "DA",
+                Object::String(
+                    format!(
+                        "/Helv 12 Tf {} {} {} rg",
+                        spec.colour[0], spec.colour[1], spec.colour[2]
+                    )
+                    .into_bytes()
+                    .into(),
+                    StringFormat::Literal,
+                ),
+            );
         }
     }
     if let Some(contents) = &spec.contents {
@@ -862,7 +1096,14 @@ fn build_appearance_from_spec(
             } else {
                 spec.rects.clone()
             };
-            let content = markup_ap(spec.subtype, &quads, origin, spec.colour, spec.opacity, spec.border_width);
+            let content = markup_ap(
+                spec.subtype,
+                &quads,
+                origin,
+                spec.colour,
+                spec.opacity,
+                spec.border_width,
+            );
             let stream = appearance_form(width, height, opacity_resources(spec.opacity), content);
             Ok(Some(document.add_object(stream)))
         }
@@ -891,31 +1132,65 @@ fn build_appearance_from_spec(
             let stream = appearance_form(width, height, opacity_resources(spec.opacity), content);
             Ok(Some(document.add_object(stream)))
         }
+        AnnotSubtype::Caret => {
+            let content = crate::annotation::caret_appearance_content(
+                width,
+                height,
+                spec.colour,
+                spec.border_width,
+            );
+            let stream = appearance_form(
+                width,
+                height,
+                opacity_resources(spec.opacity),
+                String::from_utf8_lossy(&content).into_owned(),
+            );
+            Ok(Some(document.add_object(stream)))
+        }
+        AnnotSubtype::Stamp => {
+            let label = spec.name.as_deref().unwrap_or("");
+            if label.is_empty() {
+                return Err(AnnotError::InvalidGeometry("/Name"));
+            }
+            let (resources, content) = crate::annotation::text_stamp_appearance_parts(
+                document,
+                width,
+                height,
+                label,
+                spec.colour,
+                spec.border_width,
+                spec.opacity,
+            );
+            let stream = Stream::new(
+                crate::annotation::appearance_dictionary(width, height, resources),
+                content,
+            );
+            Ok(Some(document.add_object(stream)))
+        }
         AnnotSubtype::FreeText => {
+            let text_color = model.text_color.unwrap_or(spec.colour);
+            let border = model
+                .border_colour
+                .or_else(|| (spec.border_width > 0.0).then_some(text_color));
             let free = FreeTextAnnotation {
                 page: 1,
                 rect: spec.rect,
                 text: model.contents.clone().unwrap_or_default(),
-                font_size: 12.0,
-                text_color: spec.colour,
-                background: None,
-                border: None,
+                font_size: model.font_size.unwrap_or(12.0),
+                text_color,
+                background: model.colour,
+                border,
                 border_width: spec.border_width,
-                align: 0,
+                border_style: model.border.style.clone(),
+                opacity: spec.opacity,
+                align: model.align.unwrap_or(0),
             };
-            let font_id = document.add_object(dictionary! {
-                "Type" => Object::Name(b"Font".to_vec().into()),
-                "Subtype" => Object::Name(b"Type1".to_vec().into()),
-                "BaseFont" => Object::Name(b"Helvetica".to_vec().into()),
-                "Encoding" => Object::Name(b"WinAnsiEncoding".to_vec().into()),
-            });
-            let resources = dictionary! {
-                "Font" => Object::Dictionary(dictionary! {
-                    "Helv" => Object::Reference(font_id),
-                }),
-            };
-            let content = crate::annotation::generate_free_text_appearance(&free);
-            let stream = appearance_form(width, height, resources, String::from_utf8_lossy(&content).into_owned());
+            let (resources, content) =
+                crate::annotation::free_text_appearance_parts(document, &free);
+            let stream = Stream::new(
+                crate::annotation::appearance_dictionary(width, height, resources),
+                content,
+            );
             Ok(Some(document.add_object(stream)))
         }
     }
@@ -1019,7 +1294,13 @@ fn markup_ap(
     content
 }
 
-fn shape_ap(spec: &NewAnnotation, width: f32, height: f32, origin: (f32, f32), _model: &Annotation) -> String {
+fn shape_ap(
+    spec: &NewAnnotation,
+    width: f32,
+    height: f32,
+    origin: (f32, f32),
+    _model: &Annotation,
+) -> String {
     let border = spec.border_width.max(0.0);
     let half = border / 2.0;
     let mut content = String::from("/GS gs\n");
@@ -1037,7 +1318,13 @@ fn shape_ap(spec: &NewAnnotation, width: f32, height: f32, origin: (f32, f32), _
             ));
         }
         AnnotSubtype::Circle => {
-            ellipse_path(&mut content, width / 2.0, height / 2.0, (width - border) / 2.0, (height - border) / 2.0);
+            ellipse_path(
+                &mut content,
+                width / 2.0,
+                height / 2.0,
+                (width - border) / 2.0,
+                (height - border) / 2.0,
+            );
             content.push_str("S\n");
         }
         _ => {}
@@ -1053,19 +1340,39 @@ fn ellipse_path(content: &mut String, cx: f32, cy: f32, rx: f32, ry: f32) {
     content.push_str(&format!("{:.3} {:.3} m\n", cx, cy + ry));
     content.push_str(&format!(
         "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c\n",
-        cx + dx, cy + ry, cx + rx, cy + dy, cx + rx, cy
+        cx + dx,
+        cy + ry,
+        cx + rx,
+        cy + dy,
+        cx + rx,
+        cy
     ));
     content.push_str(&format!(
         "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c\n",
-        cx + rx, cy - dy, cx + dx, cy - ry, cx, cy - ry
+        cx + rx,
+        cy - dy,
+        cx + dx,
+        cy - ry,
+        cx,
+        cy - ry
     ));
     content.push_str(&format!(
         "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c\n",
-        cx - dx, cy - ry, cx - rx, cy - dy, cx - rx, cy
+        cx - dx,
+        cy - ry,
+        cx - rx,
+        cy - dy,
+        cx - rx,
+        cy
     ));
     content.push_str(&format!(
         "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c\nh\n",
-        cx - rx, cy + dy, cx - dx, cy + ry, cx, cy + ry
+        cx - rx,
+        cy + dy,
+        cx - dx,
+        cy + ry,
+        cx,
+        cy + ry
     ));
 }
 
@@ -1103,10 +1410,18 @@ fn polygon_ap(spec: &NewAnnotation, origin: (f32, f32), closed: bool) -> String 
     }
     let mut points = spec.vertices.iter();
     if let Some(first) = points.next() {
-        content.push_str(&format!("{:.3} {:.3} m\n", first[0] - origin.0, first[1] - origin.1));
+        content.push_str(&format!(
+            "{:.3} {:.3} m\n",
+            first[0] - origin.0,
+            first[1] - origin.1
+        ));
     }
     for point in points {
-        content.push_str(&format!("{:.3} {:.3} l\n", point[0] - origin.0, point[1] - origin.1));
+        content.push_str(&format!(
+            "{:.3} {:.3} l\n",
+            point[0] - origin.0,
+            point[1] - origin.1
+        ));
     }
     content.push_str(if closed { "B\nQ\n" } else { "S\nQ\n" });
     content
@@ -1124,10 +1439,18 @@ fn ink_ap(spec: &NewAnnotation, origin: (f32, f32)) -> String {
     for stroke in &spec.strokes {
         let mut points = stroke.iter();
         if let Some(first) = points.next() {
-            content.push_str(&format!("{:.3} {:.3} m\n", first[0] - origin.0, first[1] - origin.1));
+            content.push_str(&format!(
+                "{:.3} {:.3} m\n",
+                first[0] - origin.0,
+                first[1] - origin.1
+            ));
         }
         for point in points {
-            content.push_str(&format!("{:.3} {:.3} l\n", point[0] - origin.0, point[1] - origin.1));
+            content.push_str(&format!(
+                "{:.3} {:.3} l\n",
+                point[0] - origin.0,
+                point[1] - origin.1
+            ));
         }
         content.push_str("S\n");
     }
@@ -1174,7 +1497,11 @@ mod tests {
         let dict = document.get_dictionary(id).unwrap();
         let ap = dict.get(b"AP").unwrap().as_dict().unwrap();
         let appearance = ap.get(b"N").unwrap().as_reference().unwrap();
-        let stream = document.get_object(appearance).unwrap().as_stream().unwrap();
+        let stream = document
+            .get_object(appearance)
+            .unwrap()
+            .as_stream()
+            .unwrap();
         String::from_utf8_lossy(&stream.content).into_owned()
     }
 
@@ -1228,13 +1555,21 @@ mod tests {
         )
         .unwrap();
         let after = document.get_dictionary(created.annotation).unwrap();
-        assert_eq!(after.get(b"Contents").unwrap(), before.get(b"Contents").unwrap());
+        assert_eq!(
+            after.get(b"Contents").unwrap(),
+            before.get(b"Contents").unwrap()
+        );
         assert_eq!(after.get(b"T").unwrap(), before.get(b"T").unwrap());
         assert_eq!(after.get(b"Rect").unwrap(), before.get(b"Rect").unwrap());
-        assert_eq!(after.get(b"Subtype").unwrap(), before.get(b"Subtype").unwrap());
+        assert_eq!(
+            after.get(b"Subtype").unwrap(),
+            before.get(b"Subtype").unwrap()
+        );
         assert_ne!(after.get(b"C").unwrap(), before.get(b"C").unwrap());
         assert_eq!(
-            after.get(b"C").unwrap().as_array().unwrap()[1].as_float().unwrap(),
+            after.get(b"C").unwrap().as_array().unwrap()[1]
+                .as_float()
+                .unwrap(),
             1.0
         );
     }
@@ -1275,9 +1610,7 @@ mod tests {
             );
             assert!(dict.has(b"Rect"));
             match subtype {
-                AnnotSubtype::Underline
-                | AnnotSubtype::StrikeOut
-                | AnnotSubtype::Squiggly => {
+                AnnotSubtype::Underline | AnnotSubtype::StrikeOut | AnnotSubtype::Squiggly => {
                     assert!(dict.has(b"QuadPoints"), "{subtype:?}");
                 }
                 AnnotSubtype::Line => assert!(dict.has(b"L"), "{subtype:?}"),
@@ -1290,8 +1623,12 @@ mod tests {
             let content = ap_content(&document, created.annotation);
             assert!(!content.is_empty(), "{subtype:?} AP is empty");
             match subtype {
-                AnnotSubtype::Underline => assert_eq!(content.matches(" re\n").count(), 2, "{content}"),
-                AnnotSubtype::StrikeOut => assert_eq!(content.matches(" re\n").count(), 1, "{content}"),
+                AnnotSubtype::Underline => {
+                    assert_eq!(content.matches(" re\n").count(), 2, "{content}")
+                }
+                AnnotSubtype::StrikeOut => {
+                    assert_eq!(content.matches(" re\n").count(), 1, "{content}")
+                }
                 AnnotSubtype::Squiggly => assert!(content.contains(" l\n"), "{content}"),
                 AnnotSubtype::Square => assert!(content.contains(" re S"), "{content}"),
                 AnnotSubtype::Circle => assert!(content.contains(" c\n"), "{content}"),
@@ -1328,7 +1665,10 @@ mod tests {
         )
         .unwrap();
         let after = document.get_dictionary(created.annotation).unwrap();
-        assert_eq!(after.get(b"Subtype").unwrap(), before.get(b"Subtype").unwrap());
+        assert_eq!(
+            after.get(b"Subtype").unwrap(),
+            before.get(b"Subtype").unwrap()
+        );
         assert_eq!(after.get(b"BS").unwrap(), before.get(b"BS").unwrap());
         assert_eq!(after.get(b"C").unwrap(), before.get(b"C").unwrap());
         assert_ne!(after.get(b"Rect").unwrap(), before.get(b"Rect").unwrap());
@@ -1456,5 +1796,220 @@ mod tests {
         assert!(content.contains("3.000 w"), "{content}");
         assert!(content.contains("10.000 10.000 m"), "{content}");
         assert!(content.contains("90.000 40.000 l"), "{content}");
+    }
+    #[test]
+    fn ink_strokes_edit_updates_ink_list_rect_and_appearance() {
+        let mut document = sample_pdf().document().unwrap();
+        let created = create_annotation(
+            &mut document,
+            &NewAnnotation {
+                subtype: AnnotSubtype::Ink,
+                rect: [50.0, 50.0, 150.0, 100.0],
+                strokes: vec![vec![[60.0, 60.0], [140.0, 90.0]]],
+                colour: [0.0, 0.0, 0.0],
+                border_width: 2.0,
+                ..NewAnnotation::default()
+            },
+        )
+        .unwrap();
+        update_annotation(
+            &mut document,
+            created.annotation,
+            AnnotEdit {
+                strokes: Some(vec![
+                    vec![[20.0, 30.0], [80.0, 40.0]],
+                    vec![[90.0, 10.0], [120.0, 60.0]],
+                ]),
+                colour: Some([1.0, 0.0, 0.0]),
+                opacity: Some(0.5),
+                border_width: Some(2.0),
+                regenerate_appearance: true,
+                ..AnnotEdit::default()
+            },
+        )
+        .unwrap();
+        let model = read_annotation(&document, 1, created.annotation).unwrap();
+        assert_eq!(
+            model.strokes,
+            vec![
+                vec![[20.0, 30.0], [80.0, 40.0]],
+                vec![[90.0, 10.0], [120.0, 60.0]]
+            ]
+        );
+        assert_eq!(model.rect, [20.0, 10.0, 120.0, 60.0]);
+        assert_eq!(model.colour, Some([1.0, 0.0, 0.0]));
+        assert_eq!(model.opacity, Some(0.5));
+        let content = ap_content(&document, created.annotation);
+        assert!(content.contains("1.000 0.000 0.000 RG"), "{content}");
+        assert!(content.contains("2.000 w"), "{content}");
+        assert!(content.contains("0.000 20.000 m"), "{content}");
+        assert!(content.contains("70.000 0.000 m"), "{content}");
+
+        // A rectangle-only edit keeps the stored strokes and moves the origin.
+        update_annotation(
+            &mut document,
+            created.annotation,
+            AnnotEdit {
+                rect: Some([0.0, 0.0, 200.0, 100.0]),
+                regenerate_appearance: true,
+                ..AnnotEdit::default()
+            },
+        )
+        .unwrap();
+        let model = read_annotation(&document, 1, created.annotation).unwrap();
+        assert_eq!(model.rect, [0.0, 0.0, 200.0, 100.0]);
+        assert_eq!(model.strokes.len(), 2);
+        let content = ap_content(&document, created.annotation);
+        assert!(content.contains("20.000 30.000 m"), "{content}");
+    }
+
+    #[test]
+    fn caret_edit_rebuilds_the_appearance_from_the_model() {
+        let mut document = sample_pdf().document().unwrap();
+        let created = create_annotation(
+            &mut document,
+            &NewAnnotation {
+                subtype: AnnotSubtype::Caret,
+                rect: [10.0, 10.0, 22.0, 34.0],
+                colour: [0.0, 0.0, 1.0],
+                opacity: 1.0,
+                border_width: 1.0,
+                ..NewAnnotation::default()
+            },
+        )
+        .unwrap();
+        update_annotation(
+            &mut document,
+            created.annotation,
+            AnnotEdit {
+                colour: Some([1.0, 0.0, 0.0]),
+                opacity: Some(0.5),
+                border_width: Some(3.0),
+                contents: Some("caret edit".to_string()),
+                rect: Some([20.0, 40.0, 32.0, 70.0]),
+                regenerate_appearance: true,
+                ..AnnotEdit::default()
+            },
+        )
+        .unwrap();
+        let model = read_annotation(&document, 1, created.annotation).unwrap();
+        assert_eq!(model.rect, [20.0, 40.0, 32.0, 70.0]);
+        assert_eq!(model.colour, Some([1.0, 0.0, 0.0]));
+        assert_eq!(model.opacity, Some(0.5));
+        assert_eq!(model.border.width, 3.0);
+        assert_eq!(model.contents.as_deref(), Some("caret edit"));
+        let content = ap_content(&document, created.annotation);
+        assert!(content.contains("1.0000 0.0000 0.0000 RG"), "{content}");
+        assert!(content.contains("3.000 w"), "{content}");
+        let dict = document.get_dictionary(created.annotation).unwrap();
+        let ap = dict.get(b"AP").unwrap().as_dict().unwrap();
+        let Object::Reference(stream_id) = ap.get(b"N").unwrap() else {
+            panic!("AP /N reference");
+        };
+        let Object::Stream(stream) = document.get_object(*stream_id).unwrap() else {
+            panic!("AP /N stream");
+        };
+        let bbox = stream.dict.get(b"BBox").unwrap().as_array().unwrap();
+        assert_eq!(bbox[2].as_i64().unwrap(), 12);
+        assert_eq!(bbox[3].as_i64().unwrap(), 30);
+    }
+
+    #[test]
+    fn text_stamp_edit_rebuilds_and_keeps_its_label() {
+        let mut document = sample_pdf().document().unwrap();
+        let created = crate::annotation::create_text_stamp_annotation(
+            &mut document,
+            &crate::annotation::TextStampAnnotation {
+                rect: [72.0, 300.0, 192.0, 340.0],
+                name: "Approved".to_string(),
+                text: "APPROVED".to_string(),
+                color: [0.8, 0.1, 0.1],
+                border_width: 2.0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        update_annotation(
+            &mut document,
+            created.annotation,
+            AnnotEdit {
+                colour: Some([0.0, 1.0, 0.0]),
+                opacity: Some(0.4),
+                border_width: Some(2.5),
+                contents: Some("stamp note".to_string()),
+                rect: Some([100.0, 200.0, 260.0, 250.0]),
+                regenerate_appearance: true,
+                ..AnnotEdit::default()
+            },
+        )
+        .unwrap();
+        let content = ap_content(&document, created.annotation);
+        assert!(content.contains("(APPROVED) Tj"), "{content}");
+        assert!(content.contains("0.0000 1.0000 0.0000 RG"), "{content}");
+        assert!(content.contains("2.500 w"), "{content}");
+        assert!(content.contains("/GS gs"), "{content}");
+        assert!(content.contains("160.000 50.000"), "{content}");
+        let model = read_annotation(&document, 1, created.annotation).unwrap();
+        assert_eq!(model.contents.as_deref(), Some("stamp note"));
+        assert_eq!(model.rect, [100.0, 200.0, 260.0, 250.0]);
+        assert_eq!(model.opacity, Some(0.4));
+    }
+
+    #[test]
+    fn freetext_update_annotation_honors_styles_and_reads_da() {
+        let mut document = sample_pdf().document().unwrap();
+        let created = crate::annotation::create_free_text_annotation(
+            &mut document,
+            &FreeTextAnnotation {
+                rect: [72.0, 600.0, 300.0, 660.0],
+                text: "Hello".to_string(),
+                font_size: 10.0,
+                text_color: [0.0, 0.0, 1.0],
+                background: Some([1.0, 0.0, 0.0]),
+                border: Some([0.0, 1.0, 0.0]),
+                border_width: 2.0,
+                border_style: None,
+                opacity: 0.5,
+                align: 1,
+                ..FreeTextAnnotation::default()
+            },
+        )
+        .unwrap();
+        let before = read_annotation(&document, 1, created.annotation).unwrap();
+        assert_eq!(before.text_color, Some([0.0, 0.0, 1.0]));
+        assert_eq!(before.font_size, Some(10.0));
+        assert_eq!(before.align, Some(1));
+        assert_eq!(before.border_colour, Some([0.0, 1.0, 0.0]));
+        update_annotation(
+            &mut document,
+            created.annotation,
+            AnnotEdit {
+                colour: Some([1.0, 1.0, 0.0]),
+                opacity: Some(0.25),
+                border_width: Some(3.0),
+                border_style: Some("D".to_string()),
+                contents: Some("Updated".to_string()),
+                rect: Some([80.0, 580.0, 320.0, 650.0]),
+                regenerate_appearance: true,
+                ..AnnotEdit::default()
+            },
+        )
+        .unwrap();
+        let after = read_annotation(&document, 1, created.annotation).unwrap();
+        assert_eq!(after.contents.as_deref(), Some("Updated"));
+        assert_eq!(after.rect, [80.0, 580.0, 320.0, 650.0]);
+        assert_eq!(after.colour, Some([1.0, 1.0, 0.0]));
+        assert_eq!(after.opacity, Some(0.25));
+        assert_eq!(after.border.width, 3.0);
+        assert_eq!(after.border.style.as_deref(), Some("D"));
+        assert_eq!(after.text_color, Some([0.0, 0.0, 1.0]));
+        assert_eq!(after.align, Some(1));
+        let content = ap_content(&document, created.annotation);
+        assert!(content.contains("/GS gs"), "{content}");
+        assert!(content.contains("1 1 0 rg"), "{content}");
+        assert!(content.contains("0 1 0 RG 3.00 w [3] 0 d"), "{content}");
+        assert!(content.contains("(Updated)"), "{content}");
+        assert!(content.contains("0 0 1 rg"), "{content}");
+        assert!(content.contains("10.00 Tf"), "{content}");
     }
 }

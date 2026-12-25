@@ -29,12 +29,17 @@ pub struct FreeTextAnnotation {
     pub font_size: f32,
     /// Text colour as RGB 0..1; defaults to black.
     pub text_color: [f32; 3],
-    /// Background colour (`/MK /BG`); `None` keeps the annotation transparent.
+    /// Background colour (`/C`, mirrored in `/MK /BG`); `None` keeps the
+    /// annotation transparent.
     pub background: Option<[f32; 3]>,
     /// Border colour (`/MK /BC`); `None` draws no border.
     pub border: Option<[f32; 3]>,
     /// Border width in points; only used when `border` is set.
     pub border_width: f32,
+    /// Border style (`/BS /S`: S solid, D dashed, B beveled, I inset, U underline).
+    pub border_style: Option<String>,
+    /// Constant opacity (`/CA`) in 0..=1.
+    pub opacity: f32,
     /// `/Q` text alignment: 0 left, 1 centre, 2 right.
     pub align: u8,
 }
@@ -50,6 +55,8 @@ impl Default for FreeTextAnnotation {
             background: None,
             border: None,
             border_width: 1.0,
+            border_style: None,
+            opacity: 1.0,
             align: 0,
         }
     }
@@ -90,7 +97,7 @@ pub fn create_free_text_annotation(
     let width = spec.rect[2] - spec.rect[0];
     let height = spec.rect[3] - spec.rect[1];
     let appearance_id = document.add_object(Stream::new(
-        appearance_dictionary(width, height, appearance_resources(font_id)),
+        appearance_dictionary(width, height, appearance_resources(font_id, spec.opacity)),
         generate_free_text_appearance(spec),
     ));
 
@@ -99,9 +106,11 @@ pub fn create_free_text_annotation(
         "Subtype" => Object::Name(b"FreeText".to_vec().into()),
         "Rect" => spec.rect.iter().map(|v| (*v as f64).into()).collect::<Vec<Object>>(),
         "F" => Object::Integer(4), // Print: the annotation paints on screen and paper.
+        "CA" => Object::Real(spec.opacity.clamp(0.0, 1.0)),
+        "Q" => Object::Integer(i64::from(spec.align.min(2))),
         "DA" => Object::String(
             format!(
-                "/Helv {} {} {} {} rg",
+                "/Helv {} Tf {} {} {} rg",
                 spec.font_size,
                 spec.text_color[0],
                 spec.text_color[1],
@@ -116,7 +125,22 @@ pub fn create_free_text_annotation(
         "P" => Object::Reference(page_id),
     };
     if let Some(background) = spec.background {
-        annot.set("MK", mark_dictionary(&annot, background, spec.border));
+        annot.set("C", colour_objects(&background));
+    }
+    if spec.background.is_some() || spec.border.is_some() {
+        annot.set("MK", mark_dictionary(spec.background, spec.border));
+    }
+    if spec.border.is_some() || spec.border_style.is_some() {
+        let mut bs = dictionary! {
+            "W" => Object::Real(spec.border_width.max(0.0)),
+        };
+        if let Some(style) = &spec.border_style {
+            bs.set("S", Object::Name(style.as_bytes().to_vec().into()));
+            if style == "D" {
+                bs.set("D", Object::Array(vec![Object::Integer(3)]));
+            }
+        }
+        annot.set("BS", Object::Dictionary(bs));
     }
     if !spec.text.is_empty() {
         annot.set("Contents", pdf_text_string(&spec.text));
@@ -133,12 +157,14 @@ pub fn create_free_text_annotation(
 
 /// `/MK` needs both colours at once; keep any existing dictionary when the
 /// annotation already carries one.
-fn mark_dictionary(_annot: &Dictionary, background: [f32; 3], border: Option<[f32; 3]>) -> Object {
+fn mark_dictionary(background: Option<[f32; 3]>, border: Option<[f32; 3]>) -> Object {
     let mut mk = Dictionary::default();
-    mk.set(
-        "BG",
-        Object::Array(background.iter().map(|v| (*v as f64).into()).collect()),
-    );
+    if let Some(background) = background {
+        mk.set(
+            "BG",
+            Object::Array(background.iter().map(|v| (*v as f64).into()).collect()),
+        );
+    }
     if let Some(border) = border {
         mk.set(
             "BC",
@@ -148,18 +174,76 @@ fn mark_dictionary(_annot: &Dictionary, background: [f32; 3], border: Option<[f3
     Object::Dictionary(mk)
 }
 
-fn appearance_resources(font_id: ObjectId) -> Dictionary {
-    dictionary! {
+fn appearance_resources(font_id: ObjectId, opacity: f32) -> Dictionary {
+    appearance_resources_named("Helv", font_id, opacity)
+}
+
+fn appearance_resources_named(name: &str, font_id: ObjectId, opacity: f32) -> Dictionary {
+    let mut resources = dictionary! {
         "Font" => dictionary! {
-            "Helv" => Object::Reference(font_id),
+            name => Object::Reference(font_id),
         },
+    };
+    if opacity < 1.0 {
+        let gs = stroke_appearance_resources(opacity.clamp(0.0, 1.0));
+        if let Ok(ext) = gs.get(b"ExtGState") {
+            resources.set("ExtGState", ext.clone());
+        }
     }
+    resources
+}
+
+/// Builds the resources and content of a generated FreeText appearance.
+pub(crate) fn free_text_appearance_parts(
+    document: &mut Document,
+    spec: &FreeTextAnnotation,
+) -> (Dictionary, Vec<u8>) {
+    let font_id = document.add_object(dictionary! {
+        "Type" => Object::Name(b"Font".to_vec().into()),
+        "Subtype" => Object::Name(b"Type1".to_vec().into()),
+        "BaseFont" => Object::Name(b"Helvetica".to_vec().into()),
+        "Encoding" => Object::Name(b"WinAnsiEncoding".to_vec().into()),
+    });
+    (
+        appearance_resources(font_id, spec.opacity),
+        generate_free_text_appearance(spec),
+    )
+}
+
+/// Builds the resources and content of a generated caret appearance.
+pub(crate) fn caret_appearance_parts(
+    width: f32,
+    height: f32,
+    color: [f32; 3],
+    opacity: f32,
+    border_width: f32,
+) -> (Dictionary, Vec<u8>) {
+    (
+        stroke_appearance_resources(opacity.clamp(0.0, 1.0)),
+        caret_appearance_content(width, height, color, border_width),
+    )
+}
+
+/// Builds the resources and content of a generated text-stamp appearance.
+pub(crate) fn text_stamp_appearance_parts(
+    document: &mut Document,
+    width: f32,
+    height: f32,
+    text: &str,
+    color: [f32; 3],
+    border_width: f32,
+    opacity: f32,
+) -> (Dictionary, Vec<u8>) {
+    let (mut resources, content) =
+        text_stamp_appearance(width, height, text, color, border_width, opacity);
+    add_text_stamp_font(document, &mut resources);
+    (resources, content)
 }
 
 /// The form-XObject dictionary of an appearance stream: the `/BBox` spans the
 /// annotation rectangle so viewers and Torcular's own annotation pass place
 /// the content correctly.
-fn appearance_dictionary(width: f32, height: f32, resources: Dictionary) -> Dictionary {
+pub(crate) fn appearance_dictionary(width: f32, height: f32, resources: Dictionary) -> Dictionary {
     dictionary! {
         "Type" => Object::Name(b"XObject".to_vec().into()),
         "Subtype" => Object::Name(b"Form".to_vec().into()),
@@ -180,7 +264,8 @@ pub fn generate_free_text_appearance(spec: &FreeTextAnnotation) -> Vec<u8> {
     let height = spec.rect[3] - spec.rect[1];
     // The form space is the /BBox space: run_annotations maps it onto the
     // /Rect, so the content draws directly in BBox units — no extra cm.
-    let mut content = appearance_background(spec, width, height);
+    let mut content = appearance_prefix(spec);
+    content.push_str(&appearance_background(spec, width, height));
     content.push_str(&format!(
         "BT\n/Helv {:.2} Tf {} {} {} rg\n{:.2} TL\n",
         spec.font_size,
@@ -337,7 +422,8 @@ fn generate_free_text_appearance_with_face(
             .sum()
     };
 
-    let mut content = appearance_background(spec, width, height);
+    let mut content = appearance_prefix(spec);
+    content.push_str(&appearance_background(spec, width, height));
     content.push_str(&format!(
         "BT\n/{resource} {:.2} Tf {} {} {} rg\n{:.2} TL\n",
         spec.font_size,
@@ -370,13 +456,20 @@ fn generate_free_text_appearance_with_face(
             })?;
             hex.push_str(&format!("{subset_gid:04X}"));
         }
-        content.push_str(&format!(
-            "1 0 0 1 {x:.2} {baseline_y:.2} Tm <{hex}> Tj\n"
-        ));
+        content.push_str(&format!("1 0 0 1 {x:.2} {baseline_y:.2} Tm <{hex}> Tj\n"));
         baseline_y -= line_height;
     }
     content.push_str("ET\n");
     Ok(content.into_bytes())
+}
+
+/// Constant opacity prefix drawn before the background and text.
+fn appearance_prefix(spec: &FreeTextAnnotation) -> String {
+    if spec.opacity < 1.0 {
+        "/GS gs\n".to_string()
+    } else {
+        String::new()
+    }
 }
 
 /// Background and border of an appearance stream, shared by both text paths.
@@ -391,16 +484,25 @@ fn appearance_background(spec: &FreeTextAnnotation, width: f32, height: f32) -> 
     }
     if let Some(border) = spec.border {
         let line = spec.border_width.max(0.0);
-        let half = line / 2.0;
-        content.push_str(&format!(
-            "{} {} {} RG {line:.2} w {half:.2} {half:.2} {:.2} {:.2} re S
+        if line > 0.0 {
+            let half = line / 2.0;
+            content.push_str(&format!(
+                "{} {} {} RG {line:.2} w ",
+                border[0], border[1], border[2]
+            ));
+            if let Some(style) = spec.border_style.as_deref() {
+                match style {
+                    "D" => content.push_str("[3] 0 d "),
+                    _ => {}
+                }
+            }
+            content.push_str(&format!(
+                "{half:.2} {half:.2} {:.2} {:.2} re S
 ",
-            border[0],
-            border[1],
-            border[2],
-            (width - line).max(0.0),
-            (height - line).max(0.0)
-        ));
+                (width - line).max(0.0),
+                (height - line).max(0.0)
+            ));
+        }
     }
     content
 }
@@ -476,6 +578,8 @@ pub struct TextStampAnnotation {
     pub text: String,
     pub color: [f32; 3],
     pub border_width: f32,
+    /// Constant opacity (`/CA`) in 0..=1.
+    pub opacity: f32,
     pub contents: Option<String>,
 }
 
@@ -488,6 +592,7 @@ impl Default for TextStampAnnotation {
             text: "DRAFT".to_string(),
             color: [0.8, 0.1, 0.1],
             border_width: 2.0,
+            opacity: 1.0,
             contents: None,
         }
     }
@@ -507,6 +612,65 @@ fn escape_show_text(text: &str) -> String {
     escaped
 }
 
+/// Key carrying the generated text-stamp label so a later edit can rebuild
+/// the appearance.  Standard `/Name` is the stamp name (Draft, Approved);
+/// arbitrary raw stamp appearances keep their artwork and never get this key.
+pub(crate) const TEXT_STAMP_TEXT_KEY: &str = "TorcularStampText";
+
+fn text_stamp_appearance(
+    width: f32,
+    height: f32,
+    text: &str,
+    color: [f32; 3],
+    border_width: f32,
+    opacity: f32,
+) -> (Dictionary, Vec<u8>) {
+    let count = text.chars().count().max(1) as f32;
+    let size = (height * 0.42)
+        .min((width - 12.0).max(8.0) / (count * 0.62))
+        .clamp(6.0, 96.0);
+    let text_width = size * 0.62 * count;
+    let text_x = ((width - text_width) / 2.0).max(4.0);
+    let text_y = ((height - size) / 2.0 + size * 0.22).max(2.0);
+    let border = border_width.max(0.5);
+    let mut content = String::new();
+    if opacity < 1.0 {
+        content.push_str("/GS gs\n");
+    }
+    content.push_str(&format!(
+        "q 1 1 1 rg 0 0 {width:.3} {height:.3} re f Q\n{r:.4} {g:.4} {b:.4} RG\n{border:.3} w\n{inset:.3} {inset:.3} {inner_w:.3} {inner_h:.3} re S\n{r:.4} {g:.4} {b:.4} rg\nBT /F1 {size:.2} Tf {text_x:.3} {text_y:.3} Td ({text}) Tj ET\n",
+        r = color[0],
+        g = color[1],
+        b = color[2],
+        border = border,
+        inset = border / 2.0,
+        inner_w = (width - border).max(1.0),
+        inner_h = (height - border).max(1.0),
+        text = escape_show_text(text),
+    ));
+    content.push_str("Q\n");
+    let mut resources = Dictionary::new();
+    resources.set("Font", Object::Dictionary(Dictionary::new()));
+    if opacity < 1.0 {
+        let gs = stroke_appearance_resources(opacity.clamp(0.0, 1.0));
+        if let Ok(ext) = gs.get(b"ExtGState") {
+            resources.set("ExtGState", ext.clone());
+        }
+    }
+    (resources, content.into_bytes())
+}
+
+fn add_text_stamp_font(document: &mut Document, resources: &mut Dictionary) {
+    let font_id = document.add_object(dictionary! {
+        "Type" => Object::Name(b"Font".to_vec().into()),
+        "Subtype" => Object::Name(b"Type1".to_vec().into()),
+        "BaseFont" => Object::Name(b"Helvetica".to_vec().into()),
+    });
+    let mut fonts = Dictionary::new();
+    fonts.set("F1", Object::Reference(font_id));
+    resources.set("Font", Object::Dictionary(fonts));
+}
+
 /// Creates a /Stamp annotation whose appearance is a bordered label with the
 /// given text, using /Helvetica as /F1.
 pub fn create_text_stamp_annotation(
@@ -522,42 +686,24 @@ pub fn create_text_stamp_annotation(
     if spec.text.is_empty() || !spec.text.is_ascii() {
         return Err("text stamp needs printable ASCII text".to_string());
     }
+    if !spec.opacity.is_finite() {
+        return Err("stamp opacity must be finite".to_string());
+    }
     let page_id = page_object_id(document, spec.page)?;
     let width = spec.rect[2] - spec.rect[0];
     let height = spec.rect[3] - spec.rect[1];
-    let count = spec.text.chars().count() as f32;
-    let size = (height * 0.42)
-        .min((width - 12.0).max(8.0) / (count * 0.62))
-        .clamp(6.0, 96.0);
-    let text_width = size * 0.62 * count;
-    let text_x = ((width - text_width) / 2.0).max(4.0);
-    let text_y = ((height - size) / 2.0 + size * 0.22).max(2.0);
-    let border = spec.border_width.max(0.5);
-    let font_id = document.add_object(dictionary! {
-        "Type" => Object::Name(b"Font".to_vec().into()),
-        "Subtype" => Object::Name(b"Type1".to_vec().into()),
-        "BaseFont" => Object::Name(b"Helvetica".to_vec().into()),
-    });
-    let resources = dictionary! {
-        "Font" => Object::Dictionary(dictionary! {
-            "F1" => Object::Reference(font_id),
-        }),
-    };
-    let mut content = format!(
-        "q 1 1 1 rg 0 0 {width:.3} {height:.3} re f Q\n{r:.4} {g:.4} {b:.4} RG\n{border:.3} w\n{inset:.3} {inset:.3} {inner_w:.3} {inner_h:.3} re S\n{r:.4} {g:.4} {b:.4} rg\nBT /F1 {size:.2} Tf {text_x:.3} {text_y:.3} Td ({text}) Tj ET\n",
-        r = spec.color[0],
-        g = spec.color[1],
-        b = spec.color[2],
-        border = border,
-        inset = border / 2.0,
-        inner_w = (width - border).max(1.0),
-        inner_h = (height - border).max(1.0),
-        text = escape_show_text(&spec.text),
+    let (mut resources, content) = text_stamp_appearance(
+        width,
+        height,
+        &spec.text,
+        spec.color,
+        spec.border_width,
+        spec.opacity.clamp(0.0, 1.0),
     );
-    content.push_str("Q\n");
+    add_text_stamp_font(document, &mut resources);
     let appearance_id = document.add_object(Stream::new(
         appearance_dictionary(width, height, resources),
-        content.into_bytes(),
+        content,
     ));
     let mut annot = dictionary! {
         "Type" => Object::Name(b"Annot".to_vec().into()),
@@ -565,6 +711,13 @@ pub fn create_text_stamp_annotation(
         "Rect" => rect_objects(&spec.rect),
         "Name" => Object::Name(spec.name.as_bytes().to_vec().into()),
         "F" => Object::Integer(4),
+        "C" => Object::Array(colour_objects(&spec.color)),
+        "CA" => Object::Real(spec.opacity.clamp(0.0, 1.0)),
+        "BS" => Object::Dictionary(dictionary! {
+            "W" => Object::Real(spec.border_width.max(0.0)),
+            "S" => Object::Name(b"S".to_vec().into()),
+        }),
+        TEXT_STAMP_TEXT_KEY => pdf_text_string(&spec.text),
         "AP" => Object::Dictionary(dictionary! { "N" => Object::Reference(appearance_id) }),
     };
     if let Some(contents) = &spec.contents {
@@ -639,8 +792,10 @@ pub fn create_ink_annotation(
                 point[1] - origin_y
             ));
         }
-        content.push_str("S
-");
+        content.push_str(
+            "S
+",
+        );
     }
     let width = spec.rect[2] - spec.rect[0];
     let height = spec.rect[3] - spec.rect[1];
@@ -810,30 +965,33 @@ pub fn create_highlight_annotation(
     })
 }
 
-/// Creates a /Caret annotation with pdfium's two-bezier caret appearance.
-pub fn create_caret_annotation(
-    document: &mut Document,
-    spec: &CaretAnnotation,
-) -> Result<CreatedAnnotation, String> {
-    if spec.rect[0] >= spec.rect[2] || spec.rect[1] >= spec.rect[3] {
-        return Err(format!("invalid /Rect {:?}", spec.rect));
-    }
-    let page_id = page_object_id(document, spec.page)?;
-    let width = spec.rect[2] - spec.rect[0];
-    let height = spec.rect[3] - spec.rect[1];
+/// Builds the two-bezier caret appearance content in `/BBox` space.
+pub(crate) fn caret_appearance_content(
+    width: f32,
+    height: f32,
+    color: [f32; 3],
+    border_width: f32,
+) -> Vec<u8> {
     let (left, bottom, right, top) = (0.0f32, 0.0f32, width, height);
     let mid = (left + right) / 2.0;
     let mut content = String::from("/GS gs ");
     content.push_str(&format!(
         "{:.4} {:.4} {:.4} RG
 {:.4} {:.4} {:.4} rg
-0.5 w
+{:.3} w
 ",
-        spec.color[0], spec.color[1], spec.color[2],
-        spec.color[0], spec.color[1], spec.color[2]
+        color[0],
+        color[1],
+        color[2],
+        color[0],
+        color[1],
+        color[2],
+        border_width.max(0.0),
     ));
-    content.push_str(&format!("{left:.3} {bottom:.3} m
-"));
+    content.push_str(&format!(
+        "{left:.3} {bottom:.3} m
+"
+    ));
     content.push_str(&format!(
         "{:.3} {:.3} {:.3} {:.3} {:.3} {:.3} c
 ",
@@ -855,9 +1013,23 @@ B*
         right,
         bottom
     ));
+    content.into_bytes()
+}
+
+/// Creates a /Caret annotation with pdfium's two-bezier caret appearance.
+pub fn create_caret_annotation(
+    document: &mut Document,
+    spec: &CaretAnnotation,
+) -> Result<CreatedAnnotation, String> {
+    if spec.rect[0] >= spec.rect[2] || spec.rect[1] >= spec.rect[3] {
+        return Err(format!("invalid /Rect {:?}", spec.rect));
+    }
+    let page_id = page_object_id(document, spec.page)?;
+    let width = spec.rect[2] - spec.rect[0];
+    let height = spec.rect[3] - spec.rect[1];
     let appearance_id = document.add_object(Stream::new(
         appearance_dictionary(width, height, stroke_appearance_resources(spec.opacity)),
-        content.into_bytes(),
+        caret_appearance_content(width, height, spec.color, 0.5),
     ));
     let mut annot = dictionary! {
         "Type" => Object::Name(b"Annot".to_vec().into()),
@@ -865,11 +1037,14 @@ B*
         "Rect" => rect_objects(&spec.rect),
         "C" => colour_objects(&spec.color),
         "CA" => Object::Real(spec.opacity),
+        "BS" => Object::Dictionary(dictionary! {
+            "W" => Object::Real(0.5),
+        }),
         "F" => Object::Integer(4),
         "AP" => Object::Dictionary(dictionary! { "N" => Object::Reference(appearance_id) }),
     };
     if let Some(contents) = &spec.contents {
-        annot.set("Contents", Object::string_literal(contents.clone()));
+        annot.set("Contents", pdf_text_string(contents));
     }
     annot.set("P", Object::Reference(page_id));
     let annotation = document.add_object(Object::Dictionary(annot));
@@ -878,6 +1053,323 @@ B*
         annotation,
         appearance: appearance_id,
         page: page_id,
+    })
+}
+
+/// Rewrites an existing `/Caret` annotation's geometry/style and rebuilds its
+/// `/AP /N` appearance.  Omitted fields keep the current values.
+pub fn update_caret_annotation(
+    document: &mut Document,
+    annot_id: ObjectId,
+    rect: Option<[f32; 4]>,
+    color: Option<[f32; 3]>,
+    opacity: Option<f32>,
+    border_width: Option<f32>,
+    contents: Option<&str>,
+) -> Result<(), String> {
+    let dict = document
+        .get_dictionary(annot_id)
+        .map_err(|error| format!("annotation {annot_id:?}: {error}"))?
+        .clone();
+    let subtype = dict
+        .get_deref(b"Subtype", document)
+        .ok()
+        .and_then(|value| value.as_name().ok())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .unwrap_or_default();
+    if subtype != "Caret" {
+        return Err(format!("annotation {annot_id:?} is {subtype}, not Caret"));
+    }
+    let existing_rect = annotation_rect(document, annot_id)
+        .ok_or_else(|| format!("Caret annotation {annot_id:?} has no usable /Rect"))?;
+    let rect = rect.unwrap_or(existing_rect);
+    if rect[0] >= rect[2] || rect[1] >= rect[3] || !rect.iter().all(|value| value.is_finite()) {
+        return Err(format!("invalid Caret /Rect {rect:?}"));
+    }
+    let existing_color = annotation_colour(document, &dict, b"C").unwrap_or([0.0, 0.0, 0.0]);
+    let color = color.map(clamp_rgb).unwrap_or(existing_color);
+    let existing_opacity = dict
+        .get_deref(b"CA", document)
+        .ok()
+        .and_then(|value| value.as_float().ok())
+        .map(|value| value.clamp(0.0, 1.0))
+        .unwrap_or(1.0);
+    let opacity = opacity
+        .map(|value| {
+            if value.is_finite() {
+                Ok(value.clamp(0.0, 1.0))
+            } else {
+                Err("caret opacity must be finite".to_string())
+            }
+        })
+        .transpose()?
+        .unwrap_or(existing_opacity);
+    let existing_width = dict
+        .get_deref(b"BS", document)
+        .ok()
+        .and_then(|value| value.as_dict().ok())
+        .and_then(|bs| bs.get_deref(b"W", document).ok())
+        .and_then(|value| value.as_float().ok())
+        .map(|value| value.clamp(0.0, 100.0))
+        .unwrap_or(0.5);
+    let border_width = border_width
+        .map(|value| {
+            if value.is_finite() {
+                Ok(value.clamp(0.0, 100.0))
+            } else {
+                Err("caret border width must be finite".to_string())
+            }
+        })
+        .transpose()?
+        .unwrap_or(existing_width);
+    let width = rect[2] - rect[0];
+    let height = rect[3] - rect[1];
+    let appearance_id = document.add_object(Stream::new(
+        appearance_dictionary(width, height, stroke_appearance_resources(opacity)),
+        caret_appearance_content(width, height, color, border_width),
+    ));
+    let mut dict = dict;
+    dict.set("Rect", Object::Array(rect_objects(&rect)));
+    dict.set("C", Object::Array(colour_objects(&color)));
+    dict.set("CA", Object::Real(opacity));
+    let mut bs = dict
+        .get_deref(b"BS", document)
+        .ok()
+        .and_then(|value| value.as_dict().ok())
+        .cloned()
+        .unwrap_or_default();
+    bs.set("W", Object::Real(border_width));
+    dict.set("BS", Object::Dictionary(bs));
+    if let Some(contents) = contents {
+        dict.set("Contents", pdf_text_string(contents));
+    }
+    let mut appearance = dict
+        .get_deref(b"AP", document)
+        .ok()
+        .and_then(|value| value.as_dict().ok())
+        .cloned()
+        .unwrap_or_default();
+    appearance.set("N", Object::Reference(appearance_id));
+    dict.set("AP", Object::Dictionary(appearance));
+    *document
+        .get_dictionary_mut(annot_id)
+        .map_err(|error| format!("annotation {annot_id:?}: {error}"))? = dict;
+    Ok(())
+}
+
+/// Result of a stamp edit: `appearance_regenerated` is true only for a
+/// generated text stamp; arbitrary raw stamp artwork is preserved untouched.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StampUpdateOutcome {
+    pub appearance_regenerated: bool,
+    pub text_stamp: bool,
+}
+
+fn stamp_label(document: &Document, dict: &Dictionary) -> Option<String> {
+    if let Some(label) = dict
+        .get_deref(TEXT_STAMP_TEXT_KEY.as_bytes(), document)
+        .ok()
+        .and_then(|value| value.as_str().ok())
+        .map(decode_pdf_string)
+        .filter(|label| !label.is_empty() && label.is_ascii())
+    {
+        return Some(label);
+    }
+    // Backwards compatibility for text stamps written before the marker key:
+    // only recognise our generated bordered-label appearance, never arbitrary
+    // stamp artwork.
+    let appearance_id = dict
+        .get_deref(b"AP", document)
+        .ok()
+        .and_then(|value| value.as_dict().ok())
+        .and_then(|ap| ap.get_deref(b"N", document).ok())
+        .and_then(|value| value.as_reference().ok())?;
+    let stream = match document.get_object(appearance_id).ok()? {
+        Object::Stream(stream) => stream,
+        _ => return None,
+    };
+    let content = stream
+        .decompressed_content()
+        .ok()
+        .or_else(|| stream.get_plain_content().ok())?;
+    let text = String::from_utf8_lossy(&content);
+    if !text.contains("q 1 1 1 rg") || !text.contains("BT /F1 ") || !text.contains(" Tj ET") {
+        return None;
+    }
+    let start = text.find("BT /F1 ")?;
+    let open = text[start..].find('(')? + start;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    let mut end = None;
+    for (offset, ch) in text[open..].char_indices() {
+        match ch {
+            '\\' if !escaped => escaped = true,
+            '(' if !escaped => depth += 1,
+            ')' if !escaped => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    end = Some(open + offset);
+                    break;
+                }
+            }
+            _ => escaped = false,
+        }
+    }
+    let end = end?;
+    let raw = &text[open + 1..end];
+    let mut label = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                label.push(next);
+            }
+        } else {
+            label.push(ch);
+        }
+    }
+    (!label.is_empty() && label.is_ascii()).then_some(label)
+}
+
+pub(crate) fn refresh_stamp_appearance(
+    document: &mut Document,
+    dict: &mut Dictionary,
+) -> Result<bool, String> {
+    let Some(label) = stamp_label(document, dict) else {
+        return Ok(false);
+    };
+    let rect = annotation_rect_from_dict(document, dict)
+        .ok_or_else(|| "Stamp annotation has no usable /Rect".to_string())?;
+    if rect[0] >= rect[2] || rect[1] >= rect[3] {
+        return Err(format!("invalid Stamp /Rect {rect:?}"));
+    }
+    let width = rect[2] - rect[0];
+    let height = rect[3] - rect[1];
+    let color = annotation_colour(document, dict, b"C").unwrap_or([0.0, 0.0, 0.0]);
+    let opacity = dict
+        .get_deref(b"CA", document)
+        .ok()
+        .and_then(|value| value.as_float().ok())
+        .map(|value| value.clamp(0.0, 1.0))
+        .unwrap_or(1.0);
+    let border_width = dict
+        .get_deref(b"BS", document)
+        .ok()
+        .and_then(|value| value.as_dict().ok())
+        .and_then(|bs| bs.get_deref(b"W", document).ok())
+        .and_then(|value| value.as_float().ok())
+        .map(|value| value.clamp(0.0, 100.0))
+        .unwrap_or(2.0);
+    let (resources, content) = text_stamp_appearance_parts(
+        document,
+        width,
+        height,
+        &label,
+        color,
+        border_width,
+        opacity,
+    );
+    let appearance_id = document.add_object(Stream::new(
+        appearance_dictionary(width, height, resources),
+        content,
+    ));
+    let mut appearance = dict
+        .get_deref(b"AP", document)
+        .ok()
+        .and_then(|value| value.as_dict().ok())
+        .cloned()
+        .unwrap_or_default();
+    appearance.set("N", Object::Reference(appearance_id));
+    dict.set("AP", Object::Dictionary(appearance));
+    Ok(true)
+}
+
+fn annotation_rect_from_dict(document: &Document, dict: &Dictionary) -> Option<[f32; 4]> {
+    let array = dict.get_deref(b"Rect", document).ok()?.as_array().ok()?;
+    let values = array
+        .iter()
+        .filter_map(|value| {
+            document
+                .dereference(value)
+                .ok()
+                .and_then(|(_, value)| value.as_float().ok())
+        })
+        .collect::<Vec<_>>();
+    (values.len() >= 4).then(|| {
+        [
+            values[0].min(values[2]),
+            values[1].min(values[3]),
+            values[0].max(values[2]),
+            values[1].max(values[3]),
+        ]
+    })
+}
+
+/// Rewrites a `/Stamp` annotation's rectangle, contents and style.  A generated
+/// text stamp rebuilds `/AP /N`; a raw stamp preserves its supplied artwork
+/// and only updates the annotation dictionary keys.
+pub fn update_stamp_annotation(
+    document: &mut Document,
+    annot_id: ObjectId,
+    rect: Option<[f32; 4]>,
+    color: Option<[f32; 3]>,
+    opacity: Option<f32>,
+    border_width: Option<f32>,
+    contents: Option<&str>,
+) -> Result<StampUpdateOutcome, String> {
+    let dict = document
+        .get_dictionary(annot_id)
+        .map_err(|error| format!("annotation {annot_id:?}: {error}"))?
+        .clone();
+    let subtype = dict
+        .get_deref(b"Subtype", document)
+        .ok()
+        .and_then(|value| value.as_name().ok())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .unwrap_or_default();
+    if subtype != "Stamp" {
+        return Err(format!("annotation {annot_id:?} is {subtype}, not Stamp"));
+    }
+    let mut dict = dict;
+    if let Some(rect) = rect {
+        if rect[0] >= rect[2] || rect[1] >= rect[3] || !rect.iter().all(|value| value.is_finite()) {
+            return Err(format!("invalid Stamp /Rect {rect:?}"));
+        }
+        dict.set("Rect", Object::Array(rect_objects(&rect)));
+    }
+    if let Some(color) = color {
+        let color = clamp_rgb(color);
+        dict.set("C", Object::Array(colour_objects(&color)));
+    }
+    if let Some(opacity) = opacity {
+        if !opacity.is_finite() {
+            return Err("stamp opacity must be finite".to_string());
+        }
+        dict.set("CA", Object::Real(opacity.clamp(0.0, 1.0)));
+    }
+    if let Some(width) = border_width {
+        if !width.is_finite() {
+            return Err("stamp border width must be finite".to_string());
+        }
+        let mut bs = dict
+            .get_deref(b"BS", document)
+            .ok()
+            .and_then(|value| value.as_dict().ok())
+            .cloned()
+            .unwrap_or_default();
+        bs.set("W", Object::Real(width.clamp(0.0, 100.0)));
+        dict.set("BS", Object::Dictionary(bs));
+    }
+    if let Some(contents) = contents {
+        dict.set("Contents", pdf_text_string(contents));
+    }
+    let appearance_regenerated = refresh_stamp_appearance(document, &mut dict)?;
+    *document
+        .get_dictionary_mut(annot_id)
+        .map_err(|error| format!("annotation {annot_id:?}: {error}"))? = dict;
+    Ok(StampUpdateOutcome {
+        appearance_regenerated,
+        text_stamp: appearance_regenerated,
     })
 }
 
@@ -963,7 +1455,8 @@ pub fn refresh_rich_text_appearances(document: &mut Document) -> Result<usize, S
             if runs.is_empty() {
                 continue;
             }
-            let content = torcular_content::rich_text::generate_content(&runs, width, height, align);
+            let content =
+                torcular_content::rich_text::generate_content(&runs, width, height, align);
             let resources = rich_text_resources(document);
             let appearance = document.add_object(Stream::new(
                 appearance_dictionary(width, height, resources),
@@ -1041,7 +1534,10 @@ fn da_size(da: &str) -> Option<f32> {
     if position == 0 {
         return None;
     }
-    tokens[position - 1].parse::<f32>().ok().filter(|size| *size > 0.0)
+    tokens[position - 1]
+        .parse::<f32>()
+        .ok()
+        .filter(|size| *size > 0.0)
 }
 
 fn rich_text_resources(document: &mut Document) -> Dictionary {
@@ -1135,7 +1631,8 @@ pub fn write_with_edit(
         .map_err(|error| WriteError::Parse(error.to_string()))?;
     let original = incremental.then(|| document.clone());
     edit(&mut document).map_err(WriteError::Edit)?;
-    crate::edit::EditTransaction::save_document(document, input, original).map_err(crate::WriteError::from)
+    crate::edit::EditTransaction::save_document(document, input, original)
+        .map_err(crate::WriteError::from)
 }
 
 pub fn write_with_annotations(
@@ -1158,8 +1655,7 @@ pub fn write_with_annotations(
     } else {
         crate::edit::SaveMode::Full
     };
-    let transaction =
-        crate::edit::EditTransaction::from_file_with_base(&mut document, input, base);
+    let transaction = crate::edit::EditTransaction::from_file_with_base(&mut document, input, base);
     transaction.save(mode).map_err(crate::WriteError::from)
 }
 
@@ -1506,7 +2002,9 @@ fn update_annotation_texts_impl(
             .map(|name| String::from_utf8_lossy(name).into_owned())
             .unwrap_or_default();
         if subtype == "Widget" {
-            let Ok(plan) = plan_text_widget(document, edit.annotation, &edit.text, search, font_data) else {
+            let Ok(plan) =
+                plan_text_widget(document, edit.annotation, &edit.text, search, font_data)
+            else {
                 continue;
             };
             apply_text_widget(document, plan)?;
@@ -1567,7 +2065,11 @@ fn update_annotation_texts_impl(
                     "Encoding" => Object::Name(b"WinAnsiEncoding".to_vec().into()),
                 });
                 free_text_painted = Some((
-                    appearance_dictionary(width, height, appearance_resources(font_id)),
+                    appearance_dictionary(
+                        width,
+                        height,
+                        appearance_resources(font_id, spec.opacity),
+                    ),
                     generate_free_text_appearance(&spec),
                 ));
             } else {
@@ -1582,30 +2084,21 @@ fn update_annotation_texts_impl(
                     continue;
                 }
                 current.ensure_subset(document, &texts)?;
-                let (font_id, remapper) = current
-                    .built
-                    .as_ref()
-                    .expect("the subset was just built");
+                let (font_id, remapper) =
+                    current.built.as_ref().expect("the subset was just built");
                 let content = generate_free_text_appearance_with_face(
                     &spec,
                     &current.font,
                     remapper,
                     FREE_TEXT_RESOURCE,
                 )?;
-                let mut fonts = Dictionary::new();
-                fonts.set(FREE_TEXT_RESOURCE.as_bytes().to_vec(), Object::Reference(*font_id));
-                let mut resources = Dictionary::new();
-                resources.set(b"Font", Object::Dictionary(fonts));
-                free_text_painted = Some((
-                    appearance_dictionary(width, height, resources),
-                    content,
-                ));
+                let resources =
+                    appearance_resources_named(FREE_TEXT_RESOURCE, *font_id, spec.opacity);
+                free_text_painted =
+                    Some((appearance_dictionary(width, height, resources), content));
                 embedded_da = Some(format!(
                     "/{FREE_TEXT_RESOURCE} {:.2} Tf {} {} {} rg",
-                    spec.font_size,
-                    spec.text_color[0],
-                    spec.text_color[1],
-                    spec.text_color[2]
+                    spec.font_size, spec.text_color[0], spec.text_color[1], spec.text_color[2]
                 ));
             }
         }
@@ -1647,6 +2140,23 @@ fn free_text_spec(
     dict: &Dictionary,
     edit: &AnnotationTextEdit,
 ) -> Result<FreeTextAnnotation, WriteError> {
+    free_text_spec_for_text(
+        document,
+        dict,
+        edit.page,
+        &edit.annotation.label(),
+        &edit.text,
+    )
+    .map_err(WriteError::Edit)
+}
+
+pub(crate) fn free_text_spec_for_text(
+    document: &Document,
+    dict: &Dictionary,
+    page: u32,
+    label: &str,
+    text: &str,
+) -> Result<FreeTextAnnotation, String> {
     let rect = dict
         .get_deref(b"Rect", document)
         .ok()
@@ -1670,17 +2180,9 @@ fn free_text_spec(
                 ]
             })
         })
-        .ok_or_else(|| {
-            WriteError::Edit(format!(
-                "FreeText annotation {:?} has no usable /Rect",
-                edit.annotation
-            ))
-        })?;
+        .ok_or_else(|| format!("FreeText annotation {label} has no usable /Rect"))?;
     if rect[0] >= rect[2] || rect[1] >= rect[3] {
-        return Err(WriteError::Edit(format!(
-            "FreeText annotation {:?} has an empty /Rect",
-            edit.annotation
-        )));
+        return Err(format!("FreeText annotation {label} has an empty /Rect"));
     }
     let da = dict
         .get_deref(b"DA", document)
@@ -1689,13 +2191,26 @@ fn free_text_spec(
         .map(decode_pdf_string)
         .unwrap_or_default();
     let style = parse_default_appearance(&da);
-    let background = annotation_colour(document, dict, b"C");
+    let mk = dict
+        .get_deref(b"MK", document)
+        .ok()
+        .and_then(|value| value.as_dict().ok());
+    let background = annotation_colour(document, dict, b"C")
+        .or_else(|| mk.and_then(|mk| annotation_colour(document, mk, b"BG")));
     let border_width = border_width(document, dict);
+    let border_style = border_style(document, dict);
     let border = if border_width > 0.0 {
-        style.colour
+        mk.and_then(|mk| annotation_colour(document, mk, b"BC"))
+            .or(style.colour)
     } else {
         None
     };
+    let opacity = dict
+        .get_deref(b"CA", document)
+        .ok()
+        .and_then(|value| value.as_float().ok())
+        .map(|value| value.clamp(0.0, 1.0))
+        .unwrap_or(1.0);
     let align = dict
         .get_deref(b"Q", document)
         .ok()
@@ -1703,30 +2218,32 @@ fn free_text_spec(
         .unwrap_or(0)
         .clamp(0, 2) as u8;
     Ok(FreeTextAnnotation {
-        page: edit.page,
+        page,
         rect,
-        text: edit.text.clone(),
+        text: text.to_string(),
         font_size: if style.size > 0.0 { style.size } else { 12.0 },
         text_color: style.colour.unwrap_or([0.0, 0.0, 0.0]),
         background,
         border,
         border_width,
+        border_style,
+        opacity,
         align,
     })
 }
 
 #[derive(Clone, Debug, Default)]
-struct DefaultAppearanceStyle {
+pub(crate) struct DefaultAppearanceStyle {
     /// The font resource name before Tf, without the leading slash.
-    font: Option<String>,
-    size: f32,
-    colour: Option<[f32; 3]>,
+    pub(crate) font: Option<String>,
+    pub(crate) size: f32,
+    pub(crate) colour: Option<[f32; 3]>,
 }
 
 /// Minimal /DA reader: the font name and size from Tf and the last colour
 /// operator (g, rg, k, sc/scn).  Names and other operators clear pending
 /// operands so a DA like "/Invalid_font 9 Tf" still yields the size.
-fn parse_default_appearance(da: &str) -> DefaultAppearanceStyle {
+pub(crate) fn parse_default_appearance(da: &str) -> DefaultAppearanceStyle {
     let mut style = DefaultAppearanceStyle::default();
     let mut operands: Vec<f64> = Vec::new();
     let mut pending_font: Option<String> = None;
@@ -1808,7 +2325,11 @@ fn parse_default_appearance(da: &str) -> DefaultAppearanceStyle {
     style
 }
 
-fn annotation_colour(document: &Document, dict: &Dictionary, key: &[u8]) -> Option<[f32; 3]> {
+pub(crate) fn annotation_colour(
+    document: &Document,
+    dict: &Dictionary,
+    key: &[u8],
+) -> Option<[f32; 3]> {
     let array = dict.get_deref(key, document).ok()?.as_array().ok()?;
     let values = array
         .iter()
@@ -1846,16 +2367,53 @@ fn cmyk_to_rgb(c: f32, m: f32, y: f32, k: f32) -> [f32; 3] {
     ]
 }
 
-/// FreeText border width: /BS /W only, matching the renderer (pdfium ignores
-/// /Border for FreeText); absent means no border.
+fn clamp_rgb(colour: [f32; 3]) -> [f32; 3] {
+    [
+        colour[0].clamp(0.0, 1.0),
+        colour[1].clamp(0.0, 1.0),
+        colour[2].clamp(0.0, 1.0),
+    ]
+}
+
+/// FreeText border width: /BS /W, falling back to /Border[2]; absent means no
+/// border.
 fn border_width(document: &Document, dict: &Dictionary) -> f32 {
-    dict.get_deref(b"BS", document)
+    if let Ok(width) = dict
+        .get_deref(b"BS", document)
+        .and_then(Object::as_dict)
+        .and_then(|bs| bs.get_deref(b"W", document))
+        .and_then(Object::as_float)
+    {
+        return width.clamp(0.0, 100.0);
+    }
+    dict.get_deref(b"Border", document)
         .ok()
-        .and_then(|value| value.as_dict().ok())
-        .and_then(|bs| bs.get_deref(b"W", document).ok())
+        .and_then(|value| value.as_array().ok())
+        .and_then(|array| array.get(2))
         .and_then(|value| value.as_float().ok())
         .map(|width| width.clamp(0.0, 100.0))
         .unwrap_or(0.0)
+}
+
+/// FreeText border style: /BS /S, else "D" when /Border carries a non-empty
+/// dash array (ISO 32000-1 Table 166).
+fn border_style(document: &Document, dict: &Dictionary) -> Option<String> {
+    if let Ok(style) = dict
+        .get_deref(b"BS", document)
+        .and_then(Object::as_dict)
+        .and_then(|bs| bs.get_deref(b"S", document))
+        .and_then(Object::as_name)
+    {
+        return Some(String::from_utf8_lossy(style).into_owned());
+    }
+    let dashed = dict
+        .get_deref(b"Border", document)
+        .ok()
+        .and_then(|value| value.as_array().ok())
+        .and_then(|array| array.get(3))
+        .and_then(|value| value.as_array().ok())
+        .is_some_and(|dash| !dash.is_empty());
+    dashed.then(|| "D".to_string())
 }
 
 /// Encodes text as a PDF text string: ASCII stays literal, everything else
@@ -1874,13 +2432,29 @@ fn pdf_text_string(text: &str) -> Object {
     Object::String(bytes.into(), StringFormat::Literal)
 }
 
+/// Optional style and content edits for one existing `/FreeText` annotation.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FreeTextStyleEdit {
+    pub text: Option<String>,
+    pub rect: Option<[f32; 4]>,
+    pub font_size: Option<f32>,
+    pub text_color: Option<[f32; 3]>,
+    /// `Some(None)` clears the background; `Some(Some(rgb))` sets `/C`.
+    pub background: Option<Option<[f32; 3]>>,
+    pub border_color: Option<Option<[f32; 3]>>,
+    pub border_width: Option<f32>,
+    pub border_style: Option<Option<String>>,
+    pub opacity: Option<f32>,
+    pub align: Option<u8>,
+}
+
 /// Rewrites an existing FreeText annotation's text, rectangle, font size or
 /// text colour and rebuilds its `/AP /N` appearance in place.
 ///
 /// `rect` is PDF user space `[x0, y0, x1, y1]`.  Omitted fields keep the
-/// annotation's current values from `/Rect`, `/Contents`, `/DA` and `/MK`;
-/// `/Contents` is kept in sync with the generated appearance so a viewer can
-/// re-open and edit the annotation later.
+/// annotation's current values from `/Rect`, `/Contents`, `/DA`, `/C`, `/BS`
+/// and `/MK`; `/Contents` is kept in sync with the generated appearance so a
+/// viewer can re-open and edit the annotation later.
 pub fn update_free_text_annotation(
     document: &mut Document,
     annot_id: ObjectId,
@@ -1888,6 +2462,26 @@ pub fn update_free_text_annotation(
     rect: Option<[f32; 4]>,
     font_size: Option<f32>,
     text_color: Option<[f32; 3]>,
+) -> Result<(), String> {
+    update_free_text_annotation_with_style(
+        document,
+        annot_id,
+        &FreeTextStyleEdit {
+            text: text.map(str::to_owned),
+            rect,
+            font_size,
+            text_color,
+            ..FreeTextStyleEdit::default()
+        },
+    )
+}
+
+/// Rewrites a FreeText annotation with any combination of content and style
+/// changes, rebuilding `/AP /N` from the merged style (ISO 32000-1 §12.5.5).
+pub fn update_free_text_annotation_with_style(
+    document: &mut Document,
+    annot_id: ObjectId,
+    edit: &FreeTextStyleEdit,
 ) -> Result<(), String> {
     let dict = document
         .get_dictionary(annot_id)
@@ -1904,94 +2498,80 @@ pub fn update_free_text_annotation(
             "annotation {annot_id:?} is {subtype}, not FreeText"
         ));
     }
-    let existing_rect = dict
-        .get_deref(b"Rect", document)
-        .ok()
-        .and_then(|value| value.as_array().ok())
-        .and_then(|array| {
-            let values = array
-                .iter()
-                .filter_map(|value| {
-                    document
-                        .dereference(value)
-                        .ok()
-                        .and_then(|(_, value)| value.as_float().ok())
-                })
-                .collect::<Vec<_>>();
-            (values.len() >= 4).then(|| {
-                [
-                    values[0].min(values[2]),
-                    values[1].min(values[3]),
-                    values[0].max(values[2]),
-                    values[1].max(values[3]),
-                ]
-            })
-        });
-    let rect = match rect {
-        Some(rect) => {
-            if rect[0] >= rect[2] || rect[1] >= rect[3] {
-                return Err(format!("invalid FreeText /Rect {rect:?}"));
-            }
-            rect
-        }
-        None => existing_rect.ok_or_else(|| {
-            format!("FreeText annotation {annot_id:?} has no usable /Rect")
-        })?,
-    };
-    let da = dict
-        .get_deref(b"DA", document)
-        .ok()
-        .and_then(|value| value.as_str().ok())
-        .map(decode_pdf_string)
-        .unwrap_or_default();
-    let style = parse_default_appearance(&da);
     let existing_text = dict
         .get_deref(b"Contents", document)
         .ok()
         .and_then(|value| value.as_str().ok())
         .map(decode_pdf_string)
         .unwrap_or_default();
-    let text = text.map(str::to_owned).unwrap_or(existing_text);
-    let font_size = font_size.unwrap_or(if style.size > 0.0 {
-        style.size
-    } else {
-        12.0
-    });
-    if !font_size.is_finite() || font_size <= 0.0 {
-        return Err("FontSize must be a positive finite number".to_string());
+    let mut spec =
+        free_text_spec_for_text(document, &dict, 1, &format!("{annot_id:?}"), &existing_text)?;
+    if let Some(text) = &edit.text {
+        spec.text = text.clone();
     }
-    let text_color = text_color.unwrap_or_else(|| style.colour.unwrap_or([0.0, 0.0, 0.0]));
-    let (background, border) = dict
-        .get_deref(b"MK", document)
-        .ok()
-        .and_then(|value| value.as_dict().ok())
-        .map(|mk| {
-            (
-                annotation_colour(document, mk, b"BG"),
-                annotation_colour(document, mk, b"BC"),
-            )
-        })
-        .unwrap_or((None, None));
-    let border_width = border_width(document, &dict);
-    let align = dict
-        .get_deref(b"Q", document)
-        .ok()
-        .and_then(|value| value.as_i64().ok())
-        .unwrap_or(0)
-        .clamp(0, 2) as u8;
-    let spec = FreeTextAnnotation {
-        page: 1,
-        rect,
-        text: text.clone(),
-        font_size,
-        text_color,
-        background,
-        border,
-        border_width,
-        align,
-    };
-    let width = rect[2] - rect[0];
-    let height = rect[3] - rect[1];
+    if let Some(rect) = edit.rect {
+        if rect[0] >= rect[2] || rect[1] >= rect[3] {
+            return Err(format!("invalid FreeText /Rect {rect:?}"));
+        }
+        if !rect.iter().all(|value| value.is_finite()) {
+            return Err("FreeText /Rect must be finite".to_string());
+        }
+        spec.rect = rect;
+    }
+    if let Some(font_size) = edit.font_size {
+        if !font_size.is_finite() || font_size <= 0.0 {
+            return Err("FontSize must be a positive finite number".to_string());
+        }
+        spec.font_size = font_size;
+    }
+    if let Some(text_color) = edit.text_color {
+        spec.text_color = clamp_rgb(text_color);
+    }
+    if let Some(background) = edit.background {
+        spec.background = background.map(clamp_rgb);
+    }
+    if let Some(border_color) = edit.border_color {
+        spec.border = border_color.map(clamp_rgb);
+    }
+    if let Some(width) = edit.border_width {
+        if !width.is_finite() {
+            return Err("border width must be finite".to_string());
+        }
+        spec.border_width = width.clamp(0.0, 100.0);
+    }
+    if let Some(style) = &edit.border_style {
+        spec.border_style = style.clone();
+    }
+    if let Some(opacity) = edit.opacity {
+        if !opacity.is_finite() {
+            return Err("opacity must be finite".to_string());
+        }
+        spec.opacity = opacity.clamp(0.0, 1.0);
+    }
+    if let Some(align) = edit.align {
+        spec.align = align.min(2);
+    }
+    if edit.border_width.is_some() && spec.border_width > 0.0 && spec.border.is_none() {
+        spec.border = Some(spec.text_color);
+    }
+    if edit.border_color.as_ref().is_some_and(Option::is_some)
+        && edit.border_width.is_none()
+        && spec.border_width <= 0.0
+    {
+        spec.border_width = 1.0;
+    }
+    // A border style alone still needs a stroke colour to be visible.
+    if edit.border_style.as_ref().is_some_and(Option::is_some) {
+        if edit.border_width.is_none() && spec.border_width <= 0.0 {
+            spec.border_width = 1.0;
+        }
+        if spec.border.is_none() {
+            spec.border = Some(spec.text_color);
+        }
+    }
+
+    let width = spec.rect[2] - spec.rect[0];
+    let height = spec.rect[3] - spec.rect[1];
     let font_id = document.add_object(dictionary! {
         "Type" => Object::Name(b"Font".to_vec().into()),
         "Subtype" => Object::Name(b"Type1".to_vec().into()),
@@ -1999,24 +2579,86 @@ pub fn update_free_text_annotation(
         "Encoding" => Object::Name(b"WinAnsiEncoding".to_vec().into()),
     });
     let appearance_id = document.add_object(Stream::new(
-        appearance_dictionary(width, height, appearance_resources(font_id)),
+        appearance_dictionary(width, height, appearance_resources(font_id, spec.opacity)),
         generate_free_text_appearance(&spec),
     ));
+
     let mut dict = dict;
-    dict.set("Rect", Object::Array(rect_objects(&rect)));
-    dict.set("Contents", pdf_text_string(&text));
+    dict.set("Rect", Object::Array(rect_objects(&spec.rect)));
+    dict.set("Contents", pdf_text_string(&spec.text));
     dict.set(
         "DA",
         Object::String(
             format!(
-                "/Helv {} {} {} {} rg",
-                font_size, text_color[0], text_color[1], text_color[2]
+                "/Helv {} Tf {} {} {} rg",
+                spec.font_size, spec.text_color[0], spec.text_color[1], spec.text_color[2]
             )
             .into_bytes()
             .into(),
             StringFormat::Literal,
         ),
     );
+    dict.set("CA", Object::Real(spec.opacity));
+    dict.set("Q", Object::Integer(i64::from(spec.align)));
+    if let Some(background) = spec.background {
+        dict.set("C", Object::Array(colour_objects(&background)));
+    } else {
+        dict.remove(b"C");
+    }
+    let mut mk = dict
+        .get_deref(b"MK", document)
+        .ok()
+        .and_then(|value| value.as_dict().ok())
+        .cloned()
+        .unwrap_or_default();
+    if let Some(background) = spec.background {
+        mk.set("BG", Object::Array(colour_objects(&background)));
+    } else {
+        mk.remove(b"BG");
+    }
+    if let Some(border) = spec.border {
+        if spec.border_width > 0.0 {
+            mk.set("BC", Object::Array(colour_objects(&border)));
+        } else {
+            mk.remove(b"BC");
+        }
+    } else {
+        mk.remove(b"BC");
+    }
+    if mk.is_empty() {
+        dict.remove(b"MK");
+    } else {
+        dict.set("MK", Object::Dictionary(mk));
+    }
+    if spec.border.is_some() || spec.border_style.is_some() || dict.has(b"BS") {
+        let mut bs = dict
+            .get_deref(b"BS", document)
+            .ok()
+            .and_then(|value| value.as_dict().ok())
+            .cloned()
+            .unwrap_or_default();
+        bs.set("W", Object::Real(spec.border_width));
+        if let Some(style) = &spec.border_style {
+            bs.set("S", Object::Name(style.as_bytes().to_vec().into()));
+            if style == "D" {
+                if !bs.has(b"D") {
+                    bs.set("D", Object::Array(vec![Object::Integer(3)]));
+                }
+            } else {
+                bs.remove(b"D");
+            }
+        } else {
+            bs.remove(b"S");
+            bs.remove(b"D");
+        }
+        dict.set("BS", Object::Dictionary(bs));
+    }
+    if let Some(Object::Array(mut array)) = dict.get_deref(b"Border", document).ok().cloned() {
+        if array.len() >= 3 {
+            array[2] = Object::Real(spec.border_width);
+            dict.set("Border", Object::Array(array));
+        }
+    }
     let mut appearance = dict
         .get_deref(b"AP", document)
         .ok()
@@ -2029,6 +2671,15 @@ pub fn update_free_text_annotation(
         .get_dictionary_mut(annot_id)
         .map_err(|error| format!("annotation {annot_id:?}: {error}"))? = dict;
     Ok(())
+}
+
+/// Alias for [`update_free_text_annotation_with_style`].
+pub fn update_free_text_annotation_styled(
+    document: &mut Document,
+    annot_id: ObjectId,
+    edit: &FreeTextStyleEdit,
+) -> Result<(), String> {
+    update_free_text_annotation_with_style(document, annot_id, edit)
 }
 
 /// One annotation /Subtype /Widget with the form properties the
@@ -2339,9 +2990,8 @@ fn rewrite_opt_displays(
                 // A plain string is both export and display.  Keep the source
                 // text as the export by promoting the entry to an
                 // [export, display] pair, so only the visible label changes.
-                (decode_pdf_string(bytes) != *display).then(|| {
-                    Object::Array(vec![current.clone(), pdf_text_string(display)])
-                })
+                (decode_pdf_string(bytes) != *display)
+                    .then(|| Object::Array(vec![current.clone(), pdf_text_string(display)]))
             }
             Some(Object::Array(values)) => {
                 let existing = values
@@ -2373,11 +3023,7 @@ fn rewrite_opt_displays(
 
 /// Reads key from widget or the nearest /Parent that defines it,
 /// dereferencing a reference so the caller sees the array/dictionary itself.
-fn inherited_deref(
-    document: &Document,
-    widget: AnnotationTarget,
-    key: &[u8],
-) -> Option<Object> {
+fn inherited_deref(document: &Document, widget: AnnotationTarget, key: &[u8]) -> Option<Object> {
     let mut current = Some(widget);
     let mut depth = 0;
     while let Some(target) = current {
@@ -2413,7 +3059,10 @@ pub struct ChoiceOptionEntry {
 /// layer can rewrite unselected rows as well as the selected ones.  Invalid
 /// entries are skipped but keep their original indexes, matching
 /// `choice_selections`; an absent /Opt yields no entries.
-pub fn choice_options(document: &Document, widget: impl Into<AnnotationTarget>) -> Vec<ChoiceOptionEntry> {
+pub fn choice_options(
+    document: &Document,
+    widget: impl Into<AnnotationTarget>,
+) -> Vec<ChoiceOptionEntry> {
     let widget = widget.into();
     let Some(opt) = inherited_deref(document, widget, b"Opt") else {
         return Vec::new();
@@ -2438,7 +3087,10 @@ pub fn choice_options(document: &Document, widget: impl Into<AnnotationTarget>) 
 /// Returns the selected options of a /FT /Ch field, in /I order.  When /I is
 /// absent the selection is resolved from /V (the export value or display text
 /// of each option), matching pdfium's CPDF_FormField::GetSelectedItems.
-pub fn choice_selections(document: &Document, widget: impl Into<AnnotationTarget>) -> Vec<ChoiceSelection> {
+pub fn choice_selections(
+    document: &Document,
+    widget: impl Into<AnnotationTarget>,
+) -> Vec<ChoiceSelection> {
     let widget = widget.into();
     let options = match inherited_deref(document, widget, b"Opt")
         .as_ref()
@@ -2457,10 +3109,7 @@ pub fn choice_selections(document: &Document, widget: impl Into<AnnotationTarget
         .as_ref()
         .and_then(|object| object.as_array().ok())
     {
-        Some(array) => array
-            .iter()
-            .filter_map(|item| item.as_i64().ok())
-            .collect(),
+        Some(array) => array.iter().filter_map(|item| item.as_i64().ok()).collect(),
         None => Vec::new(),
     };
     let values: Vec<String> = match inherited_deref(document, widget, b"V") {
@@ -2709,8 +3358,10 @@ fn plan_choice(
     }
     // The written /V is an array when the field is multi-select: originally
     // an array, or more than one option selected.
-    let multi = matches!(inherited_deref(document, widget, b"V"), Some(Object::Array(_)))
-        || selections.len() > 1;
+    let multi = matches!(
+        inherited_deref(document, widget, b"V"),
+        Some(Object::Array(_))
+    ) || selections.len() > 1;
     let selected: Vec<i64> = selections.iter().map(|selection| selection.index).collect();
     let widget_dict =
         annotation_dictionary(document, widget).ok_or_else(|| widget_value_skip("not_a_widget"))?;
@@ -2729,7 +3380,11 @@ fn plan_choice(
     // Option-level rewrites cover every matched /Opt row, including rows that
     // are not selected.  They follow the selected entries so an explicit row
     // update wins if both address the same index.
-    opt_updates.extend(options.iter().map(|option| (option.index, option.display.as_str())));
+    opt_updates.extend(
+        options
+            .iter()
+            .map(|option| (option.index, option.display.as_str())),
+    );
     let opt_update: Option<(AnnotationTarget, Object)> =
         opt_owner(document, widget).and_then(|owner| {
             let opt = inherited_deref(document, widget, b"Opt")?;
@@ -2750,7 +3405,12 @@ fn plan_choice(
     }
     render_dict.set(
         "I",
-        Object::Array(selected.iter().map(|index| Object::Integer(*index)).collect()),
+        Object::Array(
+            selected
+                .iter()
+                .map(|index| Object::Integer(*index))
+                .collect(),
+        ),
     );
     let acroform = acroform_dictionary(document);
     let da_text = facts
@@ -2776,7 +3436,10 @@ fn plan_choice(
         return Err(skip);
     };
     let font = Font::from_dict_with_search(document, &font_dict, search);
-    let display_value = values.first().map(|value| value.value.clone()).unwrap_or_default();
+    let display_value = values
+        .first()
+        .map(|value| value.value.clone())
+        .unwrap_or_default();
     let generated = generate_text_field_appearance(
         document,
         &render_dict,
@@ -2819,7 +3482,12 @@ fn apply_choice(document: &mut Document, plan: ChoicePlan) -> Result<(), WriteEr
                 .collect(),
         )
     } else {
-        pdf_text_string(plan.values.first().map(|value| value.value.as_str()).unwrap_or(""))
+        pdf_text_string(
+            plan.values
+                .first()
+                .map(|value| value.value.as_str())
+                .unwrap_or(""),
+        )
     };
     set_annotation_key(document, plan.value_owner, "V", value)?;
     let mut font_map = Dictionary::default();
@@ -2859,7 +3527,12 @@ fn apply_choice(document: &mut Document, plan: ChoicePlan) -> Result<(), WriteEr
     widget.set("AP", Object::Dictionary(appearance));
     widget.set(
         "I",
-        Object::Array(plan.selected.iter().map(|index| Object::Integer(*index)).collect()),
+        Object::Array(
+            plan.selected
+                .iter()
+                .map(|index| Object::Integer(*index))
+                .collect(),
+        ),
     );
     replace_annotation_dictionary(document, plan.widget, widget)?;
     if let Some((owner, opt)) = plan.opt_update {
@@ -2923,7 +3596,11 @@ fn plan_button(
     if facts.hidden {
         return Err(widget_value_skip("hidden"));
     }
-    if state != "Off" && !button_on_states(document, widget).iter().any(|name| name == state) {
+    if state != "Off"
+        && !button_on_states(document, widget)
+            .iter()
+            .any(|name| name == state)
+    {
         let mut skip = widget_value_skip("unmatched_state");
         skip.detail = Some(state.to_string());
         return Err(skip);
@@ -3019,7 +3696,8 @@ pub fn write_with_widget_values(
         .map_err(|error| WriteError::Parse(error.to_string()))?;
     let original = (mode == crate::WriteMode::Incremental).then(|| document.clone());
     update_widget_values(&mut document, edits, search)?;
-    crate::edit::EditTransaction::save_document(document, input, original).map_err(crate::WriteError::from)
+    crate::edit::EditTransaction::save_document(document, input, original)
+        .map_err(crate::WriteError::from)
 }
 
 /// Why a text widget cannot be edited: the field is not a writable text
@@ -3316,7 +3994,8 @@ mod tests {
         for spec in specs {
             create_free_text_annotation(&mut document, spec).map_err(crate::WriteError::Edit)?;
         }
-        crate::edit::EditTransaction::save_document(document, input, original).map_err(crate::WriteError::from)
+        crate::edit::EditTransaction::save_document(document, input, original)
+            .map_err(crate::WriteError::from)
     }
 
     #[test]
@@ -3370,10 +4049,18 @@ mod tests {
             },
         )
         .unwrap();
-        let annot = document.get_object(ink.annotation).unwrap().as_dict().unwrap();
+        let annot = document
+            .get_object(ink.annotation)
+            .unwrap()
+            .as_dict()
+            .unwrap();
         assert_eq!(annot.get(b"Subtype").unwrap().as_name().unwrap(), b"Ink");
         assert!(matches!(annot.get(b"InkList"), Ok(Object::Array(_))));
-        let stream = document.get_object(ink.appearance).unwrap().as_stream().unwrap();
+        let stream = document
+            .get_object(ink.appearance)
+            .unwrap()
+            .as_stream()
+            .unwrap();
         let content = String::from_utf8_lossy(&stream.content);
         assert!(content.contains("0.0000 0.0000 0.0000 RG"), "{content}");
         assert!(content.contains(" l\n"), "{content}");
@@ -3523,7 +4210,11 @@ mod tests {
             .unwrap();
         assert!(da.contains("/Helv 14 "), "{da}");
         assert!(da.contains("0 1 0 rg"), "{da}");
-        let ap = annot.get_deref(b"AP", &document).unwrap().as_dict().unwrap();
+        let ap = annot
+            .get_deref(b"AP", &document)
+            .unwrap()
+            .as_dict()
+            .unwrap();
         let Object::Reference(stream_id) = ap.get(b"N").unwrap() else {
             panic!("AP /N is a reference");
         };
@@ -3774,8 +4465,7 @@ mod tests {
     }
     /// A 2-glyph CJK face (U+65E5, U+672C) from the renderer's test fixtures;
     /// using it keeps the unit test independent of installed system fonts.
-    const TEST_CJK_FONT: &[u8] =
-        include_bytes!("../tests/assets/fonts/droid-fallback-subset.ttf");
+    const TEST_CJK_FONT: &[u8] = include_bytes!("../tests/assets/fonts/droid-fallback-subset.ttf");
 
     fn free_text_dict(contents: &str) -> Dictionary {
         dictionary! {
@@ -3833,10 +4523,7 @@ mod tests {
         let Object::String(contents, _) = dict.get_deref(b"Contents", &doc).unwrap() else {
             panic!("/Contents is a string");
         };
-        assert_eq!(
-            contents.as_slice(),
-            [0xFE, 0xFF, 0x65, 0xE5, 0x67, 0x2C]
-        );
+        assert_eq!(contents.as_slice(), [0xFE, 0xFF, 0x65, 0xE5, 0x67, 0x2C]);
         // /DA now names the embedded face so a viewer editing the annotation
         // resolves a real font, not the old /Helv.
         let da = dict
@@ -3857,10 +4544,7 @@ mod tests {
         let resources = stream_dict.get(b"Resources").unwrap().as_dict().unwrap();
         let font_id = type0_font_id(&doc, resources);
         let font = doc.get_dictionary(font_id).unwrap();
-        assert_eq!(
-            font.get(b"Subtype").unwrap().as_name().unwrap(),
-            b"Type0"
-        );
+        assert_eq!(font.get(b"Subtype").unwrap().as_name().unwrap(), b"Type0");
         assert_eq!(
             font.get(b"Encoding").unwrap().as_name().unwrap(),
             b"Identity-H"
@@ -3958,11 +4642,7 @@ mod tests {
         assert_eq!(skip.reason, "font_coverage");
         assert_eq!(skip.missing_glyphs.len(), 2);
         assert!(preflight_free_text("\u{65E5}\u{672C}", Some(TEST_CJK_FONT)).is_none());
-        let skip = preflight_free_text(
-            "\u{4F60}\u{597D}",
-            Some(TEST_CJK_FONT),
-        )
-        .unwrap();
+        let skip = preflight_free_text("\u{4F60}\u{597D}", Some(TEST_CJK_FONT)).unwrap();
         assert_eq!(skip.missing_glyphs.len(), 2);
     }
 
@@ -3999,12 +4679,311 @@ mod tests {
             "one subset font serves both appearances"
         );
     }
+
+    #[test]
+    fn caret_update_rebuilds_the_appearance_and_style() {
+        let mut document = sample_pdf().document().unwrap();
+        let created = create_caret_annotation(
+            &mut document,
+            &CaretAnnotation {
+                rect: [72.0, 300.0, 84.0, 324.0],
+                color: [0.0, 0.0, 1.0],
+                opacity: 0.5,
+                contents: Some("before".to_string()),
+                ..CaretAnnotation::default()
+            },
+        )
+        .unwrap();
+        update_caret_annotation(
+            &mut document,
+            created.annotation,
+            Some([100.0, 310.0, 112.0, 340.0]),
+            Some([1.0, 0.0, 0.0]),
+            Some(0.25),
+            Some(2.0),
+            Some("moved"),
+        )
+        .unwrap();
+        let dict = document.get_dictionary(created.annotation).unwrap();
+        let rect = dict
+            .get(b"Rect")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_float().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(rect, vec![100.0, 310.0, 112.0, 340.0]);
+        assert_eq!(
+            dict.get(b"C").unwrap().as_array().unwrap()[0]
+                .as_float()
+                .unwrap(),
+            1.0
+        );
+        assert_eq!(dict.get(b"CA").unwrap().as_float().unwrap(), 0.25);
+        assert_eq!(contents_of(&document, created.annotation), "moved");
+        let bs = dict.get(b"BS").unwrap().as_dict().unwrap();
+        assert_eq!(bs.get(b"W").unwrap().as_float().unwrap(), 2.0);
+        let ap = dict.get_deref(b"AP", &document).unwrap().as_dict().unwrap();
+        let Object::Reference(appearance_id) = ap.get(b"N").unwrap() else {
+            panic!("AP /N reference");
+        };
+        let Object::Stream(stream) = document.get_object(*appearance_id).unwrap() else {
+            panic!("AP /N stream");
+        };
+        let content = String::from_utf8_lossy(&stream.get_plain_content().unwrap()).into_owned();
+        assert!(content.contains("1.0000 0.0000 0.0000 RG"), "{content}");
+        assert!(content.contains("2.000 w"), "{content}");
+        let bbox = stream.dict.get(b"BBox").unwrap().as_array().unwrap();
+        assert_eq!(bbox[2].as_i64().unwrap(), 12);
+        assert_eq!(bbox[3].as_i64().unwrap(), 30);
+        let resources = stream.dict.get(b"Resources").unwrap().as_dict().unwrap();
+        let gs = resources.get(b"ExtGState").unwrap().as_dict().unwrap();
+        let gs = gs.get(b"GS").unwrap().as_dict().unwrap();
+        assert_eq!(gs.get(b"CA").unwrap().as_float().unwrap(), 0.25);
+    }
+
+    #[test]
+    fn text_stamp_update_regenerates_its_label_appearance() {
+        let mut document = sample_pdf().document().unwrap();
+        let created = create_text_stamp_annotation(
+            &mut document,
+            &TextStampAnnotation {
+                rect: [72.0, 300.0, 192.0, 340.0],
+                name: "Approved".to_string(),
+                text: "APPROVED".to_string(),
+                color: [0.8, 0.1, 0.1],
+                border_width: 2.0,
+                opacity: 0.5,
+                contents: Some("note".to_string()),
+                ..TextStampAnnotation::default()
+            },
+        )
+        .unwrap();
+        let outcome = update_stamp_annotation(
+            &mut document,
+            created.annotation,
+            Some([100.0, 320.0, 220.0, 370.0]),
+            Some([0.0, 0.0, 1.0]),
+            Some(0.4),
+            Some(3.0),
+            Some("updated note"),
+        )
+        .unwrap();
+        assert!(outcome.appearance_regenerated, "text stamp regenerates /AP");
+        assert!(outcome.text_stamp);
+        let dict = document.get_dictionary(created.annotation).unwrap();
+        assert_eq!(contents_of(&document, created.annotation), "updated note");
+        assert_eq!(dict.get(b"CA").unwrap().as_float().unwrap(), 0.4);
+        assert_eq!(
+            dict.get(b"BS")
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get(b"W")
+                .unwrap()
+                .as_float()
+                .unwrap(),
+            3.0
+        );
+        let ap = dict.get_deref(b"AP", &document).unwrap().as_dict().unwrap();
+        let Object::Reference(appearance_id) = ap.get(b"N").unwrap() else {
+            panic!("AP /N reference");
+        };
+        let Object::Stream(stream) = document.get_object(*appearance_id).unwrap() else {
+            panic!("AP /N stream");
+        };
+        let content = String::from_utf8_lossy(&stream.get_plain_content().unwrap()).into_owned();
+        assert!(content.contains("/GS gs"), "{content}");
+        assert!(content.contains("0.0000 0.0000 1.0000 RG"), "{content}");
+        assert!(content.contains("3.000 w"), "{content}");
+        assert!(content.contains("(APPROVED) Tj"), "{content}");
+        assert!(content.contains("120.000 50.000"), "{content}");
+        let bbox = stream.dict.get(b"BBox").unwrap().as_array().unwrap();
+        assert_eq!(bbox[2].as_i64().unwrap(), 120);
+        assert_eq!(bbox[3].as_i64().unwrap(), 50);
+    }
+
+    #[test]
+    fn raw_stamp_update_preserves_supplied_appearance() {
+        let mut document = sample_pdf().document().unwrap();
+        let raw_appearance = b"q 0 0 1 rg 0 0 100 50 re f Q".to_vec();
+        let created = create_stamp_annotation(
+            &mut document,
+            &StampAnnotation {
+                page: 1,
+                rect: [72.0, 300.0, 172.0, 350.0],
+                name: "Raw".to_string(),
+                appearance: raw_appearance.clone(),
+                contents: Some("old".to_string()),
+            },
+        )
+        .unwrap();
+        let outcome = update_stamp_annotation(
+            &mut document,
+            created.annotation,
+            Some([100.0, 200.0, 260.0, 280.0]),
+            Some([1.0, 0.0, 0.0]),
+            Some(0.5),
+            Some(4.0),
+            Some("new"),
+        )
+        .unwrap();
+        assert!(!outcome.appearance_regenerated);
+        assert!(!outcome.text_stamp);
+        let dict = document.get_dictionary(created.annotation).unwrap();
+        assert_eq!(contents_of(&document, created.annotation), "new");
+        let ap = dict.get_deref(b"AP", &document).unwrap().as_dict().unwrap();
+        let Object::Reference(appearance_id) = ap.get(b"N").unwrap() else {
+            panic!("AP /N reference");
+        };
+        assert_eq!(*appearance_id, created.appearance, "raw /AP is preserved");
+        let Object::Stream(stream) = document.get_object(*appearance_id).unwrap() else {
+            panic!("AP /N stream");
+        };
+        assert_eq!(stream.get_plain_content().unwrap(), raw_appearance);
+        assert_eq!(dict.get(b"CA").unwrap().as_float().unwrap(), 0.5);
+        assert_eq!(
+            dict.get(b"BS")
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get(b"W")
+                .unwrap()
+                .as_float()
+                .unwrap(),
+            4.0
+        );
+    }
+
+    #[test]
+    fn freetext_creation_and_edit_honor_every_style() {
+        let mut document = sample_pdf().document().unwrap();
+        let created = create_free_text_annotation(
+            &mut document,
+            &FreeTextAnnotation {
+                rect: [72.0, 600.0, 300.0, 660.0],
+                text: "Styled".to_string(),
+                font_size: 12.0,
+                text_color: [0.1, 0.2, 0.3],
+                background: Some([1.0, 0.0, 0.0]),
+                border: Some([0.0, 1.0, 0.0]),
+                border_width: 2.0,
+                border_style: Some("D".to_string()),
+                opacity: 0.5,
+                align: 1,
+                ..FreeTextAnnotation::default()
+            },
+        )
+        .unwrap();
+        let dict = document.get_dictionary(created.annotation).unwrap();
+        assert_eq!(
+            dict.get(b"C").unwrap().as_array().unwrap()[0]
+                .as_float()
+                .unwrap(),
+            1.0
+        );
+        assert_eq!(dict.get(b"CA").unwrap().as_float().unwrap(), 0.5);
+        assert_eq!(dict.get(b"Q").unwrap().as_i64().unwrap(), 1);
+        let bs = dict.get(b"BS").unwrap().as_dict().unwrap();
+        assert_eq!(bs.get(b"W").unwrap().as_float().unwrap(), 2.0);
+        assert_eq!(bs.get(b"S").unwrap().as_name().unwrap(), b"D");
+        let (_, content) = appearance_stream(&document, created.annotation);
+        let content = String::from_utf8_lossy(&content).into_owned();
+        assert!(content.contains("/GS gs"), "{content}");
+        assert!(
+            content.contains("1 0 0 rg 0 0 228.00 60.00 re f"),
+            "{content}"
+        );
+        assert!(content.contains("0 1 0 RG 2.00 w [3] 0 d"), "{content}");
+        assert!(content.contains("0.1 0.2 0.3 rg"), "{content}");
+
+        update_free_text_annotation_with_style(
+            &mut document,
+            created.annotation,
+            &FreeTextStyleEdit {
+                text: Some("Changed".to_string()),
+                rect: None,
+                font_size: Some(14.0),
+                text_color: Some([0.0, 0.0, 1.0]),
+                background: Some(Some([0.0, 1.0, 0.0])),
+                border_color: Some(Some([1.0, 0.0, 0.0])),
+                border_width: Some(3.0),
+                border_style: Some(Some("S".to_string())),
+                opacity: Some(0.75),
+                align: Some(2),
+            },
+        )
+        .unwrap();
+        let dict = document.get_dictionary(created.annotation).unwrap();
+        assert_eq!(
+            dict.get(b"C").unwrap().as_array().unwrap()[0]
+                .as_float()
+                .unwrap(),
+            0.0
+        );
+        assert_eq!(
+            dict.get(b"C").unwrap().as_array().unwrap()[1]
+                .as_float()
+                .unwrap(),
+            1.0
+        );
+        assert_eq!(dict.get(b"CA").unwrap().as_float().unwrap(), 0.75);
+        assert_eq!(dict.get(b"Q").unwrap().as_i64().unwrap(), 2);
+        let bs = dict.get(b"BS").unwrap().as_dict().unwrap();
+        assert_eq!(bs.get(b"W").unwrap().as_float().unwrap(), 3.0);
+        assert_eq!(bs.get(b"S").unwrap().as_name().unwrap(), b"S");
+        let mk = dict.get(b"MK").unwrap().as_dict().unwrap();
+        assert_eq!(
+            mk.get(b"BC").unwrap().as_array().unwrap()[0]
+                .as_float()
+                .unwrap(),
+            1.0
+        );
+        let (_, content) = appearance_stream(&document, created.annotation);
+        let content = String::from_utf8_lossy(&content).into_owned();
+        assert!(content.contains("(Changed)"), "{content}");
+        assert!(content.contains("0 1 0 rg"), "{content}");
+        assert!(content.contains("1 0 0 RG 3.00 w"), "{content}");
+        assert!(!content.contains("[3] 0 d"), "{content}");
+        assert!(content.contains("0 0 1 rg"), "{content}");
+        assert!(content.contains("14.00 Tf"), "{content}");
+    }
+
+    #[test]
+    fn freetext_style_reader_uses_border_fallback_and_da_colour() {
+        let (doc, ids) = document_with_annotations(&[dictionary! {
+            "Type" => Object::Name(b"Annot".to_vec().into()),
+            "Subtype" => Object::Name(b"FreeText".to_vec().into()),
+            "Rect" => vec![72.into(), 600.into(), 300.into(), 660.into()],
+            "Contents" => Object::String(b"Hello".to_vec().into(), StringFormat::Literal),
+            "DA" => Object::String(b"/Helv 10 Tf 0.5 0.25 0.75 rg".to_vec().into(), StringFormat::Literal),
+            "Border" => vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(2),
+                Object::Array(vec![Object::Integer(3), Object::Integer(1)]),
+            ],
+            "Q" => Object::Integer(1),
+            "CA" => Object::Real(0.4),
+            "C" => vec![1.into(), 1.into(), 0.into()],
+        }]);
+        let dict = doc.get_dictionary(ids[0]).unwrap();
+        let spec = free_text_spec_for_text(&doc, dict, 1, "test", "Hello").unwrap();
+        assert_eq!(spec.text_color, [0.5, 0.25, 0.75]);
+        assert_eq!(spec.font_size, 10.0);
+        assert_eq!(spec.background, Some([1.0, 1.0, 0.0]));
+        assert_eq!(spec.border, Some([0.5, 0.25, 0.75]));
+        assert_eq!(spec.border_width, 2.0);
+        assert_eq!(spec.border_style.as_deref(), Some("D"));
+        assert_eq!(spec.opacity, 0.4);
+        assert_eq!(spec.align, 1);
+    }
 }
 
 #[cfg(test)]
 mod widget_tests {
-    const TEST_CJK_FONT: &[u8] =
-        include_bytes!("../tests/assets/fonts/droid-fallback-subset.ttf");
+    const TEST_CJK_FONT: &[u8] = include_bytes!("../tests/assets/fonts/droid-fallback-subset.ttf");
     use super::*;
 
     fn literal(text: &str) -> Object {
@@ -4159,8 +5138,7 @@ mod widget_tests {
         set(&mut doc, widget, "FT", Object::Name(b"Tx".to_vec().into()));
         set(&mut doc, widget, "V", literal("test"));
 
-        let problem =
-            preflight_text_widget(&mut doc, widget, "测试", &FontSearch::default(), None)
+        let problem = preflight_text_widget(&mut doc, widget, "测试", &FontSearch::default(), None)
             .unwrap_err();
         assert_eq!(problem.reason, "font_coverage");
         assert_eq!(problem.missing_glyphs, vec!['测', '试']);
@@ -4181,7 +5159,6 @@ mod widget_tests {
         assert_eq!(text_of(&doc, widget, b"V").as_deref(), Some("test"));
         assert!(doc.get_dictionary(widget).unwrap().get(b"AP").is_err());
     }
-
 
     #[test]
     fn cjk_text_widget_uses_the_supplied_face() {
@@ -4222,19 +5199,22 @@ mod widget_tests {
         set(&mut doc, field, "V", literal("test"));
         set(&mut doc, field, "Ff", Object::Integer(1));
         let problem =
-            preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default(), None).unwrap_err();
+            preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default(), None)
+                .unwrap_err();
         assert_eq!(problem.reason, "read_only");
 
         set(&mut doc, field, "Ff", Object::Integer(0));
         set(&mut doc, widget, "F", Object::Integer(2));
         let problem =
-            preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default(), None).unwrap_err();
+            preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default(), None)
+                .unwrap_err();
         assert_eq!(problem.reason, "hidden");
 
         set(&mut doc, widget, "F", Object::Integer(4));
         set(&mut doc, field, "FT", Object::Name(b"Btn".to_vec().into()));
         let problem =
-            preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default(), None).unwrap_err();
+            preflight_text_widget(&mut doc, widget, "essai", &FontSearch::default(), None)
+                .unwrap_err();
         assert_eq!(problem.reason, "not_text_field");
         assert_eq!(problem.detail.as_deref(), Some("Btn"));
     }
@@ -4346,7 +5326,10 @@ mod widget_tests {
         let edit = WidgetValueEdit {
             page: 1,
             widget: widget.into(),
-            target: WidgetValueTarget::Choice { values: vec![choice_value("gamma", None)], options: Vec::new() },
+            target: WidgetValueTarget::Choice {
+                values: vec![choice_value("gamma", None)],
+                options: Vec::new(),
+            },
         };
         let applied = update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
         assert_eq!(applied.len(), 1);
@@ -4359,9 +5342,8 @@ mod widget_tests {
 
     #[test]
     fn choice_option_pair_uses_the_display_text() {
-        let pair = |export: &str, display: &str| {
-            Object::Array(vec![literal(export), literal(display)])
-        };
+        let pair =
+            |export: &str, display: &str| Object::Array(vec![literal(export), literal(display)]);
         let (doc, _, widget) = choice_document(
             Object::Array(vec![pair("e1", "Alpha"), pair("e2", "Beta")]),
             literal("e2"),
@@ -4384,13 +5366,19 @@ mod widget_tests {
         );
         let selections = choice_selections(&doc, widget);
         assert_eq!(
-            selections.iter().map(|s| s.display.as_str()).collect::<Vec<_>>(),
+            selections
+                .iter()
+                .map(|s| s.display.as_str())
+                .collect::<Vec<_>>(),
             vec!["a", "c"]
         );
         let edit = WidgetValueEdit {
             page: 1,
             widget: widget.into(),
-            target: WidgetValueTarget::Choice { values: vec![choice_value("A", None), choice_value("C", None)], options: Vec::new() },
+            target: WidgetValueTarget::Choice {
+                values: vec![choice_value("A", None), choice_value("C", None)],
+                options: Vec::new(),
+            },
         };
         update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
         assert_eq!(
@@ -4411,7 +5399,10 @@ mod widget_tests {
         let edit = WidgetValueEdit {
             page: 1,
             widget: widget.into(),
-            target: WidgetValueTarget::Choice { values: vec![choice_value("deux", None)], options: Vec::new() },
+            target: WidgetValueTarget::Choice {
+                values: vec![choice_value("deux", None)],
+                options: Vec::new(),
+            },
         };
         update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
         let content = appearance_content(&doc, widget);
@@ -4438,7 +5429,12 @@ mod widget_tests {
     #[test]
     fn check_box_state_writes_value_and_as_without_touching_ap() {
         let (mut doc, field, widget) = button_document(0, &["Yes"]);
-        let before = doc.get_dictionary(widget).unwrap().get(b"AP").unwrap().clone();
+        let before = doc
+            .get_dictionary(widget)
+            .unwrap()
+            .get(b"AP")
+            .unwrap()
+            .clone();
         let edit = WidgetValueEdit {
             page: 1,
             widget: widget.into(),
@@ -4449,7 +5445,10 @@ mod widget_tests {
         assert!(!applied[0].appearance_regenerated);
         assert_eq!(name_of(&doc, field, b"V").as_deref(), Some("Yes"));
         assert_eq!(name_of(&doc, widget, b"AS").as_deref(), Some("Yes"));
-        assert_eq!(doc.get_dictionary(widget).unwrap().get(b"AP").unwrap(), &before);
+        assert_eq!(
+            doc.get_dictionary(widget).unwrap().get(b"AP").unwrap(),
+            &before
+        );
     }
 
     #[test]
@@ -4537,7 +5536,10 @@ mod widget_tests {
         let edit = WidgetValueEdit {
             page: 1,
             widget: widget.into(),
-            target: WidgetValueTarget::Choice { values: vec![choice_value("Gamma", Some("Gamma"))], options: Vec::new() },
+            target: WidgetValueTarget::Choice {
+                values: vec![choice_value("Gamma", Some("Gamma"))],
+                options: Vec::new(),
+            },
         };
         update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
         assert_eq!(text_of(&doc, widget, b"V").as_deref(), Some("Gamma"));
@@ -4556,9 +5558,8 @@ mod widget_tests {
 
     #[test]
     fn translated_display_keeps_a_pair_export_and_other_entries() {
-        let pair = |export: &str, display: &str| {
-            Object::Array(vec![literal(export), literal(display)])
-        };
+        let pair =
+            |export: &str, display: &str| Object::Array(vec![literal(export), literal(display)]);
         let (mut doc, _field, widget) = choice_document(
             Object::Array(vec![pair("e1", "Alpha"), pair("e2", "Beta")]),
             literal("e2"),
@@ -4569,14 +5570,21 @@ mod widget_tests {
         let edit = WidgetValueEdit {
             page: 1,
             widget: widget.into(),
-            target: WidgetValueTarget::Choice { values: vec![choice_value("Beta2", Some("Beta2"))], options: Vec::new() },
+            target: WidgetValueTarget::Choice {
+                values: vec![choice_value("Beta2", Some("Beta2"))],
+                options: Vec::new(),
+            },
         };
         update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
         assert_eq!(text_of(&doc, widget, b"V").as_deref(), Some("Beta2"));
         let after = opt_array(&doc, widget);
         assert_eq!(after[0], before[0], "an unselected option keeps its pair");
         let translated = after[1].as_array().unwrap();
-        assert_eq!(translated[0], literal("e2"), "the export value is preserved");
+        assert_eq!(
+            translated[0],
+            literal("e2"),
+            "the export value is preserved"
+        );
         assert_eq!(translated[1], literal("Beta2"));
         let content = appearance_content(&doc, widget);
         // A list box paints every row from /Opt, so the new label is the row
@@ -4666,10 +5674,17 @@ mod widget_tests {
         let edit = WidgetValueEdit {
             page: 1,
             widget: widget.into(),
-            target: WidgetValueTarget::Choice { values: vec![choice_value("deux", None)], options: Vec::new() },
+            target: WidgetValueTarget::Choice {
+                values: vec![choice_value("deux", None)],
+                options: Vec::new(),
+            },
         };
         update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
-        assert_eq!(opt_array(&doc, widget), before, "/Opt keeps the source label");
+        assert_eq!(
+            opt_array(&doc, widget),
+            before,
+            "/Opt keeps the source label"
+        );
         let content = appearance_content(&doc, widget);
         assert!(content.contains("(two) Tj"), "{content}");
     }
@@ -4685,7 +5700,10 @@ mod widget_tests {
         let edit = WidgetValueEdit {
             page: 1,
             widget: widget.into(),
-            target: WidgetValueTarget::Choice { values: vec![choice_value("deux", Some("deux"))], options: Vec::new() },
+            target: WidgetValueTarget::Choice {
+                values: vec![choice_value("deux", Some("deux"))],
+                options: Vec::new(),
+            },
         };
         update_widget_values(&mut doc, &[edit], &FontSearch::default()).unwrap();
         let content = appearance_content(&doc, widget);
@@ -4710,9 +5728,8 @@ mod widget_tests {
 
     #[test]
     fn choice_options_reads_every_entry_with_its_index() {
-        let pair = |export: &str, display: &str| {
-            Object::Array(vec![literal(export), literal(display)])
-        };
+        let pair =
+            |export: &str, display: &str| Object::Array(vec![literal(export), literal(display)]);
         let (doc, _, widget) = choice_document(
             Object::Array(vec![literal("one"), pair("e2", "Two"), literal("three")]),
             literal("one"),
@@ -4723,7 +5740,11 @@ mod widget_tests {
         assert_eq!(
             options
                 .iter()
-                .map(|option| (option.index, option.export.as_str(), option.display.as_str()))
+                .map(|option| (
+                    option.index,
+                    option.export.as_str(),
+                    option.display.as_str()
+                ))
                 .collect::<Vec<_>>(),
             vec![(0, "one", "one"), (1, "e2", "Two"), (2, "three", "three")]
         );
@@ -4773,9 +5794,8 @@ mod widget_tests {
 
     #[test]
     fn option_translation_keeps_a_pair_export() {
-        let pair = |export: &str, display: &str| {
-            Object::Array(vec![literal(export), literal(display)])
-        };
+        let pair =
+            |export: &str, display: &str| Object::Array(vec![literal(export), literal(display)]);
         let (mut doc, _field, widget) = choice_document(
             Object::Array(vec![pair("e1", "Alpha"), pair("e2", "Beta")]),
             literal("e2"),
@@ -4904,7 +5924,10 @@ mod widget_tests {
             "the shared object keeps its original labels"
         );
         let shadow = doc.get_dictionary(widget).unwrap().get(b"Opt").unwrap();
-        assert!(matches!(shadow, Object::Array(_)), "the field gets its own array");
+        assert!(
+            matches!(shadow, Object::Array(_)),
+            "the field gets its own array"
+        );
         assert_eq!(
             opt_pairs(&doc, widget),
             vec![
@@ -4976,10 +5999,7 @@ mod inline_tests {
     }
 
     fn inline_dict(doc: &Document, page: ObjectId, index: usize) -> Dictionary {
-        page_annots(doc, page)[index]
-            .as_dict()
-            .unwrap()
-            .clone()
+        page_annots(doc, page)[index].as_dict().unwrap().clone()
     }
 
     fn ap_content(doc: &Document, dict: &Dictionary) -> String {
@@ -5033,10 +6053,7 @@ mod inline_tests {
         let page_before = doc.get_dictionary(page).unwrap().clone();
         let found = page_annotations(&doc, 1, page);
         assert_eq!(found.len(), 2);
-        assert_eq!(
-            found[0].object,
-            AnnotationTarget::Inline { page, index: 0 }
-        );
+        assert_eq!(found[0].object, AnnotationTarget::Inline { page, index: 0 });
         assert_eq!(found[0].object.label(), "annots[0]");
         assert!(matches!(found[1].object, AnnotationTarget::Indirect(_)));
 
@@ -5177,10 +6194,16 @@ mod inline_tests {
         assert_eq!(applied.len(), 1);
         assert!(applied[0].appearance_regenerated);
         let dict = inline_dict(&doc, page_id, 0);
-        assert_eq!(contents_of_field(&dict, &doc, b"V").as_deref(), Some("Alice"));
+        assert_eq!(
+            contents_of_field(&dict, &doc, b"V").as_deref(),
+            Some("Alice")
+        );
         let content = ap_content(&doc, &dict);
         assert!(content.contains("(Alice) Tj"), "{content}");
-        assert!(matches!(page_annots(&doc, page_id)[0], Object::Dictionary(_)));
+        assert!(matches!(
+            page_annots(&doc, page_id)[0],
+            Object::Dictionary(_)
+        ));
     }
 
     fn contents_of_field(dict: &Dictionary, doc: &Document, key: &[u8]) -> Option<String> {
@@ -5248,7 +6271,10 @@ mod inline_tests {
         assert_eq!(applied.len(), 1);
         assert!(applied[0].appearance_regenerated);
         let dict = inline_dict(&doc, page_id, 0);
-        assert_eq!(contents_of_field(&dict, &doc, b"V").as_deref(), Some("gamma"));
+        assert_eq!(
+            contents_of_field(&dict, &doc, b"V").as_deref(),
+            Some("gamma")
+        );
         let indices = dict
             .get(b"I")
             .unwrap()

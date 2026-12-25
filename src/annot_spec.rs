@@ -7,6 +7,7 @@
 //!   "annotations": [ { "type": "highlight", "page": 1, "rects": [[..]] } ],
 //!   "edits":  [ { "id": [12, 0], "contents": "note", "color": [1,0,0],
 //!                 "opacity": 0.5, "width": 1.5, "style": "S",
+//!                 "strokes": [[[72,72],[120,100]]],
 //!                 "flags": 4, "regenerateAppearance": true } ],
 //!   "deletes": [ [14, 0] ]
 //! }
@@ -16,8 +17,7 @@ use torcular_syntax::lopdf::{Document, ObjectId};
 use torcular_syntax::Object;
 
 use crate::annot_model::{
-    create_annotation, delete_annotation, update_annotation, AnnotEdit, AnnotSubtype,
-    NewAnnotation,
+    create_annotation, delete_annotation, update_annotation, AnnotEdit, AnnotSubtype, NewAnnotation,
 };
 fn json_rect(value: &serde_json::Value) -> Result<[f32; 4], String> {
     let array = value.as_array().ok_or("rect must be an array")?;
@@ -30,7 +30,6 @@ fn json_rect(value: &serde_json::Value) -> Result<[f32; 4], String> {
     }
     Ok(rect)
 }
-
 
 fn json_colour(value: Option<&serde_json::Value>) -> [f32; 3] {
     let mut colour = [0.0f32; 3];
@@ -57,7 +56,10 @@ pub fn apply_annotation_spec(
             .get("type")
             .and_then(|value| value.as_str())
             .ok_or("annotation needs a type")?;
-        let page = entry.get("page").and_then(|value| value.as_u64()).unwrap_or(1) as u32;
+        let page = entry
+            .get("page")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(1) as u32;
         let rect = match entry.get("rect") {
             Some(value) => Some(json_rect(value)?),
             None => None,
@@ -163,6 +165,10 @@ pub fn apply_annotation_spec(
                         .get("width")
                         .and_then(|value| value.as_f64())
                         .unwrap_or(2.0) as f32,
+                    opacity: entry
+                        .get("opacity")
+                        .and_then(|value| value.as_f64())
+                        .unwrap_or(1.0) as f32,
                     contents: entry
                         .get("contents")
                         .and_then(|value| value.as_str())
@@ -252,11 +258,8 @@ pub fn apply_annotation_spec(
                         })
                 });
                 let line = line.or_else(|| {
-                    (points.len() >= 2).then(|| {
-                        [
-                            points[0][0], points[0][1], points[1][0], points[1][1],
-                        ]
-                    })
+                    (points.len() >= 2)
+                        .then(|| [points[0][0], points[0][1], points[1][0], points[1][1]])
                 });
                 let line_endings = entry.get("lineEndings").and_then(|value| {
                     let array = value.as_array()?;
@@ -354,6 +357,35 @@ pub fn apply_annotation_spec(
                     .and_then(|value| value.as_str())
                     .map(str::to_string),
                 rect: entry.get("rect").map(json_rect).transpose()?,
+                strokes: entry
+                    .get("strokes")
+                    .and_then(|value| value.as_array())
+                    .map(|strokes| {
+                        strokes
+                            .iter()
+                            .map(|stroke| {
+                                let stroke = stroke
+                                    .as_array()
+                                    .ok_or_else(|| "stroke must be an array".to_string())?;
+                                stroke
+                                    .iter()
+                                    .map(|point| {
+                                        let point = point
+                                            .as_array()
+                                            .ok_or_else(|| "point must be an array".to_string())?;
+                                        if point.len() != 2 {
+                                            return Err("point needs x and y".to_string());
+                                        }
+                                        Ok([
+                                            point[0].as_f64().unwrap_or(0.0) as f32,
+                                            point[1].as_f64().unwrap_or(0.0) as f32,
+                                        ])
+                                    })
+                                    .collect::<Result<Vec<_>, String>>()
+                            })
+                            .collect::<Result<Vec<_>, String>>()
+                    })
+                    .transpose()?,
                 regenerate_appearance: entry
                     .get("regenerateAppearance")
                     .and_then(|value| value.as_bool())
