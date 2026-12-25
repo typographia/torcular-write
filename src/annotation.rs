@@ -101,9 +101,11 @@ pub fn create_free_text_annotation(
         "F" => Object::Integer(4), // Print: the annotation paints on screen and paper.
         "DA" => Object::String(
             format!(
-                "/Helv {} {} g",
+                "/Helv {} {} {} {} rg",
                 spec.font_size,
-                spec.text_color[0]
+                spec.text_color[0],
+                spec.text_color[1],
+                spec.text_color[2]
             )
             .into_bytes().into(),
             StringFormat::Literal,
@@ -115,6 +117,9 @@ pub fn create_free_text_annotation(
     };
     if let Some(background) = spec.background {
         annot.set("MK", mark_dictionary(&annot, background, spec.border));
+    }
+    if !spec.text.is_empty() {
+        annot.set("Contents", pdf_text_string(&spec.text));
     }
     let annot_id = document.add_object(annot);
 
@@ -1869,6 +1874,163 @@ fn pdf_text_string(text: &str) -> Object {
     Object::String(bytes.into(), StringFormat::Literal)
 }
 
+/// Rewrites an existing FreeText annotation's text, rectangle, font size or
+/// text colour and rebuilds its `/AP /N` appearance in place.
+///
+/// `rect` is PDF user space `[x0, y0, x1, y1]`.  Omitted fields keep the
+/// annotation's current values from `/Rect`, `/Contents`, `/DA` and `/MK`;
+/// `/Contents` is kept in sync with the generated appearance so a viewer can
+/// re-open and edit the annotation later.
+pub fn update_free_text_annotation(
+    document: &mut Document,
+    annot_id: ObjectId,
+    text: Option<&str>,
+    rect: Option<[f32; 4]>,
+    font_size: Option<f32>,
+    text_color: Option<[f32; 3]>,
+) -> Result<(), String> {
+    let dict = document
+        .get_dictionary(annot_id)
+        .map_err(|error| format!("annotation {annot_id:?}: {error}"))?
+        .clone();
+    let subtype = dict
+        .get_deref(b"Subtype", document)
+        .ok()
+        .and_then(|value| value.as_name().ok())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .unwrap_or_default();
+    if subtype != "FreeText" {
+        return Err(format!(
+            "annotation {annot_id:?} is {subtype}, not FreeText"
+        ));
+    }
+    let existing_rect = dict
+        .get_deref(b"Rect", document)
+        .ok()
+        .and_then(|value| value.as_array().ok())
+        .and_then(|array| {
+            let values = array
+                .iter()
+                .filter_map(|value| {
+                    document
+                        .dereference(value)
+                        .ok()
+                        .and_then(|(_, value)| value.as_float().ok())
+                })
+                .collect::<Vec<_>>();
+            (values.len() >= 4).then(|| {
+                [
+                    values[0].min(values[2]),
+                    values[1].min(values[3]),
+                    values[0].max(values[2]),
+                    values[1].max(values[3]),
+                ]
+            })
+        });
+    let rect = match rect {
+        Some(rect) => {
+            if rect[0] >= rect[2] || rect[1] >= rect[3] {
+                return Err(format!("invalid FreeText /Rect {rect:?}"));
+            }
+            rect
+        }
+        None => existing_rect.ok_or_else(|| {
+            format!("FreeText annotation {annot_id:?} has no usable /Rect")
+        })?,
+    };
+    let da = dict
+        .get_deref(b"DA", document)
+        .ok()
+        .and_then(|value| value.as_str().ok())
+        .map(decode_pdf_string)
+        .unwrap_or_default();
+    let style = parse_default_appearance(&da);
+    let existing_text = dict
+        .get_deref(b"Contents", document)
+        .ok()
+        .and_then(|value| value.as_str().ok())
+        .map(decode_pdf_string)
+        .unwrap_or_default();
+    let text = text.map(str::to_owned).unwrap_or(existing_text);
+    let font_size = font_size.unwrap_or(if style.size > 0.0 {
+        style.size
+    } else {
+        12.0
+    });
+    if !font_size.is_finite() || font_size <= 0.0 {
+        return Err("FontSize must be a positive finite number".to_string());
+    }
+    let text_color = text_color.unwrap_or_else(|| style.colour.unwrap_or([0.0, 0.0, 0.0]));
+    let (background, border) = dict
+        .get_deref(b"MK", document)
+        .ok()
+        .and_then(|value| value.as_dict().ok())
+        .map(|mk| {
+            (
+                annotation_colour(document, mk, b"BG"),
+                annotation_colour(document, mk, b"BC"),
+            )
+        })
+        .unwrap_or((None, None));
+    let border_width = border_width(document, &dict);
+    let align = dict
+        .get_deref(b"Q", document)
+        .ok()
+        .and_then(|value| value.as_i64().ok())
+        .unwrap_or(0)
+        .clamp(0, 2) as u8;
+    let spec = FreeTextAnnotation {
+        page: 1,
+        rect,
+        text: text.clone(),
+        font_size,
+        text_color,
+        background,
+        border,
+        border_width,
+        align,
+    };
+    let width = rect[2] - rect[0];
+    let height = rect[3] - rect[1];
+    let font_id = document.add_object(dictionary! {
+        "Type" => Object::Name(b"Font".to_vec().into()),
+        "Subtype" => Object::Name(b"Type1".to_vec().into()),
+        "BaseFont" => Object::Name(b"Helvetica".to_vec().into()),
+        "Encoding" => Object::Name(b"WinAnsiEncoding".to_vec().into()),
+    });
+    let appearance_id = document.add_object(Stream::new(
+        appearance_dictionary(width, height, appearance_resources(font_id)),
+        generate_free_text_appearance(&spec),
+    ));
+    let mut dict = dict;
+    dict.set("Rect", Object::Array(rect_objects(&rect)));
+    dict.set("Contents", pdf_text_string(&text));
+    dict.set(
+        "DA",
+        Object::String(
+            format!(
+                "/Helv {} {} {} {} rg",
+                font_size, text_color[0], text_color[1], text_color[2]
+            )
+            .into_bytes()
+            .into(),
+            StringFormat::Literal,
+        ),
+    );
+    let mut appearance = dict
+        .get_deref(b"AP", document)
+        .ok()
+        .and_then(|value| value.as_dict().ok())
+        .cloned()
+        .unwrap_or_default();
+    appearance.set("N", Object::Reference(appearance_id));
+    dict.set("AP", Object::Dictionary(appearance));
+    *document
+        .get_dictionary_mut(annot_id)
+        .map_err(|error| format!("annotation {annot_id:?}: {error}"))? = dict;
+    Ok(())
+}
+
 /// One annotation /Subtype /Widget with the form properties the
 /// translation pass needs to classify it.  Field attributes follow the
 /// /Parent chain (ISO 32000-1 12.7.3.1).
@@ -3294,6 +3456,83 @@ mod tests {
             panic!("annots array")
         };
         assert_eq!(annots.len(), 1);
+    }
+
+    #[test]
+    fn free_text_creation_stores_contents_and_da_text_colour() {
+        let mut document = sample_pdf().document().unwrap();
+        let mut spec = spec();
+        spec.text_color = [0.0, 0.5, 1.0];
+        let created = create_free_text_annotation(&mut document, &spec).unwrap();
+        let annot = document.get_dictionary(created.annotation).unwrap();
+        assert_eq!(
+            annot
+                .get_deref(b"Contents", &document)
+                .unwrap()
+                .as_str()
+                .map(decode_pdf_string)
+                .unwrap(),
+            "translated text"
+        );
+        let da = annot
+            .get_deref(b"DA", &document)
+            .unwrap()
+            .as_str()
+            .map(decode_pdf_string)
+            .unwrap();
+        assert!(da.contains("0 0.5 1 rg"), "{da}");
+    }
+
+    #[test]
+    fn update_free_text_rewrites_contents_rect_colour_and_appearance() {
+        let mut document = sample_pdf().document().unwrap();
+        let created = create_free_text_annotation(&mut document, &spec()).unwrap();
+        update_free_text_annotation(
+            &mut document,
+            created.annotation,
+            Some("Bonjour"),
+            Some([100.0, 500.0, 360.0, 560.0]),
+            Some(14.0),
+            Some([0.0, 1.0, 0.0]),
+        )
+        .unwrap();
+        let annot = document.get_dictionary(created.annotation).unwrap();
+        assert_eq!(
+            annot
+                .get_deref(b"Contents", &document)
+                .unwrap()
+                .as_str()
+                .map(decode_pdf_string)
+                .unwrap(),
+            "Bonjour"
+        );
+        let rect = annot
+            .get_deref(b"Rect", &document)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_float().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(rect, vec![100.0, 500.0, 360.0, 560.0]);
+        let da = annot
+            .get_deref(b"DA", &document)
+            .unwrap()
+            .as_str()
+            .map(decode_pdf_string)
+            .unwrap();
+        assert!(da.contains("/Helv 14 "), "{da}");
+        assert!(da.contains("0 1 0 rg"), "{da}");
+        let ap = annot.get_deref(b"AP", &document).unwrap().as_dict().unwrap();
+        let Object::Reference(stream_id) = ap.get(b"N").unwrap() else {
+            panic!("AP /N is a reference");
+        };
+        let Object::Stream(stream) = document.get_object(*stream_id).unwrap() else {
+            panic!("AP /N is a stream");
+        };
+        let content = String::from_utf8_lossy(&stream.get_plain_content().unwrap()).into_owned();
+        assert!(content.contains("(Bonjour)"), "{content}");
+        assert!(content.contains("/Helv 14.00 Tf"), "{content}");
     }
 
     #[test]

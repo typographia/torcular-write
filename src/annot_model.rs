@@ -172,6 +172,9 @@ pub struct Annotation {
     pub uri: Option<String>,
     /// `/AP /N` when it is a single form stream.
     pub appearance: Option<ObjectId>,
+    /// `/InkList` strokes in page space, kept so appearance regeneration
+    /// repaints an Ink annotation from its original geometry.
+    pub strokes: Vec<Vec<[f32; 2]>>,
 }
 
 impl Default for Annotation {
@@ -188,6 +191,7 @@ impl Default for Annotation {
             author: None,
             uri: None,
             appearance: None,
+            strokes: Vec::new(),
         }
     }
 }
@@ -335,6 +339,23 @@ fn annotation_from_dict(document: &Document, dict: &Dictionary) -> Result<Annota
         .and_then(|value| value.as_dict().ok())
         .and_then(|ap| ap.get_deref(b"N", document).ok())
         .and_then(|value| value.as_reference().ok());
+    let strokes = dict
+        .get_deref(b"InkList", document)
+        .ok()
+        .and_then(|value| value.as_array().ok())
+        .map(|list| {
+            list.iter()
+                .filter_map(|stroke| {
+                    let values = float_array(document, stroke);
+                    let points: Vec<[f32; 2]> = values
+                        .chunks_exact(2)
+                        .map(|point| [point[0], point[1]])
+                        .collect();
+                    (!points.is_empty()).then_some(points)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Ok(Annotation {
         subtype,
         rect,
@@ -347,6 +368,7 @@ fn annotation_from_dict(document: &Document, dict: &Dictionary) -> Result<Annota
         author: text_of(document, dict, b"T"),
         uri,
         appearance,
+        strokes,
     })
 }
 
@@ -608,6 +630,7 @@ pub fn create_annotation(
         author: spec.author.clone(),
         uri: spec.uri.clone(),
         appearance: None,
+        strokes: spec.strokes.clone(),
     };
     let mut annot = dictionary! {
         "Type" => Object::Name(b"Annot".to_vec().into()),
@@ -802,6 +825,7 @@ fn build_appearance(
         subtype: AnnotSubtype::parse(&model.subtype).unwrap_or(AnnotSubtype::Square),
         rect: model.rect,
         rects: model.quad_points.clone(),
+        strokes: model.strokes.clone(),
         colour: model.colour.unwrap_or([1.0, 0.0, 0.0]),
         opacity: model.opacity.unwrap_or(1.0),
         border_width: model.border.width,
@@ -1396,5 +1420,41 @@ mod tests {
         assert_eq!(model.contents.as_deref(), Some("line"));
         assert_eq!(model.author.as_deref(), Some("writer"));
         assert_eq!(model.flags, 4);
+    }
+
+    #[test]
+    fn ink_appearance_regenerates_from_its_stored_strokes() {
+        let mut document = sample_pdf().document().unwrap();
+        let created = create_annotation(
+            &mut document,
+            &NewAnnotation {
+                subtype: AnnotSubtype::Ink,
+                rect: [50.0, 50.0, 150.0, 100.0],
+                strokes: vec![vec![[60.0, 60.0], [140.0, 90.0]]],
+                colour: [0.0, 0.0, 0.0],
+                border_width: 1.0,
+                ..NewAnnotation::default()
+            },
+        )
+        .unwrap();
+        let model = read_annotation(&document, 1, created.annotation).unwrap();
+        assert_eq!(model.strokes, vec![vec![[60.0, 60.0], [140.0, 90.0]]]);
+        update_annotation(
+            &mut document,
+            created.annotation,
+            AnnotEdit {
+                colour: Some([1.0, 0.0, 0.0]),
+                opacity: Some(0.5),
+                border_width: Some(3.0),
+                regenerate_appearance: true,
+                ..AnnotEdit::default()
+            },
+        )
+        .unwrap();
+        let content = ap_content(&document, created.annotation);
+        assert!(content.contains("1.000 0.000 0.000 RG"), "{content}");
+        assert!(content.contains("3.000 w"), "{content}");
+        assert!(content.contains("10.000 10.000 m"), "{content}");
+        assert!(content.contains("90.000 40.000 l"), "{content}");
     }
 }
