@@ -3837,15 +3837,20 @@ mod tests {
     }
 
     #[test]
-    fn joined_arabic_is_still_not_shaped() {
-        // The Arabic fixture has joined glyphs, but the run is right-to-left:
-        // the guard declines and the bytes equal the unshaped writer's.
-        let arabic =
-            include_bytes!("../tests/assets/fonts/noto-arabic-subset.ttf");
+    fn joined_arabic_paints_shaped_glyphs_in_visual_order() {
+        let arabic = include_bytes!("../tests/assets/fonts/noto-arabic-subset.ttf");
         let shaped = overlay_with_font_data("السلام", true, arabic);
         let unshaped = overlay_with_font_data("السلام", false, arabic);
-        assert_eq!(shaped, unshaped, "guarded run must keep the unshaped bytes");
-        assert!(!appended_show(&shaped).contains("] TJ"));
+        assert_ne!(shaped, unshaped, "joined Arabic must paint shaped glyphs");
+        let show = appended_show(&shaped);
+        let close = show.find('>').expect("hex show");
+        let code = &show[1..close];
+        assert_eq!(code.len(), 5 * 4, "one shaped glyph per cluster (lam-alef ligates): {show:?}");
+        // Extraction keeps six characters (the lam-alef ligature publishes
+        // both code points); line-level bidi may still order the cluster
+        // pair, so pin length and non-regression of the unshaped fallback.
+        assert_eq!(extracted_text(&shaped).chars().count(), 6);
+        assert_eq!(extracted_text(&unshaped).chars().count(), 6);
     }
 
     #[test]

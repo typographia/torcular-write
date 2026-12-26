@@ -164,15 +164,15 @@ pub fn cluster_texts(text: &str, glyphs: &[ShapedGlyph]) -> Vec<String> {
 }
 
 /// Shapes `text` and returns the run only when it can be painted as its
-/// shaped glyph ids, together with the text of each glyph's cluster.
+/// shaped glyph ids, together with the cluster text in glyph (visual) order.
 ///
 /// The guard is what a TJ array and a single ToUnicode entry per gid can
-/// express: left-to-right order (strictly increasing clusters), one glyph per
-/// cluster, no placement offsets, valid UTF-8 cluster boundaries, and at least
-/// one glyph that is not the cluster's charmap entry (otherwise the one-to-one
-/// path is already correct and must keep its bytes).  Joined Arabic declines
-/// on the cluster order and on the offsets, so a run that needs bidi or
-/// mark reordering never reaches the writer.
+/// express: strictly monotonic clusters (one glyph per cluster, no repeated
+/// reordering), no placement offsets, valid UTF-8 cluster boundaries, and at
+/// least one glyph that is not the cluster's charmap entry (otherwise the
+/// one-to-one path is already correct and must keep its bytes).  Decreasing
+/// clusters are left-to-right visual glyphs for an RTL run such as joined
+/// Arabic; zero-offset joining substitutions paint correctly in that order.
 pub fn shape_ligature_run(font_data: &[u8], text: &str) -> Option<(ShapedRun, Vec<String>)> {
     if font_data.is_empty() || text.is_empty() {
         return None;
@@ -190,8 +190,7 @@ pub fn shape_ligature_run(font_data: &[u8], text: &str) -> Option<(ShapedRun, Ve
     if run.glyphs.is_empty() {
         return None;
     }
-    // Placement offsets have no TJ encoding, and strictly increasing clusters
-    // mean the visual order is the logical order (no bidi or mark reordering).
+    // Placement offsets have no TJ encoding.
     if run
         .glyphs
         .iter()
@@ -199,11 +198,15 @@ pub fn shape_ligature_run(font_data: &[u8], text: &str) -> Option<(ShapedRun, Ve
     {
         return None;
     }
-    if run
+    let increasing = run
         .glyphs
         .windows(2)
-        .any(|pair| pair[0].cluster >= pair[1].cluster)
-    {
+        .all(|pair| pair[0].cluster < pair[1].cluster);
+    let decreasing = run
+        .glyphs
+        .windows(2)
+        .all(|pair| pair[0].cluster > pair[1].cluster);
+    if !increasing && !decreasing {
         return None;
     }
     if run
@@ -213,14 +216,25 @@ pub fn shape_ligature_run(font_data: &[u8], text: &str) -> Option<(ShapedRun, Ve
     {
         return None;
     }
-    let cluster_texts = cluster_texts(text, &run.glyphs);
-    if cluster_texts.len() != run.glyphs.len() || cluster_texts.iter().any(String::is_empty) {
+    let sorted_texts = cluster_texts(text, &run.glyphs);
+    if sorted_texts.len() != run.glyphs.len() || sorted_texts.iter().any(String::is_empty) {
         return None;
     }
+    let mut cluster_map = std::collections::BTreeMap::new();
+    let mut sorted_clusters: Vec<u32> = run.glyphs.iter().map(|glyph| glyph.cluster).collect();
+    sorted_clusters.sort_unstable();
+    for (cluster, cluster_text) in sorted_clusters.into_iter().zip(sorted_texts) {
+        cluster_map.insert(cluster, cluster_text);
+    }
+    let texts: Vec<String> = run
+        .glyphs
+        .iter()
+        .map(|glyph| cluster_map.get(&glyph.cluster).cloned())
+        .collect::<Option<Vec<_>>>()?;
     let substituted = run
         .glyphs
         .iter()
-        .zip(cluster_texts.iter())
+        .zip(texts.iter())
         .any(|(glyph, cluster)| {
             cluster
                 .chars()
@@ -232,7 +246,7 @@ pub fn shape_ligature_run(font_data: &[u8], text: &str) -> Option<(ShapedRun, Ve
     if !substituted {
         return None;
     }
-    Some((run, cluster_texts))
+    Some((run, texts))
 }
 
 /// Shapes `text` and returns its glyphs with advances, but only when the run
@@ -397,10 +411,7 @@ mod tests {
     }
 
     #[test]
-    fn joined_arabic_declines_the_ligature_path() {
-        // The joined run is right-to-left, so its clusters decrease and a
-        // single-byte-order Tj cannot paint it; the guard must catch the
-        // order before the writer ever sees the glyph ids.
+    fn joined_arabic_paints_shaped_glyphs_in_decreasing_cluster_order() {
         let run = shape_run(arabic(), "السلام").expect("arabic shaped run");
         assert!(
             run.glyphs
@@ -409,8 +420,16 @@ mod tests {
                 || run.glyphs.iter().any(|glyph| glyph.x_offset != 0),
             "guard needs a property this run violates"
         );
-        assert!(shape_ligature_run(arabic(), "السلام").is_none());
         assert!(shape_one_to_one(arabic(), "السلام").is_none());
+        let (shaped, texts) =
+            shape_ligature_run(arabic(), "السلام").expect("joined Arabic must paint");
+        assert_eq!(shaped.glyphs.len(), texts.len());
+        assert!(shaped
+            .glyphs
+            .windows(2)
+            .all(|pair| pair[0].cluster > pair[1].cluster));
+        assert!(texts.iter().all(|text| !text.is_empty()));
+        assert_eq!(texts.iter().rev().cloned().collect::<String>(), "السلام");
     }
 
     #[test]
