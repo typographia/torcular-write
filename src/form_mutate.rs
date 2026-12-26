@@ -783,6 +783,12 @@ pub fn apply_field_mutation(
     if let Some(flags) = mutation.flags {
         dictionary_mut(document, field_id)?.set("Ff", Object::Integer(i64::from(flags)));
     }
+    if let Some(annotation_flags) = mutation.annotation_flags {
+        for widget_id in &widget_ids {
+            dictionary_mut(document, *widget_id)?
+                .set("F", Object::Integer(i64::from(annotation_flags)));
+        }
+    }
     if let Some(max_len) = mutation.max_len {
         let dict = dictionary_mut(document, field_id)?;
         if max_len == 0 {
@@ -2698,6 +2704,35 @@ mod tests {
             .unwrap();
         assert_eq!(mk.get(b"CA").unwrap().as_str().unwrap(), b"Go".as_slice());
         assert!(mk.get(b"BG").is_ok());
+    }
+
+    #[test]
+    fn annotation_flags_mutation_writes_widget_visibility_flags() {
+        let input = form_fixture();
+        let mut document = input.document().unwrap();
+        let mutation = FieldMutation {
+            annotation_flags: Some(2 | 32),
+            ..FieldMutation::new("rich")
+        };
+        apply_field_mutation(&mut document, &mutation).unwrap();
+        assert_eq!(
+            field_dict(&document, "rich")
+                .get(b"F")
+                .unwrap()
+                .as_i64()
+                .unwrap(),
+            34
+        );
+        let bytes = write_with_form_state(&input, &[], &[mutation], false, false).unwrap();
+        let reloaded = PdfFile::from_bytes(bytes).document().unwrap();
+        assert_eq!(
+            field_dict(&reloaded, "rich")
+                .get(b"F")
+                .unwrap()
+                .as_i64()
+                .unwrap(),
+            34
+        );
     }
 
     #[test]
