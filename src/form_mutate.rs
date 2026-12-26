@@ -1685,6 +1685,16 @@ fn apply_page_edits(document: &mut Document, edits: &[PageEdit]) -> Result<(), S
                 crate::pages::insert_blank_page(document, *page, *width, *height)
                     .map_err(|error| error.to_string())?;
             }
+            PageEdit::Rotate {
+                start,
+                end,
+                rotation,
+            } => {
+                for page in *start..=*end {
+                    crate::pages::set_page_rotation(document, page + 1, *rotation)
+                        .map_err(|error| error.to_string())?;
+                }
+            }
         }
     }
     Ok(())
@@ -3734,6 +3744,11 @@ mod tests {
                 width: 150.0,
                 height: 250.0,
             },
+            PageEdit::Rotate {
+                start: 0,
+                end: 1,
+                rotation: 90,
+            },
         ];
         let bytes = write_with_document_state_and_info(
             &input,
@@ -3754,6 +3769,17 @@ mod tests {
         assert_eq!(info.pages[1].page_box.media.right, 100_000_000);
         assert_eq!(info.pages[2].page_box.media.right, 150_000_000);
         assert_eq!(info.pages[2].page_box.media.top, 250_000_000);
+        let rotation_for = |index: usize| {
+            reloaded
+                .get_dictionary(info.pages[index].object_id)
+                .unwrap()
+                .get(b"Rotate")
+                .and_then(Object::as_i64)
+                .unwrap_or(0)
+        };
+        assert_eq!(rotation_for(0), 90);
+        assert_eq!(rotation_for(1), 90);
+        assert_eq!(rotation_for(2), 0);
     }
 
     #[test]

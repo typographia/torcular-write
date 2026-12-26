@@ -200,6 +200,22 @@ pub fn insert_blank_page(
     Ok(position as u32 + 1)
 }
 
+/// Sets the page's effective `/Rotate` to `rotation`, modulo 360.
+pub fn set_page_rotation(dst: &mut Document, page: u32, rotation: i32) -> Result<(), PageError> {
+    if rotation % 90 != 0 {
+        return Err(PageError::InvalidRotation(rotation));
+    }
+    let order: Vec<ObjectId> = dst.get_pages().values().copied().collect();
+    let page_id = *order
+        .get(page.checked_sub(1).ok_or(PageError::PageOutOfRange(page))? as usize)
+        .ok_or(PageError::PageOutOfRange(page))?;
+    let next = i64::from(rotation).rem_euclid(360);
+    dst.get_dictionary_mut(page_id)
+        .map_err(edit)?
+        .set("Rotate", Object::Integer(next));
+    Ok(())
+}
+
 /// Adds `rotation` to the page's effective `/Rotate`, modulo 360
 /// (ISO 32000-1 搂7.7.3.3).
 pub fn rotate_page(dst: &mut Document, page: u32, rotation: i32) -> Result<(), PageError> {
@@ -1327,6 +1343,45 @@ mod tests {
                 .expect("rotate"),
             90
         );
+    }
+
+
+    #[test]
+    fn set_page_rotation_overrides_inherited_rotation() {
+        let mut document = fixture();
+        let pages_id = document
+            .catalog()
+            .expect("catalog")
+            .get(b"Pages")
+            .and_then(Object::as_reference)
+            .expect("root");
+        document
+            .get_dictionary_mut(pages_id)
+            .expect("root dict")
+            .set("Rotate", Object::Integer(90));
+
+        let page = page_ids(&document)[1];
+        set_page_rotation(&mut document, 2, 270).expect("set");
+        assert_eq!(
+            document
+                .get_dictionary(page)
+                .expect("page")
+                .get(b"Rotate")
+                .and_then(Object::as_i64)
+                .expect("rotate"),
+            270
+        );
+        set_page_rotation(&mut document, 2, -90).expect("set");
+        assert_eq!(
+            document
+                .get_dictionary(page)
+                .expect("page")
+                .get(b"Rotate")
+                .and_then(Object::as_i64)
+                .expect("rotate"),
+            270
+        );
+        assert!(set_page_rotation(&mut document, 2, 45).is_err());
     }
 
     #[test]
