@@ -231,6 +231,8 @@ pub struct AnnotEdit {
     pub author: Option<String>,
     /// Replacement `/NM` unique name.
     pub name: Option<String>,
+    /// Replacement `/Subj` subject.
+    pub subject: Option<String>,
     pub rect: Option<[f32; 4]>,
     /// Replacement `/InkList` strokes in PDF page space (Ink only).
     pub strokes: Option<Vec<Vec<[f32; 2]>>>,
@@ -533,6 +535,9 @@ pub fn update_annotation(
     }
     if let Some(name) = &edit.name {
         dict.set("NM", text_string(name));
+    }
+    if let Some(subject) = &edit.subject {
+        dict.set("Subj", text_string(subject));
     }
     if let Some(strokes) = &edit.strokes {
         if subtype != "Ink" {
