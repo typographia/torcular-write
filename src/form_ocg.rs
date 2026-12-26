@@ -69,6 +69,70 @@ fn ocg_names(document: &Document, properties: &Dictionary) -> BTreeMap<String, O
     names
 }
 
+fn set_usage_view_state(
+    document: &mut Document,
+    ocg_id: ObjectId,
+    state: bool,
+) -> Result<(), String> {
+    let Ok(dict) = document.get_dictionary(ocg_id) else {
+        return Ok(());
+    };
+    let Some(usage_object) = dict.get(b"Usage").ok().cloned() else {
+        return Ok(());
+    };
+    let (usage_id, mut usage) = match usage_object {
+        Object::Reference(id) => (
+            Some(id),
+            match document.get_dictionary(id) {
+                Ok(value) => value.clone(),
+                Err(_) => return Ok(()),
+            },
+        ),
+        Object::Dictionary(value) => (None, value),
+        _ => return Ok(()),
+    };
+    let Some(view_object) = usage.get(b"View").ok().cloned() else {
+        return Ok(());
+    };
+    let (view_id, mut view) = match view_object {
+        Object::Reference(id) => (
+            Some(id),
+            match document.get_dictionary(id) {
+                Ok(value) => value.clone(),
+                Err(_) => return Ok(()),
+            },
+        ),
+        Object::Dictionary(value) => (None, value),
+        _ => return Ok(()),
+    };
+    view.set(
+        "ViewState",
+        Object::Name(if state { b"ON".to_vec() } else { b"OFF".to_vec() }.into()),
+    );
+    if let Some(id) = view_id {
+        *document
+            .get_dictionary_mut(id)
+            .map_err(|error| format!("OCG Usage View: {error}"))? = view;
+    } else {
+        usage.set("View", Object::Dictionary(view));
+        if let Some(id) = usage_id {
+            *document
+                .get_dictionary_mut(id)
+                .map_err(|error| format!("OCG Usage: {error}"))? = usage;
+        } else {
+            let mut updated = document
+                .get_dictionary(ocg_id)
+                .map_err(|error| format!("OCG dictionary: {error}"))?
+                .clone();
+            updated.set("Usage", Object::Dictionary(usage));
+            *document
+                .get_dictionary_mut(ocg_id)
+                .map_err(|error| format!("OCG dictionary: {error}"))? = updated;
+        }
+    }
+    Ok(())
+}
+
 fn remove_as_override(config: &mut Dictionary, target: ObjectId) {
     let Some(Object::Array(items)) = config.get(b"AS").ok().cloned() else {
         return;
@@ -243,6 +307,7 @@ pub fn apply_ocg_states(
             off.push(Object::Reference(id));
         }
         remove_as_override(&mut config, id);
+        set_usage_view_state(document, id, state)?;
     }
     if on.is_empty() {
         config.remove(b"ON");
@@ -408,6 +473,60 @@ mod tests {
             .filter_map(|item| item.as_reference().ok())
             .collect();
         assert_eq!(off, vec![ocg_id, ocg_b]);
+    }
+
+    #[test]
+    fn writes_view_usage_state_for_ocgs_with_usage_dictionary() {
+        let (mut document, ocg_id, ocg_b, _) = ocg_document();
+        let view_id = document.add_object(dictionary! {
+            "ViewState" => Object::Name(b"OFF".to_vec().into()),
+        });
+        document
+            .get_dictionary_mut(ocg_id)
+            .unwrap()
+            .set(
+                "Usage",
+                Object::Dictionary(dictionary! {
+                    "View" => Object::Reference(view_id),
+                }),
+            );
+        apply_ocg_states(
+            &mut document,
+            &[OcgStateMutation {
+                name: "Layer A".to_string(),
+                state: true,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            document
+                .get_dictionary(view_id)
+                .unwrap()
+                .get(b"ViewState")
+                .unwrap()
+                .as_name()
+                .unwrap(),
+            b"ON".as_slice()
+        );
+        apply_ocg_states(
+            &mut document,
+            &[OcgStateMutation {
+                name: "Layer A".to_string(),
+                state: false,
+            }],
+        )
+        .unwrap();
+        assert_eq!(
+            document
+                .get_dictionary(view_id)
+                .unwrap()
+                .get(b"ViewState")
+                .unwrap()
+                .as_name()
+                .unwrap(),
+            b"OFF".as_slice()
+        );
+        assert!(document.get_dictionary(ocg_b).is_ok());
     }
 
     #[test]
