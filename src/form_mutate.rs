@@ -13,7 +13,7 @@ use std::io::{Read, Write};
 
 use torcular_content::forms::rich_text_plain;
 use torcular_js::{
-    ChoiceItem, FieldMutation, IconArtwork, OcgStateMutation, PageBoxEdit, PageEdit,
+    AddedField, ChoiceItem, FieldMutation, IconArtwork, OcgStateMutation, PageBoxEdit, PageEdit,
 };
 use torcular_syntax::lopdf::{dictionary, Dictionary, Object, ObjectId, Stream, StringFormat};
 use torcular_syntax::{Document, PdfFile};
@@ -904,7 +904,11 @@ pub fn apply_field_mutation(
     if mutation.remove_field {
         return remove_form_field(document, &mutation.name);
     }
-    let (field_id, _) = find_fillable_field(document, &mutation.name)?;
+    let field_id = if let Some(added) = &mutation.add_field {
+        add_form_field(document, &mutation.name, added, mutation.flags)?
+    } else {
+        find_fillable_field(document, &mutation.name)?.0
+    };
     let field_type = inherited_name(document, field_id, b"FT").unwrap_or_default();
     let is_button = field_type.as_slice() == b"Btn";
     let read_only_before = inherited_read_only(document, field_id);
@@ -1627,6 +1631,202 @@ fn apply_page_box_edits(document: &mut Document, edits: &[PageBoxEdit]) -> Resul
                 continue;
             };
             dictionary_mut(document, *page_id)?.set(key.as_bytes().to_vec(), rect.clone());
+        }
+    }
+    Ok(())
+}
+
+fn add_form_field(
+    document: &mut Document,
+    name: &str,
+    added: &AddedField,
+    mutation_flags: Option<u32>,
+) -> Result<ObjectId, String> {
+    let rect = validate_widget_rect(added.rect)?;
+    let page_number = added.page.saturating_add(1);
+    let page_id = document
+        .get_pages()
+        .get(&page_number)
+        .copied()
+        .ok_or_else(|| format!("doc.addField: page {} does not exist", added.page))?;
+    let (field_type, default_flags) = match added.field_type.as_str() {
+        "text" => (b"Tx".as_slice(), 0u32),
+        "button" => (b"Btn".as_slice(), 0u32),
+        "pushbutton" => (b"Btn".as_slice(), 1u32 << 16),
+        "combobox" => (b"Ch".as_slice(), 1u32 << 17),
+        "listbox" => (b"Ch".as_slice(), 0u32),
+        "signature" => (b"Sig".as_slice(), 0u32),
+        other => {
+            return Err(format!(
+                "doc.addField: unsupported field type {other:?}"
+            ))
+        }
+    };
+    let flags = mutation_flags.unwrap_or(default_flags);
+    let mut dict = Dictionary::new();
+    dict.set("Type", Object::Name(b"Annot".to_vec().into()));
+    dict.set("Subtype", Object::Name(b"Widget".to_vec().into()));
+    dict.set("T", pdf_text_string(name));
+    dict.set(
+        "FT",
+        Object::Name(field_type.to_vec().into()),
+    );
+    dict.set("Rect", pdf_rect_object(rect));
+    dict.set("P", Object::Reference(page_id));
+    dict.set("F", Object::Integer(4));
+    if flags != 0 {
+        dict.set("Ff", Object::Integer(i64::from(flags)));
+    }
+    if field_type != b"Sig" {
+        dict.set(
+            "DA",
+            pdf_text_string("/Helv 0 Tf 0 g"),
+        );
+    }
+    if field_type == b"Btn" && flags & (1 << 16) == 0 {
+        dict.set("V", Object::Name(b"Off".to_vec().into()));
+        dict.set(
+            "Opt",
+            Object::Array(vec![pdf_text_string("Yes")]),
+        );
+    }
+    let field_id = document.add_object(Object::Dictionary(dict));
+    append_dict_array_object(document, page_id, b"Annots", Object::Reference(field_id))?;
+    let acroform_id = ensure_acroform(document)?;
+    append_dict_array_object(
+        document,
+        acroform_id,
+        b"Fields",
+        Object::Reference(field_id),
+    )?;
+    Ok(field_id)
+}
+
+fn ensure_acroform(document: &mut Document) -> Result<ObjectId, String> {
+    let existing = document
+        .catalog()
+        .ok()
+        .and_then(|catalog| catalog.get(b"AcroForm").ok().cloned());
+    let acroform_id = match existing {
+        Some(Object::Reference(id)) => id,
+        Some(Object::Dictionary(dict)) => {
+            let id = document.add_object(Object::Dictionary(dict));
+            document
+                .catalog_mut()
+                .map_err(|error| format!("catalog: {error}"))?
+                .set("AcroForm", Object::Reference(id));
+            id
+        }
+        Some(_) => return Err("doc.addField: /AcroForm is not a dictionary".to_string()),
+        None => {
+            let id = document.add_object(Dictionary::new());
+            document
+                .catalog_mut()
+                .map_err(|error| format!("catalog: {error}"))?
+                .set("AcroForm", Object::Reference(id));
+            id
+        }
+    };
+    let has_da = document
+        .get_dictionary(acroform_id)
+        .ok()
+        .is_some_and(|dict| dict.get(b"DA").is_ok());
+    if !has_da {
+        dictionary_mut(document, acroform_id)?.set(
+            "DA",
+            pdf_text_string("/Helv 0 Tf 0 g"),
+        );
+    }
+    ensure_helv_font_resource(document, acroform_id)?;
+    Ok(acroform_id)
+}
+
+fn ensure_helv_font_resource(document: &mut Document, acroform_id: ObjectId) -> Result<(), String> {
+    let dr = document
+        .get_dictionary(acroform_id)
+        .map_err(|error| format!("AcroForm: {error}"))?
+        .get(b"DR")
+        .ok()
+        .cloned();
+    let dr_id = match dr {
+        Some(Object::Reference(id)) => id,
+        Some(Object::Dictionary(dict)) => {
+            let id = document.add_object(Object::Dictionary(dict));
+            dictionary_mut(document, acroform_id)?.set("DR", Object::Reference(id));
+            id
+        }
+        _ => {
+            let id = document.add_object(Dictionary::new());
+            dictionary_mut(document, acroform_id)?.set("DR", Object::Reference(id));
+            id
+        }
+    };
+    let fonts = document
+        .get_dictionary(dr_id)
+        .map_err(|error| format!("AcroForm DR: {error}"))?
+        .get(b"Font")
+        .ok()
+        .cloned();
+    let has_helv = match &fonts {
+        Some(Object::Reference(id)) => document
+            .get_dictionary(*id)
+            .ok()
+            .is_some_and(|dict| dict.get(b"Helv").is_ok()),
+        Some(Object::Dictionary(dict)) => dict.get(b"Helv").is_ok(),
+        _ => false,
+    };
+    if has_helv {
+        return Ok(());
+    }
+    let font_id = document.add_object(dictionary! {
+        "Type" => Object::Name(b"Font".to_vec().into()),
+        "Subtype" => Object::Name(b"Type1".to_vec().into()),
+        "BaseFont" => Object::Name(b"Helvetica".to_vec().into()),
+    });
+    match fonts {
+        Some(Object::Reference(id)) => {
+            dictionary_mut(document, id)?.set("Helv", Object::Reference(font_id));
+        }
+        Some(Object::Dictionary(mut dict)) => {
+            dict.set("Helv", Object::Reference(font_id));
+            dictionary_mut(document, dr_id)?.set("Font", Object::Dictionary(dict));
+        }
+        _ => {
+            let mut font_dict = Dictionary::new();
+            font_dict.set("Helv", Object::Reference(font_id));
+            dictionary_mut(document, dr_id)?.set("Font", Object::Dictionary(font_dict));
+        }
+    }
+    Ok(())
+}
+
+fn append_dict_array_object(
+    document: &mut Document,
+    holder_id: ObjectId,
+    key: &[u8],
+    object: Object,
+) -> Result<(), String> {
+    let value = document
+        .get_dictionary(holder_id)
+        .map_err(|error| format!("field array holder: {error}"))?
+        .get(key)
+        .ok()
+        .cloned();
+    match value {
+        Some(Object::Reference(array_id)) => {
+            let array = document
+                .get_object_mut(array_id)
+                .map_err(|error| format!("field array: {error}"))?
+                .as_array_mut()
+                .map_err(|error| format!("field array: {error}"))?;
+            array.push(object);
+        }
+        Some(Object::Array(mut array)) => {
+            array.push(object);
+            dictionary_mut(document, holder_id)?.set(key.to_vec(), Object::Array(array));
+        }
+        _ => {
+            dictionary_mut(document, holder_id)?.set(key.to_vec(), Object::Array(vec![object]));
         }
     }
     Ok(())
@@ -3460,6 +3660,63 @@ mod tests {
         assert_eq!(info.pages[1].page_box.media.right, 100_000_000);
         assert_eq!(info.pages[2].page_box.media.right, 150_000_000);
         assert_eq!(info.pages[2].page_box.media.top, 250_000_000);
+    }
+
+    #[test]
+    fn add_field_mutation_creates_widget_and_writes_value() {
+        let input = form_fixture();
+        let mutation = FieldMutation {
+            add_field: Some(AddedField {
+                field_type: "text".to_string(),
+                page: 0,
+                rect: [60.0, 200.0, 260.0, 230.0],
+            }),
+            flags: Some(0),
+            ..FieldMutation::new("fresh")
+        };
+        let check_mutation = FieldMutation {
+            add_field: Some(AddedField {
+                field_type: "button".to_string(),
+                page: 0,
+                rect: [60.0, 240.0, 80.0, 260.0],
+            }),
+            flags: Some(0),
+            ..FieldMutation::new("agree")
+        };
+        let bytes = write_with_form_state(
+            &input,
+            &[
+                FieldValue {
+                    name: "fresh".to_string(),
+                    value: "Hello".to_string(),
+                },
+                FieldValue {
+                    name: "agree".to_string(),
+                    value: "Yes".to_string(),
+                },
+            ],
+            &[mutation, check_mutation],
+            false,
+            false,
+        )
+        .unwrap();
+        let reloaded = PdfFile::from_bytes(bytes).document().unwrap();
+        let fields = torcular_content::document_form_fields(&reloaded);
+        let fresh = fields.iter().find(|field| field.name == "fresh").unwrap();
+        assert_eq!(fresh.value.as_deref(), Some("Hello"));
+        assert_eq!(fresh.field_type, torcular_content::FieldType::Text);
+        let agree = fields.iter().find(|field| field.name == "agree").unwrap();
+        assert_eq!(agree.value.as_deref(), Some("Yes"));
+        assert_eq!(agree.field_type, torcular_content::FieldType::Button);
+        let page = reloaded.get_pages().values().copied().next().unwrap();
+        let annots = reloaded
+            .get_dictionary(page)
+            .unwrap()
+            .get(b"Annots")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(annots.len(), 6);
     }
 
     #[test]
