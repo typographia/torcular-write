@@ -757,6 +757,44 @@ fn embed_icon_artwork(
     }))
 }
 
+fn action_trigger_key(trigger: &str) -> Option<&'static [u8]> {
+    match trigger.trim().to_ascii_lowercase().as_str() {
+        "k" | "keystroke" => Some(b"K"),
+        "f" | "format" => Some(b"F"),
+        "v" | "validate" => Some(b"V"),
+        "c" | "calculate" => Some(b"C"),
+        _ => None,
+    }
+}
+
+fn apply_field_actions(
+    document: &mut Document,
+    field_id: ObjectId,
+    actions: &[torcular_js::FieldActionEdit],
+) -> Result<(), String> {
+    let mut existing = match document
+        .get_dictionary(field_id)
+        .ok()
+        .and_then(|dict| dict.get(b"AA").ok())
+    {
+        Some(Object::Dictionary(dict)) => Some(dict.clone()),
+        Some(Object::Reference(id)) => document.get_dictionary(*id).ok().cloned(),
+        _ => None,
+    }
+    .unwrap_or_default();
+    for action in actions {
+        let Some(key) = action_trigger_key(&action.trigger) else {
+            continue;
+        };
+        let mut entry = Dictionary::new();
+        entry.set("S", Object::Name(b"JavaScript".to_vec().into()));
+        entry.set("JS", pdf_text_string(&action.script));
+        existing.set(key.to_vec(), Object::Dictionary(entry));
+    }
+    dictionary_mut(document, field_id)?.set("AA", Object::Dictionary(existing));
+    Ok(())
+}
+
 fn normalize_border_style(style: &str) -> Option<&'static str> {
     match style.trim().to_ascii_lowercase().as_str() {
         "s" | "solid" => Some("solid"),
@@ -915,6 +953,9 @@ pub fn apply_field_mutation(
         } else {
             dict.set("TM", pdf_text_string(submit_name));
         }
+    }
+    if !mutation.actions.is_empty() {
+        apply_field_actions(document, field_id, &mutation.actions)?;
     }
     if let Some(annotation_flags) = mutation.annotation_flags {
         for widget_id in &widget_ids {
@@ -3246,6 +3287,39 @@ mod tests {
         assert_eq!(info.pages[1].page_box.media.right, 100_000_000);
         assert_eq!(info.pages[2].page_box.media.right, 150_000_000);
         assert_eq!(info.pages[2].page_box.media.top, 250_000_000);
+    }
+
+    #[test]
+    fn field_action_mutation_writes_aa_scripts() {
+        let input = form_fixture();
+        let mut document = input.document().unwrap();
+        let mutation = FieldMutation {
+            actions: vec![
+                torcular_js::FieldActionEdit {
+                    trigger: "Keystroke".to_string(),
+                    script: "AFNumber_Keystroke(2, 0, 0, 0, \"\", true);".to_string(),
+                },
+                torcular_js::FieldActionEdit {
+                    trigger: "c".to_string(),
+                    script: "event.value = 1;".to_string(),
+                },
+            ],
+            ..FieldMutation::new("rich")
+        };
+        apply_field_mutation(&mut document, &mutation).unwrap();
+        let dict = field_dict(&document, "rich");
+        let aa = dict.get(b"AA").unwrap().as_dict().unwrap();
+        let key = aa.get(b"K").unwrap().as_dict().unwrap();
+        assert_eq!(key.get(b"S").unwrap().as_name().unwrap(), b"JavaScript");
+        assert_eq!(
+            key.get(b"JS").unwrap().as_str().unwrap(),
+            b"AFNumber_Keystroke(2, 0, 0, 0, \"\", true);".as_slice()
+        );
+        let calculate = aa.get(b"C").unwrap().as_dict().unwrap();
+        assert_eq!(
+            calculate.get(b"JS").unwrap().as_str().unwrap(),
+            b"event.value = 1;".as_slice()
+        );
     }
 
     #[test]
