@@ -1528,6 +1528,14 @@ fn apply_page_edits(document: &mut Document, edits: &[PageEdit]) -> Result<(), S
                 )
                 .map_err(|error| error.to_string())?;
             }
+            PageEdit::New {
+                page,
+                width,
+                height,
+            } => {
+                crate::pages::insert_blank_page(document, *page, *width, *height)
+                    .map_err(|error| error.to_string())?;
+            }
         }
     }
     Ok(())
@@ -3213,6 +3221,11 @@ mod tests {
                 page: 1,
                 new_index: 0,
             },
+            PageEdit::New {
+                page: -1,
+                width: 150.0,
+                height: 250.0,
+            },
         ];
         let bytes = write_with_document_state_and_info(
             &input,
@@ -3228,9 +3241,11 @@ mod tests {
         .unwrap();
         let reloaded = PdfFile::from_bytes(bytes).document().unwrap();
         let info = torcular_content::document_info(&reloaded).unwrap();
-        assert_eq!(info.pages.len(), 2);
+        assert_eq!(info.pages.len(), 3);
         assert_eq!(info.pages[0].page_box.media.right, 102_000_000);
         assert_eq!(info.pages[1].page_box.media.right, 100_000_000);
+        assert_eq!(info.pages[2].page_box.media.right, 150_000_000);
+        assert_eq!(info.pages[2].page_box.media.top, 250_000_000);
     }
 
     #[test]

@@ -158,6 +158,48 @@ pub fn move_pages(
     Ok(())
 }
 
+/// Inserts a blank page before the 0-based `before` position (`-1` appends)
+/// with the given width/height in points, returning the new page's 1-based
+/// number.
+pub fn insert_blank_page(
+    dst: &mut Document,
+    before: i32,
+    width: f64,
+    height: f64,
+) -> Result<u32, PageError> {
+    if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+        return Err(PageError::Edit("invalid blank page size".to_string()));
+    }
+    let old_order: Vec<ObjectId> = dst.get_pages().values().copied().collect();
+    lift_inherited_attributes(dst, &old_order);
+    let root = ensure_pages_root(dst)?;
+    let content_id = dst.add_object(Stream::new(Dictionary::new(), Vec::new()));
+    let page_id = dst.add_object(dictionary! {
+        "Type" => Object::Name(b"Page".to_vec().into()),
+        "Parent" => Object::Reference(root),
+        "MediaBox" => vec![
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Real(width as f32),
+            Object::Real(height as f32),
+        ],
+        "Contents" => Object::Reference(content_id),
+        "Resources" => Object::Dictionary(Dictionary::new()),
+    });
+    let position = if before < 0 {
+        old_order.len()
+    } else {
+        (before as usize).min(old_order.len())
+    };
+    let mut order = old_order.clone();
+    order.insert(position, page_id);
+    rebuild_page_tree(dst, &order)?;
+    let valid: BTreeSet<ObjectId> = order.iter().copied().collect();
+    retarget_page_references(dst, &valid)?;
+    remap_page_labels(dst, &old_order, &order);
+    Ok(position as u32 + 1)
+}
+
 /// Adds `rotation` to the page's effective `/Rotate`, modulo 360
 /// (ISO 32000-1 搂7.7.3.3).
 pub fn rotate_page(dst: &mut Document, page: u32, rotation: i32) -> Result<(), PageError> {
