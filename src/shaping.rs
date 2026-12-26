@@ -78,8 +78,9 @@ pub struct ShapedGlyph {
     pub glyph_id: u32,
     /// Horizontal advance in font units.
     pub x_advance: i32,
-    /// Horizontal offset the run places the glyph at, in font units.  A TJ
-    /// array cannot carry it, so any non-zero offset disqualifies a run.
+    /// Horizontal offset the run places the glyph at, in font units.  The
+    /// writer paints runs with non-zero offsets through positioned per-glyph
+    /// text matrices instead of a single TJ array.
     pub x_offset: i32,
     /// Vertical offset the run places the glyph at, in font units.
     pub y_offset: i32,
@@ -188,14 +189,6 @@ pub fn shape_ligature_run(font_data: &[u8], text: &str) -> Option<(ShapedRun, Ve
     }
     let run = shape_on_face(&face, text);
     if run.glyphs.is_empty() {
-        return None;
-    }
-    // Placement offsets have no TJ encoding.
-    if run
-        .glyphs
-        .iter()
-        .any(|glyph| glyph.x_offset != 0 || glyph.y_offset != 0)
-    {
         return None;
     }
     let increasing = run

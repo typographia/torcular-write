@@ -1898,45 +1898,43 @@ fn overlay_content_cjk(
         bytes.extend_from_slice(&gid.to_be_bytes());
     }
     let show = match (item.shaped, ligature) {
-        (true, Some(run)) => shaped_ligature_show(run, font, remapper),
-        (true, None) => shaped_show(font_data, item, font, remapper),
+        (true, Some(run)) => shaped_ligature_show_operations(run, font, remapper, item),
+        (true, None) => shaped_show(font_data, item, font, remapper).map(|op| vec![op]),
         (false, _) => None,
     }
     .unwrap_or_else(|| {
-        Operation::new(
+        vec![Operation::new(
             "Tj",
             vec![Object::String(bytes.into(), StringFormat::Hexadecimal)],
-        )
+        )]
     });
     let mut operations = cover_operations(item.cover);
-    operations.extend(mcid_wrap(
-        item,
-        vec![
-            Operation::new("q", vec![]),
-            Operation::new("BT", vec![]),
-            Operation::new(
-                "Tf",
-                vec![
-                    Object::Name(b"FOverlay".to_vec().into()),
-                    Object::Real(item.size.max(0.1)),
-                ],
-            ),
-            Operation::new(
-                "Tm",
-                vec![
-                    Object::Real(1.0),
-                    Object::Real(0.0),
-                    Object::Real(0.0),
-                    Object::Real(1.0),
-                    Object::Real(item.x),
-                    Object::Real(item.y),
-                ],
-            ),
-            show,
-            Operation::new("ET", vec![]),
-            Operation::new("Q", vec![]),
-        ],
-    ));
+    let mut body = vec![
+        Operation::new("q", vec![]),
+        Operation::new("BT", vec![]),
+        Operation::new(
+            "Tf",
+            vec![
+                Object::Name(b"FOverlay".to_vec().into()),
+                Object::Real(item.size.max(0.1)),
+            ],
+        ),
+        Operation::new(
+            "Tm",
+            vec![
+                Object::Real(1.0),
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(1.0),
+                Object::Real(item.x),
+                Object::Real(item.y),
+            ],
+        ),
+    ];
+    body.extend(show);
+    body.push(Operation::new("ET", vec![]));
+    body.push(Operation::new("Q", vec![]));
+    operations.extend(mcid_wrap(item, body));
     Content { operations }
         .encode()
         .map_err(|error| WriteError::Edit(error.to_string()))
@@ -1971,7 +1969,75 @@ fn shaped_show(
 ///
 /// A single substituted glyph is already at its `/W` advance, so it stays one
 /// `Tj` with one glyph code; a multi-glyph run whose advances differ uses the
-/// same TJ adjustments as the one-to-one path.
+/// same TJ adjustments as the one-to-one path.  Runs whose glyphs carry
+/// placement offsets paint each glyph at its positioned text matrix instead.
+fn shaped_ligature_show_operations(
+    run: &crate::shaping::ShapedRun,
+    font: &FontRef<'_>,
+    remapper: &subsetter::GlyphRemapper,
+    item: &OverlayText,
+) -> Option<Vec<Operation>> {
+    if run
+        .glyphs
+        .iter()
+        .any(|glyph| glyph.x_offset != 0 || glyph.y_offset != 0)
+    {
+        let mut gids = Vec::with_capacity(run.glyphs.len());
+        for glyph in &run.glyphs {
+            gids.push(remapper.get(u16::try_from(glyph.glyph_id).ok()?)?);
+        }
+        return Some(positioned_glyph_operations(
+            &gids,
+            &run.glyphs,
+            run.units_per_em,
+            f64::from(item.x),
+            f64::from(item.y),
+            f64::from(item.size.max(0.1)),
+        ));
+    }
+    shaped_ligature_show(run, font, remapper).map(|operation| vec![operation])
+}
+
+/// Per-glyph `Tm` + `Tj` operations for a shaped run with placement offsets.
+/// The pen advances by the shaper's `x_advance`; each glyph origin adds its
+/// `x_offset`/`y_offset` converted from font units to points at `size`.
+fn positioned_glyph_operations(
+    gids: &[u16],
+    glyphs: &[crate::shaping::ShapedGlyph],
+    units_per_em: i32,
+    x: f64,
+    y: f64,
+    size: f64,
+) -> Vec<Operation> {
+    let units_per_em = f64::from(units_per_em.max(1));
+    let mut pen = 0.0f64;
+    let mut operations = Vec::with_capacity(gids.len() * 2);
+    for (gid, glyph) in gids.iter().zip(glyphs) {
+        let origin_x = x + (pen + f64::from(glyph.x_offset)) / units_per_em * size;
+        let origin_y = y + f64::from(glyph.y_offset) / units_per_em * size;
+        operations.push(Operation::new(
+            "Tm",
+            vec![
+                Object::Real(1.0),
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(1.0),
+                Object::Real(origin_x as f32),
+                Object::Real(origin_y as f32),
+            ],
+        ));
+        operations.push(Operation::new(
+            "Tj",
+            vec![Object::String(
+                gid.to_be_bytes().to_vec().into(),
+                StringFormat::Hexadecimal,
+            )],
+        ));
+        pen += f64::from(glyph.x_advance);
+    }
+    operations
+}
+
 fn shaped_ligature_show(
     run: &crate::shaping::ShapedRun,
     font: &FontRef<'_>,
@@ -3786,6 +3852,36 @@ mod tests {
         // f and i keep their own entries as the unshaped fallback.
         assert!(pdf.contains("<0066>") && pdf.contains("<0069>"), "{pdf}");
         assert_eq!(extracted_text(&output), "fi");
+    }
+
+    #[test]
+    fn positioned_shaping_offsets_emit_per_glyph_text_matrices() {
+        let glyphs = [
+            crate::shaping::ShapedGlyph {
+                glyph_id: 7,
+                x_advance: 500,
+                x_offset: 100,
+                y_offset: 200,
+                cluster: 0,
+            },
+            crate::shaping::ShapedGlyph {
+                glyph_id: 8,
+                x_advance: 400,
+                x_offset: -50,
+                y_offset: -100,
+                cluster: 1,
+            },
+        ];
+        let operations = positioned_glyph_operations(&[3, 4], &glyphs, 1000, 10.0, 20.0, 12.0);
+        assert_eq!(operations.len(), 4);
+        let encoded = Content { operations }
+            .encode()
+            .expect("encode positioned glyphs");
+        let text = String::from_utf8(encoded).expect("utf8 content");
+        assert!(text.contains("11.2 22.4 Tm"), "{text}");
+        assert!(text.contains("15.4 18.8 Tm"), "{text}");
+        assert!(text.contains("<0003> Tj"), "{text}");
+        assert!(text.contains("<0004> Tj"), "{text}");
     }
 
     #[test]
