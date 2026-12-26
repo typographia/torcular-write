@@ -268,17 +268,35 @@ fn png_unfilter_rows(
     Ok(filtered)
 }
 
-fn png_sample(line: &[u8], index: usize, bytes_per_sample: usize) -> (u16, u8) {
-    let offset = index * bytes_per_sample;
-    if bytes_per_sample == 1 {
-        let value = line[offset];
-        (u16::from(value), value)
-    } else {
-        (
-            u16::from_be_bytes([line[offset], line[offset + 1]]),
-            line[offset],
-        )
+fn png_sample(line: &[u8], index: usize, bit_depth: u8) -> (u16, u8) {
+    match bit_depth {
+        16 => (
+            u16::from_be_bytes([line[index * 2], line[index * 2 + 1]]),
+            line[index * 2],
+        ),
+        8 => (u16::from(line[index]), line[index]),
+        depth @ (1 | 2 | 4) => {
+            let depth = usize::from(depth);
+            let bit = index * depth;
+            let shift = 8 - depth - (bit % 8);
+            let mask = (1u8 << depth) - 1;
+            let raw = (line[bit / 8] >> shift) & mask;
+            let scaled = (u16::from(raw) * 255 / u16::from(mask as u8)) as u8;
+            (u16::from(raw), scaled)
+        }
+        _ => unreachable!("bit depth was validated above"),
     }
+}
+
+fn png_row_bytes(width: usize, channels: usize, bit_depth: u8) -> Option<usize> {
+    let bits = width
+        .checked_mul(channels)?
+        .checked_mul(usize::from(bit_depth))?;
+    Some((bits + 7) / 8)
+}
+
+fn png_filter_bpp(channels: usize, bit_depth: u8) -> usize {
+    ((channels * usize::from(bit_depth)) + 7) / 8
 }
 
 fn decode_png(data: &[u8]) -> Result<DecodedPng, String> {
@@ -365,11 +383,6 @@ fn decode_png(data: &[u8]) -> Result<DecodedPng, String> {
             "icon PNG interlace method {interlace} is not supported"
         ));
     }
-    if bit_depth != 8 && bit_depth != 16 {
-        return Err(format!(
-            "icon PNG bit depth {bit_depth} is not supported; use 8-bit or 16-bit"
-        ));
-    }
     let channels = match color_type {
         0 => 1,
         2 => 3,
@@ -378,14 +391,20 @@ fn decode_png(data: &[u8]) -> Result<DecodedPng, String> {
         6 => 4,
         other => return Err(format!("icon PNG color type {other} is not supported")),
     };
-    if color_type == 3 && bit_depth != 8 {
-        return Err("icon PNG palette must be 8-bit".to_string());
+    let bit_depth_supported = match color_type {
+        0 => matches!(bit_depth, 1 | 2 | 4 | 8 | 16),
+        3 => matches!(bit_depth, 1 | 2 | 4 | 8),
+        _ => matches!(bit_depth, 8 | 16),
+    };
+    if !bit_depth_supported {
+        return Err(format!(
+            "icon PNG bit depth {bit_depth} is not supported for color type {color_type}"
+        ));
     }
     if color_type == 3 && palette.is_empty() {
         return Err("indexed icon PNG has no PLTE palette".to_string());
     }
-    let bytes_per_sample = usize::from(bit_depth / 8);
-    let bpp = channels * bytes_per_sample;
+    let bpp = png_filter_bpp(channels, bit_depth);
     let width_usize = width as usize;
     let height_usize = height as usize;
     let passes: Vec<[usize; 6]> = if interlace == 0 {
@@ -410,8 +429,7 @@ fn decode_png(data: &[u8]) -> Result<DecodedPng, String> {
         if pass[4] == 0 || pass[5] == 0 {
             continue;
         }
-        let row_bytes = pass[4]
-            .checked_mul(bpp)
+        let row_bytes = png_row_bytes(pass[4], channels, bit_depth)
             .ok_or_else(|| "icon PNG dimensions overflow".to_string())?;
         let pass_len = (row_bytes + 1)
             .checked_mul(pass[5])
@@ -464,7 +482,8 @@ fn decode_png(data: &[u8]) -> Result<DecodedPng, String> {
         if pass_width == 0 || pass_height == 0 {
             continue;
         }
-        let row_bytes = pass_width * bpp;
+        let row_bytes = png_row_bytes(pass_width, channels, bit_depth)
+            .ok_or_else(|| "icon PNG dimensions overflow".to_string())?;
         let pass_len = (row_bytes + 1) * pass_height;
         let pass_raw = &raw[offset..offset + pass_len];
         offset += pass_len;
@@ -476,8 +495,7 @@ fn decode_png(data: &[u8]) -> Result<DecodedPng, String> {
                 let destination = destination_y * width_usize + start_x + column * step_x;
                 match color_type {
                     0 => {
-                        let (raw_sample, sample) =
-                            png_sample(line, column * channels, bytes_per_sample);
+                        let (raw_sample, sample) = png_sample(line, column, bit_depth);
                         samples[destination] = sample;
                         if let (Some(transparent), Some(mask)) = (transparent_gray, alpha.as_mut())
                         {
@@ -491,7 +509,7 @@ fn decode_png(data: &[u8]) -> Result<DecodedPng, String> {
                         let mut raw_rgb = [0u16; 3];
                         for (channel, slot) in rgb.iter_mut().enumerate() {
                             let (raw_sample, sample) =
-                                png_sample(line, column * channels + channel, bytes_per_sample);
+                                png_sample(line, column * channels + channel, bit_depth);
                             *slot = sample;
                             raw_rgb[channel] = raw_sample;
                         }
@@ -503,7 +521,7 @@ fn decode_png(data: &[u8]) -> Result<DecodedPng, String> {
                         }
                     }
                     3 => {
-                        let index = line[column] as usize;
+                        let index = png_sample(line, column, bit_depth).0 as usize;
                         let color = palette.get(index).ok_or_else(|| {
                             "indexed icon PNG palette index out of range".to_string()
                         })?;
@@ -513,9 +531,9 @@ fn decode_png(data: &[u8]) -> Result<DecodedPng, String> {
                         }
                     }
                     4 => {
-                        let (_, gray) = png_sample(line, column * channels, bytes_per_sample);
+                        let (_, gray) = png_sample(line, column * channels, bit_depth);
                         let (_, gray_alpha) =
-                            png_sample(line, column * channels + 1, bytes_per_sample);
+                            png_sample(line, column * channels + 1, bit_depth);
                         samples[destination] = gray;
                         if let Some(mask) = alpha.as_mut() {
                             mask[destination] = gray_alpha;
@@ -525,12 +543,12 @@ fn decode_png(data: &[u8]) -> Result<DecodedPng, String> {
                         let mut rgb = [0u8; 3];
                         for (channel, slot) in rgb.iter_mut().enumerate() {
                             let (_, sample) =
-                                png_sample(line, column * channels + channel, bytes_per_sample);
+                                png_sample(line, column * channels + channel, bit_depth);
                             *slot = sample;
                         }
                         samples[destination * 3..destination * 3 + 3].copy_from_slice(&rgb);
                         let (_, sample_alpha) =
-                            png_sample(line, column * channels + 3, bytes_per_sample);
+                            png_sample(line, column * channels + 3, bit_depth);
                         if let Some(mask) = alpha.as_mut() {
                             mask[destination] = sample_alpha;
                         }
@@ -3252,6 +3270,86 @@ mod tests {
         chunk(&mut png, b"IDAT", &idat);
         chunk(&mut png, b"IEND", &[]);
         png
+    }
+
+    fn encode_png_scanlines(
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+        color_type: u8,
+        palette: Option<&[[u8; 3]]>,
+        transparency: Option<&[u8]>,
+        scanlines: &[u8],
+    ) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(scanlines).unwrap();
+        let idat = encoder.finish().unwrap();
+        fn chunk(output: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            output.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            output.extend_from_slice(kind);
+            output.extend_from_slice(data);
+            output.extend_from_slice(&[0, 0, 0, 0]);
+        }
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[bit_depth, color_type, 0, 0, 0]);
+        chunk(&mut png, b"IHDR", &ihdr);
+        if let Some(palette) = palette {
+            let mut data = Vec::new();
+            for color in palette {
+                data.extend_from_slice(color);
+            }
+            chunk(&mut png, b"PLTE", &data);
+        }
+        if let Some(transparency) = transparency {
+            chunk(&mut png, b"tRNS", transparency);
+        }
+        chunk(&mut png, b"IDAT", &idat);
+        chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[test]
+    fn decode_png_accepts_sub_8_bit_gray_and_indexed_samples() {
+        let one_bit = encode_png_scanlines(9, 1, 1, 0, None, None, &[0, 0xAA, 0x80]);
+        let decoded = decode_png(&one_bit).unwrap();
+        assert_eq!((decoded.width, decoded.height), (9, 1));
+        assert_eq!(decoded.color_space, "DeviceGray");
+        assert_eq!(
+            decoded.samples,
+            vec![255, 0, 255, 0, 255, 0, 255, 0, 255]
+        );
+        assert!(decoded.alpha.is_none());
+
+        let two_bit_gray = encode_png_scanlines(2, 1, 2, 0, None, None, &[0, 0x60]);
+        let decoded = decode_png(&two_bit_gray).unwrap();
+        assert_eq!(decoded.samples, vec![85, 170]);
+
+        let four_bit_gray = encode_png_scanlines(2, 1, 4, 0, None, None, &[0, 0xA5]);
+        let decoded = decode_png(&four_bit_gray).unwrap();
+        assert_eq!(decoded.samples, vec![170, 85]);
+
+        let palette = [[255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255]];
+        let indexed = encode_png_scanlines(
+            4,
+            1,
+            2,
+            3,
+            Some(&palette),
+            Some(&[255, 128, 0, 200]),
+            &[0, 0x1B],
+        );
+        let decoded = decode_png(&indexed).unwrap();
+        assert_eq!(decoded.color_space, "DeviceRGB");
+        assert_eq!(decoded.samples, vec![255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+        assert_eq!(decoded.alpha, Some(vec![255, 128, 0, 200]));
+
+        let invalid = encode_png_scanlines(1, 1, 4, 2, None, None, &[0, 0]);
+        assert!(decode_png(&invalid).err().unwrap().contains("bit depth"));
     }
 
     fn state_button_fixture(flags: i64) -> PdfFile {
