@@ -164,27 +164,84 @@ fn fill_choice_field(
         }
         (options, flags, top_index, widgets)
     };
-    let Some(index) = options.iter().position(|(export, _)| export == value) else {
-        return Err(format!(
-            "value {value:?} is not one of the field options: {:?}",
-            options
-                .iter()
-                .map(|(export, _)| export.as_str())
-                .collect::<Vec<_>>()
-        ));
-    };
-    let export = options[index].0.clone();
-    let display = options[index].1.clone();
+    let selected: Vec<usize> =
+        if let Some(index) = options.iter().position(|(export, _)| export == value) {
+            vec![index]
+        } else {
+            let mut indices = Vec::new();
+            if flags & (1 << 21) != 0 {
+                let parts: Vec<&str> = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|part| !part.is_empty())
+                    .collect();
+                let mut matched = !parts.is_empty();
+                for part in parts {
+                    if let Some(index) =
+                        options.iter().position(|(export, _)| export == part)
+                    {
+                        if !indices.contains(&index) {
+                            indices.push(index);
+                        }
+                    } else {
+                        matched = false;
+                        break;
+                    }
+                }
+                if !matched {
+                    indices.clear();
+                }
+            }
+            if indices.is_empty() {
+                return Err(format!(
+                    "value {value:?} is not one of the field options: {:?}",
+                    options
+                        .iter()
+                        .map(|(export, _)| export.as_str())
+                        .collect::<Vec<_>>()
+                ));
+            }
+            indices
+        };
+    let exports: Vec<String> = selected
+        .iter()
+        .filter_map(|index| options.get(*index).map(|(export, _)| export.clone()))
+        .collect();
+    let display = selected
+        .first()
+        .and_then(|index| options.get(*index))
+        .map(|(_, display)| display.clone())
+        .unwrap_or_default();
     {
         let field_dict = document
             .get_dictionary_mut(field_id)
             .map_err(|error| format!("field: {error}"))?;
-        field_dict.set(
-            "V",
-            Object::String(export.as_bytes().to_vec().into(), StringFormat::Literal),
-        );
+        let value_object = if exports.len() > 1 {
+            Object::Array(
+                exports
+                    .iter()
+                    .map(|export| {
+                        Object::String(export.as_bytes().to_vec().into(), StringFormat::Literal)
+                    })
+                    .collect(),
+            )
+        } else {
+            Object::String(
+                exports.first().cloned().unwrap_or_default().as_bytes().to_vec().into(),
+                StringFormat::Literal,
+            )
+        };
+        field_dict.set("V", value_object);
         // `/I` is zero-based into `/Opt` and is written with `/V`.
-        field_dict.set("I", Object::Array(vec![Object::Integer(index as i64)]));
+        field_dict.set(
+            "I",
+            Object::Array(
+                selected
+                    .iter()
+                    .map(|index| Object::Integer(*index as i64))
+                    .collect(),
+            ),
+        );
     }
     let da = field_default_appearance(document, field_id, &widgets);
     let combo = flags & (1 << 17) != 0;
@@ -203,7 +260,7 @@ fn fill_choice_field(
             Some(ChoiceAppearance {
                 combo,
                 labels: &labels,
-                selected: &[index],
+                selected: &selected,
                 top_index,
             }),
         )?;
@@ -261,23 +318,21 @@ fn fill_button_field(
 
     let mut controls = Vec::new();
     for (index, widget_id) in widget_ids.iter().enumerate() {
-        let Some(states) = document
+        let on_state = document
             .get_dictionary(*widget_id)
             .ok()
             .and_then(|dict| dict.get_deref(b"AP", document).ok())
             .and_then(|ap| ap.as_dict().ok())
             .and_then(|ap| ap.get(b"N").ok())
             .and_then(|normal| normal.as_dict().ok())
-        else {
-            continue;
-        };
-        let Some(on_state) = states
-            .iter()
-            .map(|(name, _)| String::from_utf8_lossy(name).into_owned())
-            .find(|name| name != "Off")
-        else {
-            continue;
-        };
+            .and_then(|states| {
+                states
+                    .iter()
+                    .map(|(name, _)| String::from_utf8_lossy(name).into_owned())
+                    .find(|name| name != "Off")
+            })
+            .or_else(|| options.get(index).cloned())
+            .unwrap_or_else(|| "Yes".to_string());
         let export = options
             .get(index)
             .cloned()
@@ -405,7 +460,7 @@ pub fn clear_text_field(document: &mut Document, name: &str) -> Result<ObjectId,
 
 /// Stores `/V` (ASCII literal, otherwise UTF-16BE with a BOM) and regenerates
 /// the widget appearances for a text field.
-fn write_text_value(
+pub(crate) fn write_text_value(
     document: &mut Document,
     field_id: ObjectId,
     widget_ids: &[ObjectId],
@@ -866,7 +921,7 @@ pub fn calculate_form_fields(
 
 /// Stores a calculated choice value: `/V` and `/I` are written together for
 /// a matching export value; an editable combo box stores the text as-is.
-fn write_choice_value(
+pub(crate) fn write_choice_value(
     document: &mut Document,
     field_id: ObjectId,
     widget_ids: &[ObjectId],
@@ -1074,7 +1129,7 @@ fn field_widget_ids(document: &Document, field_id: ObjectId) -> Vec<ObjectId> {
 }
 
 /// Paints formatted text without changing `/V`.
-fn regenerate_display(
+pub(crate) fn regenerate_display(
     document: &mut Document,
     field_id: ObjectId,
     widget_ids: &[ObjectId],
@@ -1090,6 +1145,38 @@ fn regenerate_display(
             display,
             da.as_deref(),
             None,
+        )?;
+    }
+    Ok(())
+}
+
+/// Regenerates a choice widget's appearance from updated `/Opt` labels and
+/// selected indices.
+pub(crate) fn regenerate_choice_appearance(
+    document: &mut Document,
+    field_id: ObjectId,
+    widget_ids: &[ObjectId],
+    labels: &[String],
+    selected: &[usize],
+    top_index: usize,
+    combo: bool,
+    display: &str,
+) -> Result<(), String> {
+    let da = field_default_appearance(document, field_id, widget_ids);
+    for widget_id in widget_ids {
+        generate_widget_appearance(
+            document,
+            field_id,
+            *widget_id,
+            widget_ids,
+            display,
+            da.as_deref(),
+            Some(ChoiceAppearance {
+                combo,
+                labels,
+                selected,
+                top_index,
+            }),
         )?;
     }
     Ok(())
@@ -1156,7 +1243,7 @@ pub fn flatten_fields(document: &mut Document) -> Result<usize, String> {
 // field lookup
 // ---------------------------------------------------------------------------
 
-fn find_fillable_field(
+pub(crate) fn find_fillable_field(
     document: &Document,
     name: &str,
 ) -> Result<(ObjectId, Vec<ObjectId>), String> {
@@ -1186,14 +1273,14 @@ fn find_fillable_field(
     }
 }
 
-fn named_field_read_only(document: &Document, name: &str) -> bool {
+pub(crate) fn named_field_read_only(document: &Document, name: &str) -> bool {
     find_fillable_field(document, name)
         .ok()
         .is_some_and(|(field_id, _)| inherited_read_only(document, field_id))
 }
 
 /// `/Ff` bit 1 (ReadOnly) is inheritable through the field tree.
-fn inherited_read_only(document: &Document, field_id: ObjectId) -> bool {
+pub(crate) fn inherited_read_only(document: &Document, field_id: ObjectId) -> bool {
     let mut current = Some(field_id);
     let mut depth = 0;
     while let Some(id) = current {
@@ -1309,7 +1396,7 @@ fn current_id(document: &Document, dict: &Dictionary) -> ObjectId {
 /// An absent `/DA` returns `None`: the writer sets `/NeedAppearances` instead
 /// of inventing a Helvetica (pdfium cpdf_formcontrol.cpp:193-204,
 /// cpdf_formcontrol.cpp:213-270; pdf.js annotation.js:972-982).
-fn field_default_appearance(
+pub(crate) fn field_default_appearance(
     document: &Document,
     field_id: ObjectId,
     widgets: &[ObjectId],
@@ -1357,7 +1444,7 @@ fn field_default_appearance(
 /// Sets or removes the AcroForm `/NeedAppearances` flag.  A reader that sees
 /// the flag must regenerate appearances from the value; a writer sets it when
 /// it cannot encode a correct appearance.
-fn set_need_appearances(document: &mut Document, value: bool) {
+pub(crate) fn set_need_appearances(document: &mut Document, value: bool) {
     let acroform_id = document.catalog().ok().and_then(|catalog| {
         catalog
             .get(b"AcroForm")
@@ -1387,14 +1474,14 @@ fn set_need_appearances(document: &mut Document, value: bool) {
 
 /// A value the writer cannot encode into a simple-font appearance: set the
 /// flag rather than emitting a wrong `/AP`.
-fn defer_appearance(document: &mut Document) -> Result<bool, String> {
+pub(crate) fn defer_appearance(document: &mut Document) -> Result<bool, String> {
     set_need_appearances(document, true);
     Ok(false)
 }
 
 /// True when every character can be written into the appearance's literal
 /// string in a simple font with WinAnsiEncoding.
-fn appearance_text_encodable(text: &str) -> bool {
+pub(crate) fn appearance_text_encodable(text: &str) -> bool {
     text.chars()
         .all(|ch| (' '..='~').contains(&ch) || ch == '\n' || ch == '\t')
 }
@@ -1410,7 +1497,7 @@ struct ChoiceAppearance<'a> {
 }
 
 /// Parses `/Helv 12 Tf 0 g` into (font resource name, size, [r g b]).
-fn parse_da(da: &str) -> (String, f32, [f32; 3]) {
+pub(crate) fn parse_da(da: &str) -> (String, f32, [f32; 3]) {
     let tokens: Vec<&str> = da.split_whitespace().collect();
     let mut font = "Helv".to_string();
     let mut size = 12.0f32;
@@ -1443,7 +1530,7 @@ fn parse_da(da: &str) -> (String, f32, [f32; 3]) {
 
 /// Field flags and /MaxLen, following the field /Parent chain; /MaxLen may
 /// also live on a widget kid.
-fn field_flags(document: &Document, field_id: ObjectId, widgets: &[ObjectId]) -> (u32, usize) {
+pub(crate) fn field_flags(document: &Document, field_id: ObjectId, widgets: &[ObjectId]) -> (u32, usize) {
     let mut flags = 0u32;
     let mut max_len = 0usize;
     let mut current = document.get_dictionary(field_id).ok();
@@ -1779,7 +1866,7 @@ pub(crate) fn da_font_resource_from_parts(
     None
 }
 
-fn escape_literal(text: &str) -> String {
+pub(crate) fn escape_literal(text: &str) -> String {
     text.replace('\\', "\\\\")
         .replace('(', "\\(")
         .replace(')', "\\)")
@@ -1838,7 +1925,7 @@ fn selected_state_stream(
     }
 }
 
-fn annotation_rect(dict: &Dictionary) -> Option<[f32; 4]> {
+pub(crate) fn annotation_rect(dict: &Dictionary) -> Option<[f32; 4]> {
     let array = dict
         .get(b"Rect")
         .ok()
