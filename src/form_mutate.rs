@@ -786,6 +786,10 @@ fn apply_field_actions(
         let Some(key) = action_trigger_key(&action.trigger) else {
             continue;
         };
+        if action.remove {
+            existing.remove(key);
+            continue;
+        }
         let mut entry = Dictionary::new();
         entry.set("S", Object::Name(b"JavaScript".to_vec().into()));
         entry.set("JS", pdf_text_string(&action.script));
@@ -3298,10 +3302,12 @@ mod tests {
                 torcular_js::FieldActionEdit {
                     trigger: "Keystroke".to_string(),
                     script: "AFNumber_Keystroke(2, 0, 0, 0, \"\", true);".to_string(),
+                    remove: false,
                 },
                 torcular_js::FieldActionEdit {
                     trigger: "c".to_string(),
                     script: "event.value = 1;".to_string(),
+                    remove: false,
                 },
             ],
             ..FieldMutation::new("rich")
@@ -3320,6 +3326,19 @@ mod tests {
             calculate.get(b"JS").unwrap().as_str().unwrap(),
             b"event.value = 1;".as_slice()
         );
+        let delete = FieldMutation {
+            actions: vec![torcular_js::FieldActionEdit {
+                trigger: "k".to_string(),
+                script: String::new(),
+                remove: true,
+            }],
+            ..FieldMutation::new("rich")
+        };
+        apply_field_mutation(&mut document, &delete).unwrap();
+        let dict = field_dict(&document, "rich");
+        let aa = dict.get(b"AA").unwrap().as_dict().unwrap();
+        assert!(aa.get(b"K").is_err());
+        assert!(aa.get(b"C").is_ok());
     }
 
     #[test]
