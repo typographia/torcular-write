@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
 use torcular_content::forms::rich_text_plain;
-use torcular_js::{ChoiceItem, FieldMutation, IconArtwork};
+use torcular_js::{ChoiceItem, FieldMutation, IconArtwork, OcgStateMutation};
 use torcular_syntax::lopdf::{dictionary, Dictionary, Object, ObjectId, Stream, StringFormat};
 use torcular_syntax::{Document, PdfFile};
 
@@ -1282,6 +1282,19 @@ pub fn write_with_form_state(
     flatten: bool,
     incremental: bool,
 ) -> Result<Vec<u8>, WriteError> {
+    write_with_document_state(input, assignments, mutations, &[], flatten, incremental)
+}
+
+/// Applies field mutations, value assignments and OCG visibility changes in
+/// one transaction, then bakes appearances and saves incrementally or fully.
+pub fn write_with_document_state(
+    input: &PdfFile,
+    assignments: &[FieldValue],
+    mutations: &[FieldMutation],
+    ocg_states: &[OcgStateMutation],
+    flatten: bool,
+    incremental: bool,
+) -> Result<Vec<u8>, WriteError> {
     if input.version.is_none() {
         return Err(WriteError::NotPdf);
     }
@@ -1295,6 +1308,7 @@ pub fn write_with_form_state(
         .map(|assignment| assignment.name.clone())
         .collect();
     apply_field_mutations(&mut document, mutations).map_err(WriteError::Edit)?;
+    crate::form_ocg::apply_ocg_states(&mut document, ocg_states).map_err(WriteError::Edit)?;
     for assignment in assignments {
         if protected.contains(&assignment.name) {
             continue;

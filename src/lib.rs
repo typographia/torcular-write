@@ -22,6 +22,7 @@ pub mod sign;
 mod select;
 pub mod translate;
 pub mod form_mutate;
+pub mod form_ocg;
 pub mod formfill;
 pub mod xfa_datasets;
 pub mod xfa_image;
