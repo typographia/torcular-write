@@ -206,6 +206,8 @@ mod tests {
         FormField {
             name: name.to_string(),
             field_type: FieldType::Text,
+            user_name: None,
+            submit_name: None,
             value: value.map(str::to_string),
             default_value: None,
             rich_text: None,

@@ -801,6 +801,22 @@ pub fn apply_field_mutation(
     if let Some(flags) = mutation.flags {
         dictionary_mut(document, field_id)?.set("Ff", Object::Integer(i64::from(flags)));
     }
+    if let Some(user_name) = &mutation.user_name {
+        let dict = dictionary_mut(document, field_id)?;
+        if user_name.is_empty() {
+            dict.remove(b"TU");
+        } else {
+            dict.set("TU", pdf_text_string(user_name));
+        }
+    }
+    if let Some(submit_name) = &mutation.submit_name {
+        let dict = dictionary_mut(document, field_id)?;
+        if submit_name.is_empty() {
+            dict.remove(b"TM");
+        } else {
+            dict.set("TM", pdf_text_string(submit_name));
+        }
+    }
     if let Some(annotation_flags) = mutation.annotation_flags {
         for widget_id in &widget_ids {
             dictionary_mut(document, *widget_id)?
@@ -2740,6 +2756,49 @@ mod tests {
             .unwrap();
         assert_eq!(mk.get(b"CA").unwrap().as_str().unwrap(), b"Go".as_slice());
         assert!(mk.get(b"BG").is_ok());
+    }
+
+    #[test]
+    fn user_and_submit_names_mutation_writes_tu_tm() {
+        let input = form_fixture();
+        let mut document = input.document().unwrap();
+        let mutation = FieldMutation {
+            user_name: Some("Friendly Name".to_string()),
+            submit_name: Some("friendly_name".to_string()),
+            ..FieldMutation::new("rich")
+        };
+        apply_field_mutation(&mut document, &mutation).unwrap();
+        let dict = field_dict(&document, "rich");
+        assert_eq!(
+            dict.get(b"TU").unwrap().as_str().unwrap(),
+            b"Friendly Name".as_slice()
+        );
+        assert_eq!(
+            dict.get(b"TM").unwrap().as_str().unwrap(),
+            b"friendly_name".as_slice()
+        );
+        let fields = document_form_fields(&document);
+        let rich = fields.iter().find(|field| field.name == "rich").unwrap();
+        assert_eq!(rich.user_name.as_deref(), Some("Friendly Name"));
+        assert_eq!(rich.submit_name.as_deref(), Some("friendly_name"));
+        let bytes = write_with_form_state(&input, &[], &[mutation], false, false).unwrap();
+        let mut reloaded = PdfFile::from_bytes(bytes).document().unwrap();
+        {
+            let fields = document_form_fields(&reloaded);
+            let rich = fields.iter().find(|field| field.name == "rich").unwrap();
+            assert_eq!(rich.user_name.as_deref(), Some("Friendly Name"));
+            assert_eq!(rich.submit_name.as_deref(), Some("friendly_name"));
+        }
+
+        let cleared = FieldMutation {
+            user_name: Some(String::new()),
+            submit_name: Some(String::new()),
+            ..FieldMutation::new("rich")
+        };
+        apply_field_mutation(&mut reloaded, &cleared).expect("clear names");
+        let dict = field_dict(&reloaded, "rich");
+        assert!(dict.get(b"TU").is_err());
+        assert!(dict.get(b"TM").is_err());
     }
 
     #[test]
