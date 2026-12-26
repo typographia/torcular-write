@@ -1139,6 +1139,10 @@ pub fn apply_field_mutation(
                 dict.set("AS", Object::Name(state.as_bytes().to_vec().into()));
             }
         }
+        if let Some(annotation_flags) = widget.annotation_flags {
+            dictionary_mut(document, widget_id)?
+                .set("F", Object::Integer(i64::from(annotation_flags)));
+        }
         if let Some(export) = &widget.export_value {
             if is_button {
                 update_widget_export(document, field_id, widget.index, export)?;
@@ -2733,6 +2737,45 @@ mod tests {
                 .unwrap(),
             34
         );
+    }
+
+    #[test]
+    fn widget_annotation_flags_override_field_level_flags() {
+        let input = form_fixture();
+        let mut document = input.document().unwrap();
+        let mutation = FieldMutation {
+            annotation_flags: Some(4),
+            widgets: vec![WidgetMutation {
+                annotation_flags: Some(2 | 32),
+                ..WidgetMutation::new(0)
+            }],
+            ..FieldMutation::new("rich")
+        };
+        apply_field_mutation(&mut document, &mutation).unwrap();
+        assert_eq!(
+            field_dict(&document, "rich")
+                .get(b"F")
+                .unwrap()
+                .as_i64()
+                .unwrap(),
+            34
+        );
+        let fields = document_form_fields(&document);
+        let rich = fields.iter().find(|field| field.name == "rich").unwrap();
+        assert_eq!(rich.widgets[0].annotation_flags, Some(34));
+        let bytes = write_with_form_state(&input, &[], &[mutation], false, false).unwrap();
+        let reloaded = PdfFile::from_bytes(bytes).document().unwrap();
+        assert_eq!(
+            field_dict(&reloaded, "rich")
+                .get(b"F")
+                .unwrap()
+                .as_i64()
+                .unwrap(),
+            34
+        );
+        let fields = document_form_fields(&reloaded);
+        let rich = fields.iter().find(|field| field.name == "rich").unwrap();
+        assert_eq!(rich.widgets[0].annotation_flags, Some(34));
     }
 
     #[test]
