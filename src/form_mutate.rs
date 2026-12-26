@@ -12,7 +12,9 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
 use torcular_content::forms::rich_text_plain;
-use torcular_js::{ChoiceItem, FieldMutation, IconArtwork, OcgStateMutation, PageBoxEdit};
+use torcular_js::{
+    ChoiceItem, FieldMutation, IconArtwork, OcgStateMutation, PageBoxEdit, PageEdit,
+};
 use torcular_syntax::lopdf::{dictionary, Dictionary, Object, ObjectId, Stream, StringFormat};
 use torcular_syntax::{Document, PdfFile};
 
@@ -1454,6 +1456,7 @@ pub fn write_with_document_state(
         ocg_states,
         &crate::metadata::InfoEdits::default(),
         &[],
+        &[],
         flatten,
         incremental,
     )
@@ -1469,6 +1472,7 @@ pub fn write_with_document_state_and_info(
     ocg_states: &[OcgStateMutation],
     info_edits: &crate::metadata::InfoEdits,
     page_box_edits: &[PageBoxEdit],
+    page_edits: &[PageEdit],
     flatten: bool,
     incremental: bool,
 ) -> Result<Vec<u8>, WriteError> {
@@ -1479,6 +1483,7 @@ pub fn write_with_document_state_and_info(
         .document()
         .map_err(|error| WriteError::Parse(error.to_string()))?;
     let original = incremental.then(|| document.clone());
+    apply_page_edits(&mut document, page_edits).map_err(WriteError::Edit)?;
     let protected: std::collections::BTreeSet<String> = assignments
         .iter()
         .filter(|assignment| named_field_read_only(&document, &assignment.name))
@@ -1505,6 +1510,27 @@ pub fn write_with_document_state_and_info(
     }
     apply_page_box_edits(&mut document, page_box_edits).map_err(WriteError::Edit)?;
     EditTransaction::save_document(document, input, original).map_err(WriteError::from)
+}
+
+fn apply_page_edits(document: &mut Document, edits: &[PageEdit]) -> Result<(), String> {
+    for edit in edits {
+        match edit {
+            PageEdit::Delete { start, end } => {
+                let pages: Vec<u32> = (*start..=*end).map(|page| page + 1).collect();
+                crate::pages::remove_pages(document, &pages)
+                    .map_err(|error| error.to_string())?;
+            }
+            PageEdit::Move { page, new_index } => {
+                crate::pages::move_pages(
+                    document,
+                    crate::pages::PageSelection::Indices(vec![page + 1]),
+                    new_index + 1,
+                )
+                .map_err(|error| error.to_string())?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn apply_page_box_edits(document: &mut Document, edits: &[PageBoxEdit]) -> Result<(), String> {
@@ -3109,6 +3135,7 @@ mod tests {
             &[],
             &info,
             &[],
+            &[],
             false,
             false,
         )
@@ -3135,6 +3162,7 @@ mod tests {
             &[],
             &crate::metadata::InfoEdits::default(),
             &edits,
+            &[],
             false,
             false,
         )
@@ -3146,6 +3174,63 @@ mod tests {
         assert_eq!(crop.bottom, 20_000_000);
         assert_eq!(crop.right, 200_000_000);
         assert_eq!(crop.top, 250_000_000);
+    }
+
+    #[test]
+    fn page_edits_delete_and_move_pages() {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let page_ids: Vec<ObjectId> = (0..3).map(|_| doc.new_object_id()).collect();
+        for (index, page_id) in page_ids.iter().enumerate() {
+            doc.objects.insert(
+                *page_id,
+                Object::Dictionary(dictionary! {
+                    "Type" => Object::Name(b"Page".to_vec().into()),
+                    "Parent" => Object::Reference(pages_id),
+                    "MediaBox" => vec![0.into(), 0.into(), Object::Integer(100 + index as i64), Object::Integer(200 + index as i64)],
+                }),
+            );
+        }
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => Object::Name(b"Pages".to_vec().into()),
+                "Kids" => page_ids.iter().map(|id| Object::Reference(*id)).collect::<Vec<Object>>(),
+                "Count" => 3,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => Object::Name(b"Catalog".to_vec().into()),
+            "Pages" => Object::Reference(pages_id),
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        let input = PdfFile::from_bytes(bytes);
+        let edits = [
+            PageEdit::Delete { start: 1, end: 1 },
+            PageEdit::Move {
+                page: 1,
+                new_index: 0,
+            },
+        ];
+        let bytes = write_with_document_state_and_info(
+            &input,
+            &[],
+            &[],
+            &[],
+            &crate::metadata::InfoEdits::default(),
+            &[],
+            &edits,
+            false,
+            false,
+        )
+        .unwrap();
+        let reloaded = PdfFile::from_bytes(bytes).document().unwrap();
+        let info = torcular_content::document_info(&reloaded).unwrap();
+        assert_eq!(info.pages.len(), 2);
+        assert_eq!(info.pages[0].page_box.media.right, 102_000_000);
+        assert_eq!(info.pages[1].page_box.media.right, 100_000_000);
     }
 
     #[test]
