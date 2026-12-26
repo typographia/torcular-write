@@ -1447,6 +1447,29 @@ pub fn write_with_document_state(
     flatten: bool,
     incremental: bool,
 ) -> Result<Vec<u8>, WriteError> {
+    write_with_document_state_and_info(
+        input,
+        assignments,
+        mutations,
+        ocg_states,
+        &crate::metadata::InfoEdits::default(),
+        flatten,
+        incremental,
+    )
+}
+
+/// Applies field mutations, value assignments, OCG changes and `/Info`
+/// metadata edits in one transaction, then bakes appearances and saves.
+#[allow(clippy::too_many_arguments)]
+pub fn write_with_document_state_and_info(
+    input: &PdfFile,
+    assignments: &[FieldValue],
+    mutations: &[FieldMutation],
+    ocg_states: &[OcgStateMutation],
+    info_edits: &crate::metadata::InfoEdits,
+    flatten: bool,
+    incremental: bool,
+) -> Result<Vec<u8>, WriteError> {
     if input.version.is_none() {
         return Err(WriteError::NotPdf);
     }
@@ -1471,6 +1494,12 @@ pub fn write_with_document_state(
     bake_form_appearances(&mut document).map_err(WriteError::Edit)?;
     if flatten {
         flatten_fields(&mut document).map_err(WriteError::Edit)?;
+    }
+    if !info_edits.is_empty() {
+        crate::metadata::set_document_info(&mut document, info_edits)
+            .map_err(|error| WriteError::Edit(error.to_string()))?;
+        crate::metadata::sync_xmp_from_info(&mut document)
+            .map_err(|error| WriteError::Edit(error.to_string()))?;
     }
     EditTransaction::save_document(document, input, original).map_err(WriteError::from)
 }
@@ -3020,6 +3049,30 @@ mod tests {
         let rich = fields.iter().find(|field| field.name == "rich").unwrap();
         assert_eq!(rich.widgets[0].border_width, Some(3.0));
         assert_eq!(rich.widgets[0].border_style.as_deref(), Some("beveled"));
+    }
+
+    #[test]
+    fn document_info_edits_are_saved_with_form_state() {
+        let input = form_fixture();
+        let info = crate::metadata::InfoEdits {
+            title: Some("JS Title".to_string()),
+            author: Some("Bob".to_string()),
+            ..crate::metadata::InfoEdits::default()
+        };
+        let bytes = write_with_document_state_and_info(
+            &input,
+            &[],
+            &[],
+            &[],
+            &info,
+            false,
+            false,
+        )
+        .unwrap();
+        let reloaded = PdfFile::from_bytes(bytes).document().unwrap();
+        let metadata = torcular_content::document_metadata(&reloaded);
+        assert_eq!(metadata.title.as_deref(), Some("JS Title"));
+        assert_eq!(metadata.author.as_deref(), Some("Bob"));
     }
 
     #[test]
