@@ -145,12 +145,37 @@ fn embed_jpeg_image(document: &mut Document, data: &[u8]) -> Result<(ObjectId, u
     let info = decoder
         .info()
         .ok_or_else(|| "icon JPEG header has no image info".to_string())?;
+    if info.pixel_format == jpeg_decoder::PixelFormat::CMYK32 {
+        let width = u32::from(info.width);
+        let height = u32::from(info.height);
+        let pixels = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| "icon image dimensions overflow".to_string())?;
+        if pixels > 16_777_216 {
+            return Err("icon image is larger than the 16 megapixel limit".to_string());
+        }
+        let decoded = decoder
+            .decode()
+            .map_err(|error| format!("icon CMYK JPEG decode failed: {error}"))?;
+        if decoded.len() < pixels * 4 {
+            return Err("icon CMYK JPEG decoded sample count is truncated".to_string());
+        }
+        let mut rgb = Vec::with_capacity(pixels * 3);
+        for pixel in decoded.chunks_exact(4) {
+            let k = u16::from(255 - pixel[3]);
+            for channel in &pixel[..3] {
+                let c = u16::from(255 - *channel);
+                rgb.push(((c * k + 127) / 255) as u8);
+            }
+        }
+        return embed_raw_image(document, width, height, "DeviceRGB", rgb, None);
+    }
     let color_space = match info.pixel_format {
         jpeg_decoder::PixelFormat::L8 => "DeviceGray",
         jpeg_decoder::PixelFormat::RGB24 => "DeviceRGB",
         other => {
             return Err(format!(
-                "icon JPEG pixel format {other:?} is not supported; use RGB or Gray"
+                "icon JPEG pixel format {other:?} is not supported; use RGB, Gray or CMYK"
             ))
         }
     };
@@ -176,6 +201,84 @@ struct DecodedPng {
     color_space: &'static str,
     samples: Vec<u8>,
     alpha: Option<Vec<u8>>,
+}
+
+const PNG_ADAM7_PASSES: [(usize, usize, usize, usize); 7] = [
+    (0, 0, 8, 8),
+    (4, 0, 8, 8),
+    (0, 4, 4, 8),
+    (2, 0, 4, 4),
+    (0, 2, 2, 4),
+    (1, 0, 2, 2),
+    (0, 1, 1, 2),
+];
+
+fn png_pass_dimension(extent: usize, start: usize, step: usize) -> usize {
+    if extent <= start {
+        0
+    } else {
+        (extent - start + step - 1) / step
+    }
+}
+
+fn png_unfilter_rows(
+    raw: &[u8],
+    row_bytes: usize,
+    height: usize,
+    bpp: usize,
+) -> Result<Vec<u8>, String> {
+    let total = row_bytes
+        .checked_mul(height)
+        .ok_or_else(|| "icon PNG dimensions overflow".to_string())?;
+    let mut filtered = vec![0u8; total];
+    let mut previous = vec![0u8; row_bytes];
+    for row in 0..height {
+        let base = row * (row_bytes + 1);
+        let filter_type = raw[base];
+        let source = &raw[base + 1..base + 1 + row_bytes];
+        let destination = &mut filtered[row * row_bytes..(row + 1) * row_bytes];
+        for x in 0..row_bytes {
+            let left = if x >= bpp { destination[x - bpp] } else { 0 };
+            let up = previous[x];
+            let upper_left = if x >= bpp { previous[x - bpp] } else { 0 };
+            let predictor = match filter_type {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+                4 => {
+                    let p = i32::from(left) + i32::from(up) - i32::from(upper_left);
+                    let pa = (p - i32::from(left)).abs();
+                    let pb = (p - i32::from(up)).abs();
+                    let pc = (p - i32::from(upper_left)).abs();
+                    if pa <= pb && pa <= pc {
+                        left
+                    } else if pb <= pc {
+                        up
+                    } else {
+                        upper_left
+                    }
+                }
+                other => return Err(format!("icon PNG uses invalid filter {other}")),
+            };
+            destination[x] = source[x].wrapping_add(predictor);
+        }
+        previous.copy_from_slice(destination);
+    }
+    Ok(filtered)
+}
+
+fn png_sample(line: &[u8], index: usize, bytes_per_sample: usize) -> (u16, u8) {
+    let offset = index * bytes_per_sample;
+    if bytes_per_sample == 1 {
+        let value = line[offset];
+        (u16::from(value), value)
+    } else {
+        (
+            u16::from_be_bytes([line[offset], line[offset + 1]]),
+            line[offset],
+        )
+    }
 }
 
 fn decode_png(data: &[u8]) -> Result<DecodedPng, String> {
@@ -254,10 +357,18 @@ fn decode_png(data: &[u8]) -> Result<DecodedPng, String> {
     if pixels > 16_777_216 {
         return Err("icon PNG is larger than the 16 megapixel limit".to_string());
     }
-    if bit_depth != 8 || compression != 0 || filter != 0 || interlace != 0 {
-        return Err(
-            "icon PNG must be 8-bit, non-interlaced with standard compression/filter".to_string(),
-        );
+    if compression != 0 || filter != 0 {
+        return Err("icon PNG must use standard compression/filter".to_string());
+    }
+    if interlace > 1 {
+        return Err(format!(
+            "icon PNG interlace method {interlace} is not supported"
+        ));
+    }
+    if bit_depth != 8 && bit_depth != 16 {
+        return Err(format!(
+            "icon PNG bit depth {bit_depth} is not supported; use 8-bit or 16-bit"
+        ));
     }
     let channels = match color_type {
         0 => 1,
@@ -267,8 +378,48 @@ fn decode_png(data: &[u8]) -> Result<DecodedPng, String> {
         6 => 4,
         other => return Err(format!("icon PNG color type {other} is not supported")),
     };
-    let row_bytes = width as usize * channels;
-    let raw_len = height as usize * (row_bytes + 1);
+    if color_type == 3 && bit_depth != 8 {
+        return Err("icon PNG palette must be 8-bit".to_string());
+    }
+    if color_type == 3 && palette.is_empty() {
+        return Err("indexed icon PNG has no PLTE palette".to_string());
+    }
+    let bytes_per_sample = usize::from(bit_depth / 8);
+    let bpp = channels * bytes_per_sample;
+    let width_usize = width as usize;
+    let height_usize = height as usize;
+    let passes: Vec<[usize; 6]> = if interlace == 0 {
+        vec![[0, 0, 1, 1, width_usize, height_usize]]
+    } else {
+        PNG_ADAM7_PASSES
+            .iter()
+            .map(|(start_x, start_y, step_x, step_y)| {
+                [
+                    *start_x,
+                    *start_y,
+                    *step_x,
+                    *step_y,
+                    png_pass_dimension(width_usize, *start_x, *step_x),
+                    png_pass_dimension(height_usize, *start_y, *step_y),
+                ]
+            })
+            .collect()
+    };
+    let mut raw_len = 0usize;
+    for pass in &passes {
+        if pass[4] == 0 || pass[5] == 0 {
+            continue;
+        }
+        let row_bytes = pass[4]
+            .checked_mul(bpp)
+            .ok_or_else(|| "icon PNG dimensions overflow".to_string())?;
+        let pass_len = (row_bytes + 1)
+            .checked_mul(pass[5])
+            .ok_or_else(|| "icon PNG dimensions overflow".to_string())?;
+        raw_len = raw_len
+            .checked_add(pass_len)
+            .ok_or_else(|| "icon PNG dimensions overflow".to_string())?;
+    }
     let mut decoder = flate2::read::ZlibDecoder::new(idat.as_slice());
     let mut raw = Vec::with_capacity(raw_len);
     decoder
@@ -279,120 +430,128 @@ fn decode_png(data: &[u8]) -> Result<DecodedPng, String> {
     if raw.len() != raw_len {
         return Err("icon PNG decompressed pixel data has the wrong length".to_string());
     }
-    let mut filtered = vec![0u8; pixels * channels];
-    let mut previous = vec![0u8; row_bytes];
-    for row in 0..height as usize {
-        let base = row * (row_bytes + 1);
-        let filter_type = raw[base];
-        let source = &raw[base + 1..base + 1 + row_bytes];
-        let destination = &mut filtered[row * row_bytes..(row + 1) * row_bytes];
-        for x in 0..row_bytes {
-            let left = if x >= channels {
-                destination[x - channels]
-            } else {
-                0
-            };
-            let up = previous[x];
-            let upper_left = if x >= channels {
-                previous[x - channels]
-            } else {
-                0
-            };
-            let predictor = match filter_type {
-                0 => 0,
-                1 => left,
-                2 => up,
-                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
-                4 => {
-                    let p = i32::from(left) + i32::from(up) - i32::from(upper_left);
-                    let pa = (p - i32::from(left)).abs();
-                    let pb = (p - i32::from(up)).abs();
-                    let pc = (p - i32::from(upper_left)).abs();
-                    if pa <= pb && pa <= pc {
-                        left
-                    } else if pb <= pc {
-                        up
-                    } else {
-                        upper_left
+    let transparent_gray = if color_type == 0 && transparency.len() >= 2 {
+        Some(u16::from_be_bytes([transparency[0], transparency[1]]))
+    } else {
+        None
+    };
+    let transparent_rgb = if color_type == 2 && transparency.len() >= 6 {
+        Some([
+            u16::from_be_bytes([transparency[0], transparency[1]]),
+            u16::from_be_bytes([transparency[2], transparency[3]]),
+            u16::from_be_bytes([transparency[4], transparency[5]]),
+        ])
+    } else {
+        None
+    };
+    let mut samples = match color_type {
+        0 | 4 => vec![0u8; pixels],
+        _ => vec![0u8; pixels * 3],
+    };
+    let mut alpha = if color_type == 4 || color_type == 6 {
+        Some(vec![0u8; pixels])
+    } else if (color_type == 3 && !transparency.is_empty())
+        || transparent_gray.is_some()
+        || transparent_rgb.is_some()
+    {
+        Some(vec![255u8; pixels])
+    } else {
+        None
+    };
+    let mut offset = 0usize;
+    for pass in passes {
+        let [start_x, start_y, step_x, step_y, pass_width, pass_height] = pass;
+        if pass_width == 0 || pass_height == 0 {
+            continue;
+        }
+        let row_bytes = pass_width * bpp;
+        let pass_len = (row_bytes + 1) * pass_height;
+        let pass_raw = &raw[offset..offset + pass_len];
+        offset += pass_len;
+        let rows = png_unfilter_rows(pass_raw, row_bytes, pass_height, bpp)?;
+        for row in 0..pass_height {
+            let line = &rows[row * row_bytes..(row + 1) * row_bytes];
+            let destination_y = start_y + row * step_y;
+            for column in 0..pass_width {
+                let destination = destination_y * width_usize + start_x + column * step_x;
+                match color_type {
+                    0 => {
+                        let (raw_sample, sample) =
+                            png_sample(line, column * channels, bytes_per_sample);
+                        samples[destination] = sample;
+                        if let (Some(transparent), Some(mask)) = (transparent_gray, alpha.as_mut())
+                        {
+                            if raw_sample == transparent {
+                                mask[destination] = 0;
+                            }
+                        }
                     }
+                    2 => {
+                        let mut rgb = [0u8; 3];
+                        let mut raw_rgb = [0u16; 3];
+                        for (channel, slot) in rgb.iter_mut().enumerate() {
+                            let (raw_sample, sample) =
+                                png_sample(line, column * channels + channel, bytes_per_sample);
+                            *slot = sample;
+                            raw_rgb[channel] = raw_sample;
+                        }
+                        samples[destination * 3..destination * 3 + 3].copy_from_slice(&rgb);
+                        if let (Some(transparent), Some(mask)) = (transparent_rgb, alpha.as_mut()) {
+                            if raw_rgb == transparent {
+                                mask[destination] = 0;
+                            }
+                        }
+                    }
+                    3 => {
+                        let index = line[column] as usize;
+                        let color = palette.get(index).ok_or_else(|| {
+                            "indexed icon PNG palette index out of range".to_string()
+                        })?;
+                        samples[destination * 3..destination * 3 + 3].copy_from_slice(color);
+                        if let Some(mask) = alpha.as_mut() {
+                            mask[destination] = transparency.get(index).copied().unwrap_or(255);
+                        }
+                    }
+                    4 => {
+                        let (_, gray) = png_sample(line, column * channels, bytes_per_sample);
+                        let (_, gray_alpha) =
+                            png_sample(line, column * channels + 1, bytes_per_sample);
+                        samples[destination] = gray;
+                        if let Some(mask) = alpha.as_mut() {
+                            mask[destination] = gray_alpha;
+                        }
+                    }
+                    6 => {
+                        let mut rgb = [0u8; 3];
+                        for (channel, slot) in rgb.iter_mut().enumerate() {
+                            let (_, sample) =
+                                png_sample(line, column * channels + channel, bytes_per_sample);
+                            *slot = sample;
+                        }
+                        samples[destination * 3..destination * 3 + 3].copy_from_slice(&rgb);
+                        let (_, sample_alpha) =
+                            png_sample(line, column * channels + 3, bytes_per_sample);
+                        if let Some(mask) = alpha.as_mut() {
+                            mask[destination] = sample_alpha;
+                        }
+                    }
+                    _ => unreachable!("color type was validated above"),
                 }
-                other => return Err(format!("icon PNG uses invalid filter {other}")),
-            };
-            destination[x] = source[x].wrapping_add(predictor);
+            }
         }
-        previous.copy_from_slice(destination);
     }
-    match color_type {
-        0 => Ok(DecodedPng {
-            width,
-            height,
-            color_space: "DeviceGray",
-            samples: filtered,
-            alpha: None,
-        }),
-        2 => Ok(DecodedPng {
-            width,
-            height,
-            color_space: "DeviceRGB",
-            samples: filtered,
-            alpha: None,
-        }),
-        3 => {
-            if palette.is_empty() {
-                return Err("indexed icon PNG has no PLTE palette".to_string());
-            }
-            let has_alpha = !transparency.is_empty();
-            let mut samples = Vec::with_capacity(pixels * 3);
-            let mut alpha = has_alpha.then(|| Vec::with_capacity(pixels));
-            for index in filtered {
-                let color = palette
-                    .get(index as usize)
-                    .ok_or_else(|| "indexed icon PNG palette index out of range".to_string())?;
-                samples.extend_from_slice(color);
-                if let Some(mask) = alpha.as_mut() {
-                    mask.push(transparency.get(index as usize).copied().unwrap_or(255));
-                }
-            }
-            Ok(DecodedPng {
-                width,
-                height,
-                color_space: "DeviceRGB",
-                samples,
-                alpha,
-            })
-        }
-        4 => {
-            let mut samples = Vec::with_capacity(pixels);
-            let mut alpha = Vec::with_capacity(pixels);
-            for pixel in filtered.chunks_exact(2) {
-                samples.push(pixel[0]);
-                alpha.push(pixel[1]);
-            }
-            Ok(DecodedPng {
-                width,
-                height,
-                color_space: "DeviceGray",
-                samples,
-                alpha: Some(alpha),
-            })
-        }
-        6 => {
-            let mut samples = Vec::with_capacity(pixels * 3);
-            let mut alpha = Vec::with_capacity(pixels);
-            for pixel in filtered.chunks_exact(4) {
-                samples.extend_from_slice(&pixel[..3]);
-                alpha.push(pixel[3]);
-            }
-            Ok(DecodedPng {
-                width,
-                height,
-                color_space: "DeviceRGB",
-                samples,
-                alpha: Some(alpha),
-            })
-        }
+    let color_space = match color_type {
+        0 | 4 => "DeviceGray",
+        2 | 3 | 6 => "DeviceRGB",
         _ => unreachable!("color type was validated above"),
-    }
+    };
+    Ok(DecodedPng {
+        width,
+        height,
+        color_space,
+        samples,
+        alpha,
+    })
 }
 
 fn detect_icon_format(
@@ -587,6 +746,11 @@ pub fn apply_field_mutation(
     let field_type = inherited_name(document, field_id, b"FT").unwrap_or_default();
     let is_button = field_type.as_slice() == b"Btn";
     let read_only_before = inherited_read_only(document, field_id);
+    let widget_ids = mutation_widget_ids(document, field_id);
+    let mut old_widget_rotations: BTreeMap<usize, i64> = BTreeMap::new();
+    for (index, widget_id) in widget_ids.iter().enumerate() {
+        old_widget_rotations.insert(index, widget_rotation_degrees(document, *widget_id));
+    }
 
     let mut widget_rects: BTreeMap<usize, [f64; 4]> = BTreeMap::new();
     let mut widget_rotations: BTreeMap<usize, i64> = BTreeMap::new();
@@ -634,7 +798,6 @@ pub fn apply_field_mutation(
         dictionary_mut(document, field_id)?.set("DV", pdf_text_string(default_value));
     }
 
-    let widget_ids = mutation_widget_ids(document, field_id);
     let effective_flags = field_flags(document, field_id, &widget_ids).0;
 
     let da_changed = mutation.default_appearance.is_some()
@@ -987,6 +1150,23 @@ pub fn apply_field_mutation(
                 .and_then(|value| value.as_ref()),
         }
     };
+
+    if is_button
+        && effective_flags & (1 << 16) == 0
+        && (any_geometry_changed || any_rotation_changed)
+    {
+        let is_radio = effective_flags & (1 << 15) != 0;
+        for (index, widget_id) in widget_ids.iter().enumerate() {
+            if widget_geometry_changed[index] || widget_rotation_changed[index] {
+                regenerate_button_state_appearances(
+                    document,
+                    *widget_id,
+                    is_radio,
+                    old_widget_rotations.get(&index).copied().unwrap_or(0),
+                )?;
+            }
+        }
+    }
 
     if is_button
         && effective_flags & (1 << 16) != 0
@@ -1705,6 +1885,399 @@ fn regenerate_button_face_appearance(
     }
     let appearance_id = document.add_object(Stream::new(appearance_dict, content.into_bytes()));
     set_widget_appearance_face(document, widget_id, face, appearance_id)?;
+    Ok(true)
+}
+
+fn state_resolve_stream(document: &Document, object: &Object) -> Option<Stream> {
+    let mut current = object;
+    for _ in 0..8 {
+        match current {
+            Object::Reference(id) => current = document.get_object(*id).ok()?,
+            Object::Stream(stream) => return Some(stream.clone()),
+            _ => return None,
+        }
+    }
+    None
+}
+
+fn state_object_numbers(object: Option<&Object>) -> Option<Vec<f32>> {
+    let values = object?.as_array().ok()?;
+    Some(
+        values
+            .iter()
+            .filter_map(|value| value.as_float().ok().map(|value| value as f32))
+            .collect(),
+    )
+}
+
+fn old_appearance_transform(
+    bbox: [f32; 4],
+    matrix: Option<[f32; 6]>,
+    logical_width: f32,
+    logical_height: f32,
+) -> Option<String> {
+    let transform_point = |matrix: &[f32; 6], x: f32, y: f32| -> (f32, f32) {
+        (
+            matrix[0] * x + matrix[2] * y + matrix[4],
+            matrix[1] * x + matrix[3] * y + matrix[5],
+        )
+    };
+    let corners = [
+        (bbox[0], bbox[1]),
+        (bbox[2], bbox[1]),
+        (bbox[2], bbox[3]),
+        (bbox[0], bbox[3]),
+    ];
+    let (min_x, min_y, max_x, max_y) = if let Some(matrix) = matrix.as_ref() {
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for (x, y) in corners {
+            let (tx, ty) = transform_point(matrix, x, y);
+            if !tx.is_finite() || !ty.is_finite() {
+                return None;
+            }
+            min_x = min_x.min(tx);
+            min_y = min_y.min(ty);
+            max_x = max_x.max(tx);
+            max_y = max_y.max(ty);
+        }
+        (min_x, min_y, max_x, max_y)
+    } else {
+        (
+            bbox[0].min(bbox[2]),
+            bbox[1].min(bbox[3]),
+            bbox[0].max(bbox[2]),
+            bbox[1].max(bbox[3]),
+        )
+    };
+    let old_width = max_x - min_x;
+    let old_height = max_y - min_y;
+    if !old_width.is_finite() || !old_height.is_finite() || old_width <= 0.0 || old_height <= 0.0 {
+        return None;
+    }
+    let sx = logical_width / old_width;
+    let sy = logical_height / old_height;
+    let tx = if min_x.abs() < 1e-6 { 0.0 } else { -min_x * sx };
+    let ty = if min_y.abs() < 1e-6 { 0.0 } else { -min_y * sy };
+    if !sx.is_finite() || !sy.is_finite() || !tx.is_finite() || !ty.is_finite() {
+        return None;
+    }
+    let identity =
+        (sx - 1.0).abs() < 1e-5 && (sy - 1.0).abs() < 1e-5 && tx.abs() < 1e-4 && ty.abs() < 1e-4;
+    let matrix_non_identity = matrix.is_some_and(|matrix| {
+        let identity = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+        matrix
+            .iter()
+            .zip(identity.iter())
+            .any(|(value, expected)| (value - expected).abs() > 1e-5)
+    });
+    if identity && !matrix_non_identity {
+        return None;
+    }
+    let mut transform = String::new();
+    if !identity {
+        transform.push_str(&format!("{sx:.6} 0 0 {sy:.6} {tx:.4} {ty:.4} cm"));
+    }
+    if matrix_non_identity {
+        if !transform.is_empty() {
+            transform.push('\n');
+        }
+        let matrix = matrix.expect("matrix was checked above");
+        transform.push_str(&format!(
+            "{:.6} {:.6} {:.6} {:.6} {:.4} {:.4} cm",
+            matrix[0], matrix[1], matrix[2], matrix[3], matrix[4], matrix[5]
+        ));
+    }
+    Some(transform)
+}
+
+fn circle_path_ops(cx: f32, cy: f32, radius: f32) -> String {
+    let kappa = radius * 0.552_284_8;
+    let top = cy + radius;
+    let bottom = cy - radius;
+    let left = cx - radius;
+    let right = cx + radius;
+    format!(
+        "{cx:.2} {top:.2} m {:.2} {top:.2} {right:.2} {:.2} {right:.2} {cy:.2} c {right:.2} {:.2} {:.2} {bottom:.2} {cx:.2} {bottom:.2} c {:.2} {bottom:.2} {left:.2} {:.2} {left:.2} {cy:.2} c {left:.2} {:.2} {:.2} {top:.2} {cx:.2} {top:.2} c h",
+        cx + kappa,
+        cy + kappa,
+        cy - kappa,
+        cx + kappa,
+        cx - kappa,
+        cy - kappa,
+        cy + kappa,
+        cx - kappa,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fallback_state_appearance_ops(
+    is_radio: bool,
+    is_on: bool,
+    logical_width: f32,
+    logical_height: f32,
+    background: &str,
+    border: Option<&str>,
+    mark: &str,
+) -> String {
+    let width = logical_width.max(0.01);
+    let height = logical_height.max(0.01);
+    let border_color = border.unwrap_or("0 g");
+    let border_width = 1.0f32;
+    let mut ops = String::new();
+    ops.push_str(&format!("{background} 0 0 {width:.2} {height:.2} re f\n"));
+    if is_radio {
+        let cx = width / 2.0;
+        let cy = height / 2.0;
+        let radius = ((width.min(height) / 2.0) - border_width / 2.0).max(0.01);
+        ops.push_str(&format!(
+            "{border_color} {border_width:.2} w {} S\n",
+            circle_path_ops(cx, cy, radius)
+        ));
+        if is_on {
+            let dot_radius = (radius * 0.55).max(0.01);
+            ops.push_str(&format!(
+                "{mark} {} f\n",
+                circle_path_ops(cx, cy, dot_radius)
+            ));
+        }
+    } else {
+        let inset = (border_width / 2.0).min(width / 2.0).min(height / 2.0);
+        let box_width = (width - border_width).max(0.0);
+        let box_height = (height - border_width).max(0.0);
+        ops.push_str(&format!(
+            "{border_color} {border_width:.2} w {inset:.2} {inset:.2} {box_width:.2} {box_height:.2} re S\n"
+        ));
+        if is_on {
+            let line_width = (width.min(height) * 0.12).clamp(1.0, 4.0);
+            ops.push_str(&format!(
+                "{mark} {line_width:.2} w 1 J 1 j {:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l S\n",
+                width * 0.20,
+                height * 0.52,
+                width * 0.40,
+                height * 0.27,
+                width * 0.82,
+                height * 0.76
+            ));
+        }
+    }
+    ops
+}
+
+fn unwrap_generated_state_content(content: &str, old_rotation_cm: Option<&str>) -> Option<String> {
+    let body = content.strip_prefix("/Tx BMC\nq\n")?;
+    let body = body.strip_suffix("Q\nEMC\n")?;
+    if let Some(rotation_cm) = old_rotation_cm {
+        let prefix = format!("{rotation_cm}\n");
+        return Some(body.strip_prefix(&prefix)?.to_string());
+    }
+    Some(body.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn state_appearance_content(
+    old_stream: Option<&Stream>,
+    old_rotation: i64,
+    is_on: bool,
+    is_radio: bool,
+    logical_width: f32,
+    logical_height: f32,
+    rotation_cm: Option<&str>,
+    background: &str,
+    border: Option<&str>,
+    mark: &str,
+) -> String {
+    let mut old_content = old_stream
+        .and_then(|stream| {
+            stream
+                .get_plain_content()
+                .ok()
+                .or_else(|| Some(stream.content.clone()))
+        })
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    let mut old_logical_size: Option<(f32, f32)> = None;
+    if let Some(stream) = old_stream {
+        if let Some(bbox) = state_object_numbers(stream.dict.get(b"BBox").ok())
+            .filter(|bbox| bbox.len() == 4)
+            .map(|bbox| [bbox[0], bbox[1], bbox[2], bbox[3]])
+        {
+            let (old_physical_width, old_physical_height) =
+                ((bbox[2] - bbox[0]).abs(), (bbox[3] - bbox[1]).abs());
+            let (old_logical_width, old_logical_height, old_rotation_cm) =
+                rotation_layout(old_rotation, old_physical_width, old_physical_height);
+            if let Some(inner) =
+                unwrap_generated_state_content(&old_content, old_rotation_cm.as_deref())
+            {
+                old_content = inner;
+                old_logical_size = Some((old_logical_width, old_logical_height));
+            }
+        }
+    }
+    let mut content = String::from("/Tx BMC\nq\n");
+    if let Some(rotation_cm) = rotation_cm {
+        content.push_str(rotation_cm);
+        content.push('\n');
+    }
+    if old_content.trim().is_empty() {
+        content.push_str(&fallback_state_appearance_ops(
+            is_radio,
+            is_on,
+            logical_width,
+            logical_height,
+            background,
+            border,
+            mark,
+        ));
+    } else {
+        if let Some((old_width, old_height)) = old_logical_size {
+            if old_width > 0.0 && old_height > 0.0 {
+                let sx = logical_width / old_width;
+                let sy = logical_height / old_height;
+                if (sx - 1.0).abs() > 1e-5 || (sy - 1.0).abs() > 1e-5 {
+                    content.push_str(&format!("{sx:.6} 0 0 {sy:.6} 0.0000 0.0000 cm\n"));
+                }
+            }
+        } else if let Some(stream) = old_stream {
+            if let Some(bbox) = state_object_numbers(stream.dict.get(b"BBox").ok())
+                .filter(|bbox| bbox.len() == 4)
+                .map(|bbox| [bbox[0], bbox[1], bbox[2], bbox[3]])
+            {
+                let matrix = state_object_numbers(stream.dict.get(b"Matrix").ok())
+                    .filter(|matrix| matrix.len() == 6)
+                    .map(|matrix| {
+                        [
+                            matrix[0], matrix[1], matrix[2], matrix[3], matrix[4], matrix[5],
+                        ]
+                    });
+                if let Some(transform) =
+                    old_appearance_transform(bbox, matrix, logical_width, logical_height)
+                {
+                    content.push_str(&transform);
+                    content.push('\n');
+                }
+            }
+        }
+        content.push_str(&old_content);
+        if !old_content.ends_with('\n') {
+            content.push('\n');
+        }
+    }
+    content.push_str("Q\nEMC\n");
+    content
+}
+
+fn regenerate_button_state_appearances(
+    document: &mut Document,
+    widget_id: ObjectId,
+    is_radio: bool,
+    old_rotation: i64,
+) -> Result<bool, String> {
+    let Some(widget) = document.get_dictionary(widget_id).ok().cloned() else {
+        return Ok(false);
+    };
+    let Some(ap_value) = widget.get(b"AP").ok().cloned() else {
+        return Ok(false);
+    };
+    let (ap_id, mut ap_dict) = match ap_value {
+        Object::Reference(id) => match document.get_object(id).ok() {
+            Some(Object::Dictionary(dict)) => (Some(id), dict.clone()),
+            _ => return Ok(false),
+        },
+        Object::Dictionary(dict) => (None, dict),
+        _ => return Ok(false),
+    };
+    let Some(normal_value) = ap_dict.get(b"N").ok().cloned() else {
+        return Ok(false);
+    };
+    let (states, normal_id) = match normal_value {
+        Object::Reference(id) => match document.get_object(id).ok() {
+            Some(Object::Dictionary(dict)) => (dict.clone(), Some(id)),
+            _ => return Ok(false),
+        },
+        Object::Dictionary(dict) => (dict, None),
+        _ => return Ok(false),
+    };
+    if states.is_empty() {
+        return Ok(false);
+    }
+    let Some(rect) = annotation_rect(&widget) else {
+        return Ok(false);
+    };
+    let physical_width = rect[2] - rect[0];
+    let physical_height = rect[3] - rect[1];
+    if physical_width <= 0.0 || physical_height <= 0.0 {
+        return Ok(false);
+    }
+    let rotation = widget_rotation_degrees(document, widget_id);
+    let (logical_width, logical_height, rotation_cm) =
+        rotation_layout(rotation, physical_width, physical_height);
+    let background = read_mk_array(document, widget_id, b"BG")
+        .map(|components| mk_color_ops(&components))
+        .unwrap_or_else(|| "1 1 1 rg".to_string());
+    let border =
+        read_mk_array(document, widget_id, b"BC").map(|components| mk_color_ops(&components));
+    let mark = read_mk_array(document, widget_id, b"C")
+        .map(|components| mk_color_ops(&components))
+        .unwrap_or_else(|| "0 g".to_string());
+    let entries: Vec<(Vec<u8>, Object)> = states
+        .iter()
+        .map(|(name, value)| (name.as_ref().to_vec(), value.clone()))
+        .collect();
+    let mut updated = states.clone();
+    for (name, value) in entries {
+        let old_stream = state_resolve_stream(document, &value);
+        let is_on = !name.eq_ignore_ascii_case(b"Off");
+        let content = state_appearance_content(
+            old_stream.as_ref(),
+            old_rotation,
+            is_on,
+            is_radio,
+            logical_width,
+            logical_height,
+            rotation_cm.as_deref(),
+            &background,
+            border.as_deref(),
+            &mark,
+        );
+        let mut dict = dictionary! {
+            "Type" => Object::Name(b"XObject".to_vec().into()),
+            "Subtype" => Object::Name(b"Form".to_vec().into()),
+            "BBox" => vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(physical_width.round() as i64),
+                Object::Integer(physical_height.round() as i64),
+            ],
+        };
+        if let Some(stream) = old_stream.as_ref() {
+            for key in [b"Resources".as_slice(), b"Group".as_slice()] {
+                if let Ok(value) = stream.dict.get(key) {
+                    dict.set(key.to_vec(), value.clone());
+                }
+            }
+        }
+        let appearance_id = document.add_object(Stream::new(dict, content.into_bytes()));
+        updated.set(name, Object::Reference(appearance_id));
+    }
+    if let Some(id) = normal_id {
+        *document
+            .get_object_mut(id)
+            .map_err(|error| format!("appearance state dictionary: {error}"))? =
+            Object::Dictionary(updated);
+        return Ok(true);
+    }
+    ap_dict.set("N", Object::Dictionary(updated));
+    if let Some(id) = ap_id {
+        *document
+            .get_object_mut(id)
+            .map_err(|error| format!("appearance dictionary: {error}"))? =
+            Object::Dictionary(ap_dict);
+    } else {
+        dictionary_mut(document, widget_id)?.set("AP", Object::Dictionary(ap_dict));
+    }
     Ok(true)
 }
 
@@ -2535,5 +3108,631 @@ mod tests {
         assert!(dict.get(b"V").is_err());
         let content = appearance_content(&document, "rich");
         assert!(!content.contains("(old) Tj"), "{content}");
+    }
+    fn encode_png_pixels(
+        width: u32,
+        height: u32,
+        bit_depth: u8,
+        color_type: u8,
+        interlace: u8,
+        pixels: &[u8],
+    ) -> Vec<u8> {
+        use std::io::Write;
+        let channels = match color_type {
+            0 | 3 => 1usize,
+            2 => 3,
+            4 => 2,
+            6 => 4,
+            _ => panic!("unsupported test PNG color type"),
+        };
+        let bytes_per_sample = usize::from(bit_depth / 8);
+        let pixel_bytes = channels * bytes_per_sample;
+        let width = width as usize;
+        let height = height as usize;
+        assert_eq!(pixels.len(), width * height * pixel_bytes);
+        let mut raw = Vec::new();
+        if interlace == 0 {
+            for y in 0..height {
+                raw.push(0);
+                let start = y * width * pixel_bytes;
+                raw.extend_from_slice(&pixels[start..start + width * pixel_bytes]);
+            }
+        } else {
+            for (start_x, start_y, step_x, step_y) in PNG_ADAM7_PASSES {
+                let pass_width = png_pass_dimension(width, start_x, step_x);
+                let pass_height = png_pass_dimension(height, start_y, step_y);
+                if pass_width == 0 || pass_height == 0 {
+                    continue;
+                }
+                for pass_row in 0..pass_height {
+                    raw.push(0);
+                    let y = start_y + pass_row * step_y;
+                    for pass_column in 0..pass_width {
+                        let x = start_x + pass_column * step_x;
+                        let start = (y * width + x) * pixel_bytes;
+                        raw.extend_from_slice(&pixels[start..start + pixel_bytes]);
+                    }
+                }
+            }
+        }
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&raw).unwrap();
+        let idat = encoder.finish().unwrap();
+        fn chunk(output: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            output.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            output.extend_from_slice(kind);
+            output.extend_from_slice(data);
+            output.extend_from_slice(&[0, 0, 0, 0]);
+        }
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&(width as u32).to_be_bytes());
+        ihdr.extend_from_slice(&(height as u32).to_be_bytes());
+        ihdr.extend_from_slice(&[bit_depth, color_type, 0, 0, interlace]);
+        chunk(&mut png, b"IHDR", &ihdr);
+        chunk(&mut png, b"IDAT", &idat);
+        chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    fn state_button_fixture(flags: i64) -> PdfFile {
+        let mut doc = Document::new();
+        let pages_id = doc.new_object_id();
+        let page_id = doc.new_object_id();
+        let mut states = Dictionary::default();
+        for (state, content) in [
+            ("Off", "1 g 0 0 20 20 re f"),
+            ("One", "0 g 0 0 20 20 re f"),
+            ("Two", "0.5 g 0 0 20 20 re f"),
+        ] {
+            let stream_id = doc.add_object(Stream::new(
+                dictionary! {
+                    "Type" => Object::Name(b"XObject".to_vec().into()),
+                    "Subtype" => Object::Name(b"Form".to_vec().into()),
+                    "BBox" => vec![0.into(), 0.into(), 20.into(), 20.into()],
+                    "Resources" => dictionary! {
+                        "ProcSet" => vec![Object::Name(b"PDF".to_vec().into())],
+                    },
+                },
+                content.as_bytes().to_vec(),
+            ));
+            states.set(state, Object::Reference(stream_id));
+        }
+        let normal_id = doc.add_object(Object::Dictionary(states));
+        let rollover_id = doc.add_object(Stream::new(
+            dictionary! {
+                "Type" => Object::Name(b"XObject".to_vec().into()),
+                "Subtype" => Object::Name(b"Form".to_vec().into()),
+                "BBox" => vec![0.into(), 0.into(), 20.into(), 20.into()],
+            },
+            b"0 g 0 0 20 20 re S".to_vec(),
+        ));
+        let field_id = doc.add_object(dictionary! {
+            "Type" => Object::Name(b"Annot".to_vec().into()),
+            "Subtype" => Object::Name(b"Widget".to_vec().into()),
+            "FT" => Object::Name(b"Btn".to_vec().into()),
+            "T" => Object::String(b"pick".to_vec().into(), StringFormat::Literal),
+            "V" => Object::Name(b"One".to_vec().into()),
+            "Ff" => Object::Integer(flags),
+            "Opt" => vec![
+                Object::String(b"One".to_vec().into(), StringFormat::Literal),
+                Object::String(b"Two".to_vec().into(), StringFormat::Literal),
+            ],
+            "AP" => Object::Dictionary(dictionary! {
+                "N" => Object::Reference(normal_id),
+                "R" => Object::Reference(rollover_id),
+            }),
+            "MK" => dictionary! {
+                "BG" => vec![Object::Real(0.9), Object::Real(0.9), Object::Real(0.9)],
+                "BC" => vec![Object::Real(0.0), Object::Real(0.0), Object::Real(0.0)],
+            },
+            "Rect" => vec![10.into(), 20.into(), 30.into(), 40.into()],
+            "P" => Object::Reference(page_id),
+        });
+        let content_id = doc.add_object(Stream::new(LopdfDictionary::default(), Vec::new()));
+        doc.objects.insert(
+            page_id,
+            Object::Dictionary(dictionary! {
+                "Type" => Object::Name(b"Page".to_vec().into()),
+                "Parent" => Object::Reference(pages_id),
+                "Contents" => Object::Reference(content_id),
+                "MediaBox" => vec![0.into(), 0.into(), 400.into(), 300.into()],
+                "Annots" => vec![Object::Reference(field_id)],
+            }),
+        );
+        doc.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => Object::Name(b"Pages".to_vec().into()),
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => Object::Integer(1),
+            }),
+        );
+        let acroform_id = doc.add_object(dictionary! {
+            "Fields" => vec![Object::Reference(field_id)],
+        });
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => Object::Name(b"Catalog".to_vec().into()),
+            "Pages" => Object::Reference(pages_id),
+            "AcroForm" => Object::Reference(acroform_id),
+        });
+        doc.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        doc.save_to(&mut bytes).unwrap();
+        PdfFile::from_bytes(bytes)
+    }
+
+    #[test]
+    fn decode_png_accepts_16_bit_and_adam7_interlaced_samples() {
+        let rgb16 = [
+            0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xFF, 0x00, 0x00, 0xFF, 0xAB, 0xCD,
+        ];
+        let png = encode_png_pixels(2, 1, 16, 2, 0, &rgb16);
+        let decoded = decode_png(&png).unwrap();
+        assert_eq!((decoded.width, decoded.height), (2, 1));
+        assert_eq!(decoded.color_space, "DeviceRGB");
+        assert_eq!(decoded.samples, vec![0x12, 0x56, 0x9A, 0xFF, 0x00, 0xAB]);
+        assert!(decoded.alpha.is_none());
+
+        let mut rgba = Vec::new();
+        let mut expected_rgb = Vec::new();
+        let mut expected_alpha = Vec::new();
+        for y in 0..3u8 {
+            for x in 0..3u8 {
+                let r = 10 + x * 20 + y;
+                let g = 30 + x * 10 + y;
+                let b = 60 + x + y * 10;
+                let a = 100 + x * 30 + y * 5;
+                rgba.extend_from_slice(&[r, g, b, a]);
+                expected_rgb.extend_from_slice(&[r, g, b]);
+                expected_alpha.push(a);
+            }
+        }
+        let png = encode_png_pixels(3, 3, 8, 6, 1, &rgba);
+        let decoded = decode_png(&png).unwrap();
+        assert_eq!((decoded.width, decoded.height), (3, 3));
+        assert_eq!(decoded.color_space, "DeviceRGB");
+        assert_eq!(decoded.samples, expected_rgb);
+        assert_eq!(decoded.alpha, Some(expected_alpha));
+    }
+
+    #[test]
+    fn checkbox_geometry_and_rotation_regenerate_state_appearances_and_save() {
+        let input = form_fixture();
+        let mut document = input.document().unwrap();
+        let mutation = FieldMutation {
+            export_values: Some(vec!["On".to_string()]),
+            widgets: vec![WidgetMutation {
+                rect: Some([10.0, 20.0, 110.0, 60.0]),
+                rotation: Some(90),
+                current_state: Some("Yes".to_string()),
+                ..WidgetMutation::new(0)
+            }],
+            ..FieldMutation::new("check")
+        };
+        apply_field_mutation(&mut document, &mutation).unwrap();
+        let (check_id, _) = find_fillable_field(&document, "check").unwrap();
+        let dict = document.get_dictionary(check_id).unwrap();
+        let rect = dict.get(b"Rect").unwrap().as_array().unwrap();
+        let values: Vec<f32> = rect
+            .iter()
+            .map(|value| value.as_float().unwrap() as f32)
+            .collect();
+        assert_eq!(values, vec![10.0, 20.0, 110.0, 60.0]);
+        assert_eq!(
+            dict.get(b"MK")
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get(b"R")
+                .unwrap()
+                .as_i64()
+                .unwrap(),
+            90
+        );
+        assert_eq!(
+            dict.get(b"AS").unwrap().as_name().unwrap(),
+            b"Yes".as_slice()
+        );
+        assert_eq!(
+            dict.get(b"Opt").unwrap().as_array().unwrap()[0]
+                .as_str()
+                .unwrap(),
+            b"On".as_slice()
+        );
+        let ap = resolve(&document, dict.get(b"AP").unwrap()).unwrap();
+        let normal = resolve(&document, ap.as_dict().unwrap().get(b"N").unwrap()).unwrap();
+        let states = normal.as_dict().unwrap();
+        let names: Vec<Vec<u8>> = states.iter().map(|(name, _)| name.to_vec()).collect();
+        assert_eq!(
+            names,
+            vec![b"Off".to_vec(), b"Yes".to_vec()],
+            "state names must be preserved"
+        );
+        let off_stream = resolve(&document, states.get(b"Off").unwrap())
+            .unwrap()
+            .as_stream()
+            .unwrap();
+        let yes_stream = resolve(&document, states.get(b"Yes").unwrap())
+            .unwrap()
+            .as_stream()
+            .unwrap();
+        for stream in [off_stream, yes_stream] {
+            let bbox = stream.dict.get(b"BBox").unwrap().as_array().unwrap();
+            let values: Vec<f32> = bbox
+                .iter()
+                .map(|value| value.as_float().unwrap() as f32)
+                .collect();
+            assert_eq!(values, vec![0.0, 0.0, 100.0, 40.0]);
+            let content =
+                String::from_utf8_lossy(&stream.get_plain_content().unwrap()).into_owned();
+            assert!(content.contains("0 1 -1 0 100.00 0 cm"), "{content}");
+        }
+        let off_content =
+            String::from_utf8_lossy(&off_stream.get_plain_content().unwrap()).into_owned();
+        let yes_content =
+            String::from_utf8_lossy(&yes_stream.get_plain_content().unwrap()).into_owned();
+        assert_ne!(off_content, yes_content);
+        assert!(!off_content.contains(" l S"), "{off_content}");
+        assert!(yes_content.contains(" l S"), "{yes_content}");
+        let (rich_id, _) = find_fillable_field(&document, "rich").unwrap();
+        assert!(document
+            .get_dictionary(rich_id)
+            .unwrap()
+            .get(b"AP")
+            .is_err());
+
+        apply_field_mutation(
+            &mut document,
+            &FieldMutation {
+                widgets: vec![WidgetMutation {
+                    rect: Some([20.0, 30.0, 120.0, 70.0]),
+                    rotation: Some(180),
+                    ..WidgetMutation::new(0)
+                }],
+                ..FieldMutation::new("check")
+            },
+        )
+        .unwrap();
+        let dict = document.get_dictionary(check_id).unwrap();
+        let ap = resolve(&document, dict.get(b"AP").unwrap()).unwrap();
+        let normal = resolve(&document, ap.as_dict().unwrap().get(b"N").unwrap()).unwrap();
+        let states = normal.as_dict().unwrap();
+        let yes_stream = resolve(&document, states.get(b"Yes").unwrap())
+            .unwrap()
+            .as_stream()
+            .unwrap();
+        let yes_content =
+            String::from_utf8_lossy(&yes_stream.get_plain_content().unwrap()).into_owned();
+        assert!(
+            yes_content.contains("-1 0 0 -1 100.00 40.00 cm"),
+            "{yes_content}"
+        );
+        assert!(!yes_content.contains("0 1 -1 0"), "{yes_content}");
+        assert!(yes_content.contains(" l S"), "{yes_content}");
+
+        let full = write_with_form_state(&input, &[], &[mutation.clone()], false, false).unwrap();
+        let reloaded = PdfFile::from_bytes(full).document().unwrap();
+        let (reloaded_check, _) = find_fillable_field(&reloaded, "check").unwrap();
+        let dict = reloaded.get_dictionary(reloaded_check).unwrap();
+        let ap = resolve(&reloaded, dict.get(b"AP").unwrap()).unwrap();
+        let normal = resolve(&reloaded, ap.as_dict().unwrap().get(b"N").unwrap()).unwrap();
+        let states = normal.as_dict().unwrap();
+        assert_eq!(states.len(), 2);
+        for state in [b"Off".as_slice(), b"Yes".as_slice()] {
+            let stream = resolve(&reloaded, states.get(state).unwrap())
+                .unwrap()
+                .as_stream()
+                .unwrap();
+            let bbox = stream.dict.get(b"BBox").unwrap().as_array().unwrap();
+            assert_eq!(bbox[2].as_float().unwrap(), 100.0);
+            assert_eq!(bbox[3].as_float().unwrap(), 40.0);
+            let content =
+                String::from_utf8_lossy(&stream.get_plain_content().unwrap()).into_owned();
+            assert!(content.contains("0 1 -1 0 100.00 0 cm"), "{content}");
+        }
+        let incremental = write_with_form_state(&input, &[], &[mutation], false, true).unwrap();
+        assert!(incremental.starts_with(&input.bytes));
+        let reloaded = PdfFile::from_bytes(incremental).document().unwrap();
+        let (reloaded_check, _) = find_fillable_field(&reloaded, "check").unwrap();
+        let dict = reloaded.get_dictionary(reloaded_check).unwrap();
+        assert_eq!(
+            dict.get(b"MK")
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get(b"R")
+                .unwrap()
+                .as_i64()
+                .unwrap(),
+            90
+        );
+    }
+
+    #[test]
+    fn radio_geometry_rewrites_state_streams_and_preserves_ap_faces_and_resources() {
+        let input = state_button_fixture(1 << 15);
+        let mut document = input.document().unwrap();
+        let (field_id, _) = find_fillable_field(&document, "pick").unwrap();
+        let old_dict = document.get_dictionary(field_id).unwrap();
+        let old_ap = old_dict.get(b"AP").unwrap().as_dict().unwrap();
+        let old_normal = old_ap.get(b"N").unwrap().as_reference().unwrap();
+        let old_rollover = old_ap.get(b"R").unwrap().as_reference().unwrap();
+        let old_states = document.get_object(old_normal).unwrap().as_dict().unwrap();
+        let old_state_ids: Vec<(Vec<u8>, ObjectId)> = old_states
+            .iter()
+            .map(|(name, value)| (name.to_vec(), value.as_reference().unwrap()))
+            .collect();
+        let mutation = FieldMutation {
+            widgets: vec![WidgetMutation {
+                rect: Some([100.0, 100.0, 160.0, 130.0]),
+                rotation: Some(270),
+                ..WidgetMutation::new(0)
+            }],
+            ..FieldMutation::new("pick")
+        };
+        apply_field_mutation(&mut document, &mutation).unwrap();
+        let dict = document.get_dictionary(field_id).unwrap();
+        let ap = dict.get(b"AP").unwrap().as_dict().unwrap();
+        assert_eq!(ap.get(b"N").unwrap().as_reference().unwrap(), old_normal);
+        assert_eq!(ap.get(b"R").unwrap().as_reference().unwrap(), old_rollover);
+        let rollover = document
+            .get_object(old_rollover)
+            .unwrap()
+            .as_stream()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&rollover.get_plain_content().unwrap()),
+            "0 g 0 0 20 20 re S"
+        );
+        let states = document.get_object(old_normal).unwrap().as_dict().unwrap();
+        let names: Vec<Vec<u8>> = states.iter().map(|(name, _)| name.to_vec()).collect();
+        assert_eq!(
+            names,
+            vec![b"Off".to_vec(), b"One".to_vec(), b"Two".to_vec()]
+        );
+        let expected_contents = [
+            "1 g 0 0 20 20 re f",
+            "0 g 0 0 20 20 re f",
+            "0.5 g 0 0 20 20 re f",
+        ];
+        for ((name, expected), old_id) in names.iter().zip(expected_contents).zip(old_state_ids) {
+            let new_ref = states.get(name).unwrap().as_reference().unwrap();
+            assert_ne!(new_ref, old_id.1);
+            let stream = document.get_object(new_ref).unwrap().as_stream().unwrap();
+            let bbox = stream.dict.get(b"BBox").unwrap().as_array().unwrap();
+            let values: Vec<f32> = bbox
+                .iter()
+                .map(|value| value.as_float().unwrap() as f32)
+                .collect();
+            assert_eq!(values, vec![0.0, 0.0, 60.0, 30.0]);
+            assert!(stream.dict.has(b"Resources"));
+            let content =
+                String::from_utf8_lossy(&stream.get_plain_content().unwrap()).into_owned();
+            assert!(content.contains("0 -1 1 0 0 30.00 cm"), "{content}");
+            assert!(
+                content.contains("1.500000 0 0 3.000000 0.0000 0.0000 cm"),
+                "{content}"
+            );
+            assert!(content.contains(expected), "{content}");
+        }
+        assert_eq!(dict.get(b"Opt").unwrap().as_array().unwrap().len(), 2);
+
+        let readonly = state_button_fixture((1 << 15) | 1);
+        let mut readonly_doc = readonly.document().unwrap();
+        let (readonly_id, _) = find_fillable_field(&readonly_doc, "pick").unwrap();
+        let before = readonly_doc.get_dictionary(readonly_id).unwrap().clone();
+        apply_field_mutation(
+            &mut readonly_doc,
+            &FieldMutation {
+                widgets: vec![WidgetMutation {
+                    rect: Some([1.0, 2.0, 11.0, 12.0]),
+                    rotation: Some(90),
+                    ..WidgetMutation::new(0)
+                }],
+                ..FieldMutation::new("pick")
+            },
+        )
+        .unwrap();
+        let after = readonly_doc.get_dictionary(readonly_id).unwrap();
+        assert_eq!(
+            before.get(b"Rect").unwrap().as_array().unwrap()[2]
+                .as_float()
+                .unwrap(),
+            after.get(b"Rect").unwrap().as_array().unwrap()[2]
+                .as_float()
+                .unwrap()
+        );
+        assert!(after
+            .get(b"MK")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"R")
+            .is_err());
+        let before_ap = before.get(b"AP").unwrap().as_dict().unwrap().clone();
+        let after_ap = after.get(b"AP").unwrap().as_dict().unwrap();
+        assert_eq!(
+            before_ap.get(b"N").unwrap().as_reference().unwrap(),
+            after_ap.get(b"N").unwrap().as_reference().unwrap()
+        );
+        let readonly_n = after_ap.get(b"N").unwrap().as_reference().unwrap();
+        let readonly_states = readonly_doc
+            .get_object(readonly_n)
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        assert_eq!(readonly_states.len(), 3);
+    }
+
+    #[test]
+    fn invalid_state_geometry_mutation_leaves_state_appearances_untouched() {
+        let input = state_button_fixture(1 << 15);
+        let mut document = input.document().unwrap();
+        let (field_id, _) = find_fillable_field(&document, "pick").unwrap();
+        let before = document.get_dictionary(field_id).unwrap().clone();
+        let error = apply_field_mutation(
+            &mut document,
+            &FieldMutation {
+                widgets: vec![WidgetMutation {
+                    rect: Some([10.0, 20.0, 10.0, 40.0]),
+                    rotation: Some(90),
+                    ..WidgetMutation::new(0)
+                }],
+                ..FieldMutation::new("pick")
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("positive width"), "{error}");
+        let after = document.get_dictionary(field_id).unwrap();
+        assert_eq!(
+            before.get(b"Rect").unwrap().as_array().unwrap()[2]
+                .as_float()
+                .unwrap(),
+            after.get(b"Rect").unwrap().as_array().unwrap()[2]
+                .as_float()
+                .unwrap()
+        );
+        let ap = after.get(b"AP").unwrap().as_dict().unwrap();
+        assert_eq!(
+            before
+                .get(b"AP")
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get(b"N")
+                .unwrap()
+                .as_reference()
+                .unwrap(),
+            ap.get(b"N").unwrap().as_reference().unwrap()
+        );
+        let error = write_with_form_state(
+            &input,
+            &[],
+            &[FieldMutation {
+                widgets: vec![WidgetMutation {
+                    rotation: Some(45),
+                    ..WidgetMutation::new(0)
+                }],
+                ..FieldMutation::new("pick")
+            }],
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("multiple of 90"), "{error}");
+    }
+
+    #[test]
+    fn icon_artwork_accepts_cmyk_jpeg_and_16_bit_interlaced_png() {
+        let cmyk = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../vendor/jpeg-decoder/tests/fixtures/scaled_cmyk.jpg"
+        ));
+        let input = form_fixture();
+        let mut document = input.document().unwrap();
+        apply_field_mutation(
+            &mut document,
+            &FieldMutation {
+                icon_artworks: vec![IconArtwork::new(0, cmyk.to_vec())],
+                ..FieldMutation::new("button")
+            },
+        )
+        .unwrap();
+        let (button_id, _) = find_fillable_field(&document, "button").unwrap();
+        let dict = document.get_dictionary(button_id).unwrap();
+        let mk = resolve(&document, dict.get(b"MK").unwrap())
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        let icon_ref = mk.get(b"I").unwrap().as_reference().unwrap();
+        let icon_form = document.get_object(icon_ref).unwrap().as_stream().unwrap();
+        let resources = icon_form.dict.get(b"Resources").unwrap().as_dict().unwrap();
+        let image_ref = resources
+            .get(b"XObject")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"Im0")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let image = document.get_object(image_ref).unwrap().as_stream().unwrap();
+        assert_eq!(image.dict.get(b"Width").unwrap().as_i64().unwrap(), 61);
+        assert_eq!(image.dict.get(b"Height").unwrap().as_i64().unwrap(), 47);
+        assert_eq!(
+            image.dict.get(b"ColorSpace").unwrap().as_name().unwrap(),
+            b"DeviceRGB"
+        );
+        assert_eq!(
+            image.dict.get(b"Filter").unwrap().as_name().unwrap(),
+            b"FlateDecode"
+        );
+        assert!(!image.dict.has(b"SMask"));
+        use std::io::Read;
+        let mut plain = Vec::new();
+        flate2::read::ZlibDecoder::new(image.content.as_slice())
+            .read_to_end(&mut plain)
+            .unwrap();
+        assert_eq!(plain.len(), 61 * 47 * 3);
+        assert_eq!(&plain[..3], &[128, 216, 127]);
+
+        let input = form_fixture();
+        let mut document = input.document().unwrap();
+        let pixels = [
+            0x11, 0x00, 0x22, 0x00, 0x33, 0x00, 0x80, 0x00, 0x44, 0x00, 0x55, 0x00, 0x66, 0x00,
+            0xFF, 0x00, 0x77, 0x00, 0x88, 0x00, 0x99, 0x00, 0x40, 0x00, 0xAA, 0x00, 0xBB, 0x00,
+            0xCC, 0x00, 0xFF, 0x00,
+        ];
+        let png = encode_png_pixels(2, 2, 16, 6, 1, &pixels);
+        apply_field_mutation(
+            &mut document,
+            &FieldMutation {
+                icon_artworks: vec![IconArtwork::new(0, png).with_format("png")],
+                ..FieldMutation::new("button")
+            },
+        )
+        .unwrap();
+        let (button_id, _) = find_fillable_field(&document, "button").unwrap();
+        let dict = document.get_dictionary(button_id).unwrap();
+        let mk = resolve(&document, dict.get(b"MK").unwrap())
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        let icon_ref = mk.get(b"I").unwrap().as_reference().unwrap();
+        let icon_form = document.get_object(icon_ref).unwrap().as_stream().unwrap();
+        let resources = icon_form.dict.get(b"Resources").unwrap().as_dict().unwrap();
+        let image_ref = resources
+            .get(b"XObject")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"Im0")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let image = document.get_object(image_ref).unwrap().as_stream().unwrap();
+        assert_eq!(image.dict.get(b"Width").unwrap().as_i64().unwrap(), 2);
+        assert_eq!(image.dict.get(b"Height").unwrap().as_i64().unwrap(), 2);
+        assert_eq!(
+            image.dict.get(b"ColorSpace").unwrap().as_name().unwrap(),
+            b"DeviceRGB"
+        );
+        let mut plain = Vec::new();
+        flate2::read::ZlibDecoder::new(image.content.as_slice())
+            .read_to_end(&mut plain)
+            .unwrap();
+        assert_eq!(
+            plain,
+            vec![0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC]
+        );
+        let smask_ref = image.dict.get(b"SMask").unwrap().as_reference().unwrap();
+        let smask = document.get_object(smask_ref).unwrap().as_stream().unwrap();
+        let mut mask = Vec::new();
+        flate2::read::ZlibDecoder::new(smask.content.as_slice())
+            .read_to_end(&mut mask)
+            .unwrap();
+        assert_eq!(mask, vec![0x80, 0xFF, 0x40, 0xFF]);
     }
 }
