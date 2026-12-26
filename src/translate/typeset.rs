@@ -725,3 +725,92 @@ pub fn typeset_paragraph(
         overflow: true,
     }
 }
+
+/// Bounding box, in page points, of the text a [`TypesetOutput`] actually
+/// paints.  Used to backfill the association table's `out_region` with the
+/// real translated box instead of the source paragraph rectangle.  Replays
+/// the same text-matrix rules the writer uses (horizontal scale, synthetic
+/// shear and rotation); glyph-replay runs use their absolute glyph boxes.
+pub(crate) fn output_lines_bbox(
+    lines: &[TypesetLine],
+    font: &FontRef<'_>,
+) -> Option<torcular_layout::Rect> {
+    if lines.is_empty() {
+        return None;
+    }
+    let mut widths = WidthCache::new(font);
+    let mut left = f64::INFINITY;
+    let mut bottom = f64::INFINITY;
+    let mut right = f64::NEG_INFINITY;
+    let mut top = f64::NEG_INFINITY;
+    for line in lines {
+        if line.text.trim().is_empty() {
+            continue;
+        }
+        let size = line.size.max(0.05);
+        if !line.font.is_empty() && !line.glyphs.is_empty() {
+            let baseline = line
+                .glyphs
+                .first()
+                .filter(|glyph| glyph.y_pt > 0.0)
+                .map(|glyph| glyph.y_pt)
+                .unwrap_or(line.y);
+            for glyph in &line.glyphs {
+                let x = glyph.x_pt + line.glyph_shift;
+                left = left.min(x);
+                right = right.max(x + glyph.advance_pt.max(0.0));
+            }
+            bottom = bottom.min(baseline - size * 0.25);
+            top = top.max(baseline + size * 0.85);
+            continue;
+        }
+        let effective_width = if !line.font.is_empty() && line.advance_pt > 0.5 {
+            line.advance_pt * line.hscale.max(0.0)
+        } else if line.font.is_empty()
+            || line
+                .text
+                .chars()
+                .all(|ch| ch == ' ' || font.charmap().map(ch).is_some())
+        {
+            line.text
+                .chars()
+                .map(|ch| widths.width(ch, size))
+                .sum::<f64>()
+                * line.hscale.max(0.0)
+        } else {
+            line.text.chars().count() as f64 * size * 0.5 * line.hscale.max(0.0)
+        }
+        .max(0.5);
+        let descent = size * 0.25;
+        let ascent = size * 0.85;
+        let shear = if line.italic {
+            f64::from(line.italic_shear)
+        } else {
+            0.0
+        };
+        let (a, b, c, d) = text_matrix_part(1.0, shear, line.rotation_deg);
+        for (tx, ty) in [
+            (0.0, -descent),
+            (effective_width, -descent),
+            (0.0, ascent),
+            (effective_width, ascent),
+        ] {
+            let px = line.x + a * tx + c * ty;
+            let py = line.y + b * tx + d * ty;
+            left = left.min(px);
+            right = right.max(px);
+            bottom = bottom.min(py);
+            top = top.max(py);
+        }
+    }
+    if !left.is_finite() || right <= left || top <= bottom {
+        return None;
+    }
+    let to_micro = |value: f64| (value * 1_000_000.0).round() as i64;
+    Some(torcular_layout::Rect::new(
+        to_micro(left),
+        to_micro(bottom),
+        to_micro(right),
+        to_micro(top),
+    ))
+}

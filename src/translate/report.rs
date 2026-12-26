@@ -278,6 +278,7 @@ pub fn translate_dual_staged(
         font_data,
         None,
         None,
+        None,
         options,
         1,
         TranslateMock::Zh,
@@ -375,6 +376,7 @@ pub fn translate_dual_with_bold(
         font_data,
         bold_font_data,
         None,
+        None,
         options,
         seed,
         mock,
@@ -402,6 +404,63 @@ pub fn translate_dual_with_grid(
         font_data,
         bold_font_data,
         Some(grids),
+        None,
+        options,
+        seed,
+        mock,
+        TranslateStage::Write,
+        None,
+    )
+}
+
+/// Run the staged chain with an optional external layout analysis.  This is
+/// the OCR/layout-detector seam: the analysis can add OCR lines to textless
+/// pages, override paragraph labels and supply reading order/table cells.
+pub fn translate_dual_staged_with_analysis(
+    input: &PdfFile,
+    font_data: &[u8],
+    options: &TypesetOptions,
+    stage: TranslateStage,
+    pairs: Option<&[torcular_layout::ParagraphPair]>,
+    analysis: Option<&torcular_layout::doc_ir::LayoutAnalysis>,
+) -> Result<(Vec<u8>, DualTranslateReport), WriteError> {
+    translate_dual_core(
+        input,
+        font_data,
+        None,
+        None,
+        analysis,
+        options,
+        1,
+        TranslateMock::Zh,
+        stage,
+        pairs,
+    )
+}
+
+/// `translate_dual` with explicit table grids AND/OR an external layout
+/// analysis (PP-Structure/PP-OCR, SLANet, ...).
+///
+/// The analysis is applied before grids and units are derived: its labels
+/// override the paragraph classes, its reading order re-sorts the page, and
+/// its tables join the grid priority list (explicit grids, then analyzed
+/// tables, then vector rules).
+pub fn translate_dual_with_layout(
+    input: &PdfFile,
+    font_data: &[u8],
+    bold_font_data: Option<&[u8]>,
+    grids: Option<&[Vec<torcular_layout::TableGrid>]>,
+    analysis: Option<&torcular_layout::doc_ir::LayoutAnalysis>,
+    options: &TypesetOptions,
+    seed: u64,
+    mock: TranslateMock,
+) -> Result<(Vec<u8>, DualTranslateReport), WriteError> {
+    translate_dual_core(
+        input,
+        font_data,
+        bold_font_data,
+        grids,
+        analysis,
         options,
         seed,
         mock,

@@ -1770,3 +1770,286 @@ BT /F1 11 Tf 72 680 Td (It ends with a period.) Tj ET";
         assert_eq!(values[0]["merged"], true);
         assert_eq!(values[1]["merged"], true);
     }
+    fn ocr_fixture() -> (PdfFile, &'static [u8]) {
+        let font_data =
+            include_bytes!("../../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let mut document = Document::new();
+        let content = b"0 0 1 rg 40 560 480 120 re f";
+        let content_id = document.add_object(Stream::new(Dictionary::new(), content.to_vec()));
+        let page_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Page".into()),
+            "MediaBox" => Object::Array(vec![Object::Integer(0), Object::Integer(0), Object::Integer(612), Object::Integer(792)]),
+            "Contents" => Object::Reference(content_id),
+        }));
+        let kids_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Pages".into()),
+            "Kids" => Object::Array(vec![Object::Reference(page_id)]),
+            "Count" => Object::Integer(1),
+        }));
+        let catalog_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Catalog".into()),
+            "Pages" => Object::Reference(kids_id),
+        }));
+        document.trailer.set("Root", catalog_id);
+        if let Ok(dict) = document.get_dictionary_mut(page_id) {
+            dict.set("Parent", Object::Reference(kids_id));
+        }
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("save");
+        (PdfFile::from_bytes(bytes), font_data)
+    }
+
+    fn ocr_analysis_json() -> &'static str {
+        r#"{
+            "producer": "ppocr",
+            "pages": [{
+                "page": 1,
+                "regions": [
+                    {"label": "text", "bbox": [72, 620, 480, 660], "order": 1,
+                     "lines": [{"bbox": [72, 628, 480, 648], "text": "Top block"}]},
+                    {"label": "caption", "bbox": [72, 500, 480, 540], "order": 0,
+                     "lines": [{"bbox": [72, 508, 480, 528], "text": "Bottom block"}]}
+                ]
+            }]
+        }"#
+    }
+
+    #[test]
+    fn layout_analysis_ocr_json_translates_a_textless_image_page() {
+        use torcular_layout::doc_ir::LayoutAnalysis;
+
+        let (input, font_data) = ocr_fixture();
+        let analysis: LayoutAnalysis =
+            serde_json::from_str(ocr_analysis_json()).expect("synthetic layout json");
+        let options = TypesetOptions::default();
+        let (output, report) = translate_dual_with_layout(
+            &input,
+            font_data,
+            None,
+            None,
+            Some(&analysis),
+            &options,
+            7,
+            TranslateMock::Shift,
+        )
+        .expect("analysis dual");
+        assert_eq!(report.total_paragraphs, 2, "OCR words became units");
+        assert!(report.translated >= 1, "OCR lines must be translated");
+        assert!(
+            report
+                .warnings
+                .iter()
+                .all(|warning| !warning.starts_with("scanned document")),
+            "OCR-filled page is no longer textless: {:?}",
+            report.warnings
+        );
+        assert!(
+            verify_dual(&output, &report).expect("verify runs").passed,
+            "OCR-updated output must verify"
+        );
+        let out_document = Document::load_mem(&output).expect("parse");
+        let clone_id = out_document.page_iter().nth(1).expect("clone page");
+        let mut interpreter = torcular_content::Interpreter::for_page(
+            &out_document,
+            clone_id,
+            1,
+            Default::default(),
+        );
+        interpreter.run_page(&out_document, clone_id).expect("run");
+        let clone_text = interpreter
+            .finish()
+            .blocks
+            .iter()
+            .flat_map(|block| block.lines.iter().map(|line| line.text.clone()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            clone_text.contains("Upq cmpdl") || (clone_text.contains("Upq") && clone_text.contains("cmpdl")),
+            "shifted OCR text must extract: {clone_text:?}"
+        );
+        // The association table records the OCR paragraphs with their real
+        // translated boxes rather than the raw OCR region rectangle.
+        let association = read_association_file(&output).expect("association json");
+        let records = association["associations"].as_array().expect("records");
+        assert_eq!(records.len(), 2);
+        assert!(records.iter().all(|record| record["status"] == "translated"));
+    }
+
+    #[test]
+    fn staged_ocr_inventory_follows_analysis_reading_order() {
+        use torcular_layout::doc_ir::LayoutAnalysis;
+
+        let (input, _font_data) = ocr_fixture();
+        let analysis: LayoutAnalysis =
+            serde_json::from_str(ocr_analysis_json()).expect("synthetic layout json");
+        let options = TypesetOptions::default();
+        let (_, report) = translate_dual_staged_with_analysis(
+            &input,
+            &[],
+            &options,
+            TranslateStage::Pages,
+            None,
+            Some(&analysis),
+        )
+        .expect("staged ocr");
+        let units = report.units.expect("units");
+        assert_eq!(units.len(), 1);
+        let sources: Vec<&str> = units[0]
+            .units
+            .iter()
+            .map(|unit| unit.source.as_str())
+            .collect();
+        assert_eq!(
+            sources,
+            vec!["Bottom block", "Top block"],
+            "reading order comes from the analysis"
+        );
+        assert_eq!(units[0].units[0].class, "caption");
+        assert_eq!(units[0].units[1].class, "body");
+    }
+
+    #[test]
+    fn layout_analysis_tables_split_cells_like_an_explicit_grid() {
+        use torcular_layout::doc_ir::LayoutAnalysis;
+
+        let font_data =
+            include_bytes!("../../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let mut document = Document::new();
+        let font_ref = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Font".into()),
+            "Subtype" => Object::Name("Type1".into()),
+            "BaseFont" => Object::Name("Helvetica".into()),
+            "Encoding" => Object::Name("WinAnsiEncoding".into()),
+        }));
+        let content = b"BT /F1 12 Tf 72 500 Td (Model A) Tj ET\n\
+                        BT /F1 12 Tf 320 500 Td (Score) Tj ET\n\
+                        BT /F1 12 Tf 72 480 Td (Ours) Tj ET\n\
+                        BT /F1 12 Tf 320 480 Td (Ninety five) Tj ET";
+        let content_id = document.add_object(Stream::new(Dictionary::new(), content.to_vec()));
+        let page_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Page".into()),
+            "MediaBox" => Object::Array(vec![Object::Integer(0), Object::Integer(0), Object::Integer(612), Object::Integer(792)]),
+            "Resources" => Object::Dictionary(dictionary! { "Font" => Object::Dictionary(dictionary! { "F1" => Object::Reference(font_ref) }) }),
+            "Contents" => Object::Reference(content_id),
+        }));
+        let kids_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Pages".into()),
+            "Kids" => Object::Array(vec![Object::Reference(page_id)]),
+            "Count" => Object::Integer(1),
+        }));
+        let catalog_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Catalog".into()),
+            "Pages" => Object::Reference(kids_id),
+        }));
+        document.trailer.set("Root", catalog_id);
+        if let Ok(dict) = document.get_dictionary_mut(page_id) {
+            dict.set("Parent", Object::Reference(kids_id));
+        }
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("save");
+        let input = PdfFile::from_bytes(bytes);
+
+        let analysis_json = r#"{
+            "producer": "test-detector",
+            "pages": [{
+                "page": 1,
+                "regions": [],
+                "tables": [{
+                    "bbox": [60, 460, 460, 520],
+                    "cells": [
+                        {"bbox": [60, 460, 300, 520], "row": 0, "column": 0},
+                        {"bbox": [300, 490, 460, 520], "row": 0, "column": 1},
+                        {"bbox": [300, 460, 460, 490], "row": 1, "column": 1}
+                    ]
+                }]
+            }]
+        }"#;
+        let analysis: LayoutAnalysis = serde_json::from_str(analysis_json).expect("analysis");
+        let options = TypesetOptions::default();
+        let (_, plain_report) =
+            translate_dual(&input, font_data, &options, 7, TranslateMock::Shift).expect("dual");
+        let (output, report) = translate_dual_with_layout(
+            &input,
+            font_data,
+            None,
+            None,
+            Some(&analysis),
+            &options,
+            7,
+            TranslateMock::Shift,
+        )
+        .expect("analysis dual");
+        assert_eq!(
+            report.checks.len() - plain_report.checks.len(),
+            1,
+            "analyzed tables split cells exactly like an explicit grid"
+        );
+        let verification = verify_dual(&output, &report).expect("verify runs");
+        assert!(verification.passed, "cell output must verify: {verification:?}");
+    }
+
+    #[test]
+    fn association_out_region_tracks_the_real_placed_translation_box() {
+        let font_data =
+            include_bytes!("../../tests/assets/fonts/LiberationSans-Regular.ttf");
+        let mut document = Document::new();
+        let font_ref = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Font".into()),
+            "Subtype" => Object::Name("Type1".into()),
+            "BaseFont" => Object::Name("Helvetica".into()),
+            "Encoding" => Object::Name("WinAnsiEncoding".into()),
+        }));
+        let content = b"BT /F1 12 Tf 72 400 Td (Hello World, this is a long paragraph that should wrap onto several translated lines in native layout.) Tj ET";
+        let content_id = document.add_object(Stream::new(Dictionary::new(), content.to_vec()));
+        let page_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Page".into()),
+            "MediaBox" => Object::Array(vec![Object::Integer(0), Object::Integer(0), Object::Integer(612), Object::Integer(792)]),
+            "Resources" => Object::Dictionary(dictionary! { "Font" => Object::Dictionary(dictionary! { "F1" => Object::Reference(font_ref) }) }),
+            "Contents" => Object::Reference(content_id),
+        }));
+        let kids_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Pages".into()),
+            "Kids" => Object::Array(vec![Object::Reference(page_id)]),
+            "Count" => Object::Integer(1),
+        }));
+        let catalog_id = document.add_object(Object::Dictionary(dictionary! {
+            "Type" => Object::Name("Catalog".into()),
+            "Pages" => Object::Reference(kids_id),
+        }));
+        document.trailer.set("Root", catalog_id);
+        if let Ok(dict) = document.get_dictionary_mut(page_id) {
+            dict.set("Parent", Object::Reference(kids_id));
+        }
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("save");
+        let input = PdfFile::from_bytes(bytes);
+
+        let options = TypesetOptions {
+            layout: LayoutStrategy::Native,
+            ..Default::default()
+        };
+        let (dual, report) =
+            translate_dual(&input, font_data, &options, 7, TranslateMock::Perturb)
+                .expect("dual");
+        let association = read_association_file(&dual).expect("association json");
+        let records = association["associations"].as_array().expect("records");
+        assert_eq!(records.len(), 1);
+        let src = records[0]["src_region"].as_array().expect("src region");
+        let out = records[0]["out_region"].as_array().expect("out region");
+        let values = |region: &[serde_json::Value]| -> [f64; 4] {
+            std::array::from_fn(|index| region[index].as_f64().expect("number"))
+        };
+        let src = values(src);
+        let out = values(out);
+        // The real translated box is on the output page and is not simply the
+        // raw source paragraph rectangle: the native reflow can extend lower.
+        assert_eq!(records[0]["out_page"], 2);
+        assert!(out[0] >= 0.0 && out[2] <= 612.0, "{out:?}");
+        assert!(out[1] >= 0.0 && out[3] <= 792.0, "{out:?}");
+        assert!(out[2] > out[0] && out[3] > out[1], "{out:?}");
+        assert!(
+            (out[1] - src[1]).abs() > 0.5,
+            "native reflow box should follow placed lines, src={src:?} out={out:?}"
+        );
+        assert_eq!(report.total_paragraphs, 1);
+    }

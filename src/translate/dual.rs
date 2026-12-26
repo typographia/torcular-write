@@ -7,6 +7,7 @@ pub(crate) fn translate_dual_core(
     font_data: &[u8],
     bold_font_data: Option<&[u8]>,
     grids: Option<&[Vec<torcular_layout::TableGrid>]>,
+    analysis: Option<&torcular_layout::doc_ir::LayoutAnalysis>,
     options: &TypesetOptions,
     seed: u64,
     mock: TranslateMock,
@@ -52,14 +53,30 @@ pub(crate) fn translate_dual_core(
             .and_then(|grids| grids.get((page.index as usize).saturating_sub(1)))
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let (paragraphs, _styles, source_lines) = build_paragraphs_full(&layout, height_pt);
+        let (mut paragraphs, _styles, mut source_lines) = build_paragraphs_full(&layout, height_pt);
+        // External layout analysis (PP-Structure/PP-OCR, SLANet, ...) is
+        // applied before grids/units are derived: detector labels override
+        // the engine's class guesses, OCR lines fill textless paragraphs,
+        // and a complete reading order re-sorts the page.  OCR inference
+        // itself stays outside the engine; this consumes the neutral
+        // LayoutAnalysis JSON contract.
+        let page_analysis = analysis.and_then(|analysis| analysis.page(page.index));
+        if let Some(analyzed) = page_analysis {
+            analyzed.apply(page.index, &mut paragraphs, &mut source_lines);
+        }
         // Table structure is DETERMINISTIC in a born-digital PDF: the page
         // draws the grid as vector rules, so a ruled table's cells are
-        // recoverable without a structure model.  An explicit grid (the
-        // SLANet path) wins when supplied; otherwise derive one per
-        // table-shaped paragraph from the rules that cross its region.
+        // recoverable without a structure model.  Priority: an explicit grid
+        // (SLANet path), then analyzed tables (external analysis or the
+        // heuristic rule table), then derive one per table-shaped paragraph
+        // from the rules that cross its region.
         let rules = page_rules(&display_list);
         let mut combined_grids: Vec<TableGrid> = page_grids.to_vec();
+        if combined_grids.is_empty() {
+            if let Some(analyzed) = page_analysis {
+                combined_grids = analyzed.table_grids();
+            }
+        }
         if combined_grids.is_empty() && !rules.is_empty() {
             for (paragraph, lines) in paragraphs.iter().zip(&source_lines) {
                 if lines.len() < 2 {
@@ -1720,6 +1737,24 @@ pub(crate) fn translate_dual_core(
     // pair inserted before it.
     let mut associations: Vec<AssociationRecord> = Vec::new();
     {
+        // Real translated boxes: the union of the placed output lines per
+        // paragraph on the clone page, clamped to the page box.  Paragraphs
+        // with no placed lines (vertical/unsupported) fall back to the
+        // clamped source region the writer used.
+        let placed_boxes: Vec<Vec<torcular_layout::Rect>> = typeset
+            .iter()
+            .map(|page_out| {
+                page_out
+                    .iter()
+                    .map(|(output, region, ..)| {
+                        output
+                            .as_ref()
+                            .and_then(|output| output_lines_bbox(&output.lines, &font))
+                            .unwrap_or(*region)
+                    })
+                    .collect()
+            })
+            .collect();
         // Count jobs per page, then assign.
         let mut jobs_per_page: std::collections::BTreeMap<u32, usize> = Default::default();
         for job in &padding_jobs {
@@ -1730,6 +1765,7 @@ pub(crate) fn translate_dual_core(
         for (index, page) in ir.pages.iter().enumerate() {
             let clone_page_number = (2 * (index + 1) + 2 * accumulated) as u32;
             let pt = 1_000_000.0;
+            let page_box_pt = page_meta[index].1;
             for (paragraph_position, paragraph) in page.paragraphs.iter().enumerate() {
                 let verbatim = verbatim_flags
                     .get(index)
@@ -1759,6 +1795,24 @@ pub(crate) fn translate_dual_core(
                         "untranslated"
                     }
                 };
+                let placed = placed_boxes
+                    .get(index)
+                    .and_then(|boxes| boxes.get(paragraph_position))
+                    .copied()
+                    .unwrap_or(paragraph.region);
+                let placed_pt = [
+                    placed.left as f64 / pt,
+                    placed.bottom as f64 / pt,
+                    placed.right as f64 / pt,
+                    placed.top as f64 / pt,
+                ];
+                let clamp = |value: f64, low: f64, high: f64| value.clamp(low, high);
+                let out_region = [
+                    clamp(placed_pt[0], page_box_pt[0], page_box_pt[2]),
+                    clamp(placed_pt[1], page_box_pt[1], page_box_pt[3]),
+                    clamp(placed_pt[2], page_box_pt[0], page_box_pt[2]),
+                    clamp(placed_pt[3], page_box_pt[1], page_box_pt[3]),
+                ];
                 associations.push(AssociationRecord {
                     paragraph: paragraph.id,
                     src_page: page.index,
@@ -1769,12 +1823,7 @@ pub(crate) fn translate_dual_core(
                         paragraph.region.top as f64 / pt,
                     ],
                     out_page: clone_page_number,
-                    out_region: [
-                        paragraph.region.left as f64 / pt,
-                        paragraph.region.bottom as f64 / pt,
-                        paragraph.region.right as f64 / pt,
-                        paragraph.region.top as f64 / pt,
-                    ],
+                    out_region,
                     status: status.to_string(),
                     class: format!("{:?}", paragraph.class).to_lowercase(),
                     scale: paragraph.fit.map(|fit| fit.scale).unwrap_or(0.0),
