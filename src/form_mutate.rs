@@ -920,19 +920,21 @@ pub fn apply_field_mutation(
                 .set("F", Object::Integer(i64::from(annotation_flags)));
         }
     }
+    let mut widget_border_changed = vec![false; widget_ids.len()];
     let border_changed = mutation.line_width.is_some() || mutation.border_style.is_some();
     if border_changed {
         let canonical_style = mutation
             .border_style
             .as_deref()
             .and_then(normalize_border_style);
-        for widget_id in &widget_ids {
+        for (index, widget_id) in widget_ids.iter().enumerate() {
             update_widget_border(
                 document,
                 *widget_id,
                 mutation.line_width,
                 canonical_style,
             )?;
+            widget_border_changed[index] = true;
         }
     }
     if let Some(max_len) = mutation.max_len {
@@ -1212,6 +1214,13 @@ pub fn apply_field_mutation(
         let Some(widget_id) = widget_ids.get(widget.index).copied() else {
             continue;
         };
+        if widget.line_width.is_some() || widget.border_style.is_some() {
+            let style = widget.border_style.as_deref().and_then(normalize_border_style);
+            update_widget_border(document, widget_id, widget.line_width, style)?;
+            if let Some(changed) = widget_border_changed.get_mut(widget.index) {
+                *changed = true;
+            }
+        }
         let mut apply_widget = |mk: &mut Dictionary| {
             if let Some(caption) = &widget.caption {
                 let face = widget.caption_face.unwrap_or(0);
@@ -1298,6 +1307,7 @@ pub fn apply_field_mutation(
 
     let any_geometry_changed = widget_geometry_changed.iter().any(|changed| *changed);
     let any_rotation_changed = widget_rotation_changed.iter().any(|changed| *changed);
+    let any_border_changed = widget_border_changed.iter().any(|changed| *changed);
     let effective_icon = |index: usize, face: u8| -> Option<&EmbeddedIcon> {
         match widget_embedded_icons.get(&(index, face)) {
             Some(value) => value.as_ref(),
@@ -1309,11 +1319,14 @@ pub fn apply_field_mutation(
 
     if is_button
         && effective_flags & (1 << 16) == 0
-        && (any_geometry_changed || any_rotation_changed || border_changed)
+        && (any_geometry_changed || any_rotation_changed || any_border_changed)
     {
         let is_radio = effective_flags & (1 << 15) != 0;
         for (index, widget_id) in widget_ids.iter().enumerate() {
-            if widget_geometry_changed[index] || widget_rotation_changed[index] || border_changed {
+            if widget_geometry_changed[index]
+                || widget_rotation_changed[index]
+                || widget_border_changed[index]
+            {
                 regenerate_button_state_appearances(
                     document,
                     *widget_id,
@@ -1330,12 +1343,17 @@ pub fn apply_field_mutation(
             || any_mk_changed
             || any_geometry_changed
             || any_rotation_changed
-            || border_changed)
+            || any_border_changed)
     {
         for (index, widget_id) in widget_ids.iter().enumerate() {
             let geometry = widget_geometry_changed[index];
             let rotation = widget_rotation_changed[index];
-            if !(caption_changed || any_mk_changed || geometry || rotation || border_changed) {
+            if !(caption_changed
+                || any_mk_changed
+                || geometry
+                || rotation
+                || widget_border_changed[index])
+            {
                 continue;
             }
             let artwork = effective_icon(index, 0);
@@ -1368,7 +1386,7 @@ pub fn apply_field_mutation(
             || da_changed
             || any_geometry_changed
             || any_rotation_changed
-            || border_changed)
+            || any_border_changed)
     {
         let value = text_display
             .unwrap_or_else(|| read_current_field_value(document, field_id).unwrap_or_default());
@@ -1380,7 +1398,7 @@ pub fn apply_field_mutation(
             || da_changed
             || any_geometry_changed
             || any_rotation_changed
-            || border_changed)
+            || any_border_changed)
     {
         let items = read_choice_items(document, field_id);
         let labels: Vec<String> = items.iter().map(|item| item.display.clone()).collect();
@@ -2977,6 +2995,31 @@ mod tests {
         assert_eq!(bs.get(b"W").unwrap().as_float().unwrap(), 0.75);
         assert_eq!(bs.get(b"S").unwrap().as_name().unwrap(), b"S");
         assert!(bs.get(b"D").is_err());
+    }
+
+    #[test]
+    fn widget_border_mutation_overrides_only_that_widget() {
+        let input = form_fixture();
+        let mut document = input.document().unwrap();
+        let widget = torcular_js::WidgetMutation {
+            index: 0,
+            line_width: Some(3.0),
+            border_style: Some("beveled".to_string()),
+            ..torcular_js::WidgetMutation::new(0)
+        };
+        let mutation = FieldMutation {
+            widgets: vec![widget],
+            ..FieldMutation::new("rich")
+        };
+        apply_field_mutation(&mut document, &mutation).unwrap();
+        let dict = field_dict(&document, "rich");
+        let bs = dict.get(b"BS").unwrap().as_dict().unwrap();
+        assert_eq!(bs.get(b"W").unwrap().as_float().unwrap(), 3.0);
+        assert_eq!(bs.get(b"S").unwrap().as_name().unwrap(), b"B");
+        let fields = document_form_fields(&document);
+        let rich = fields.iter().find(|field| field.name == "rich").unwrap();
+        assert_eq!(rich.widgets[0].border_width, Some(3.0));
+        assert_eq!(rich.widgets[0].border_style.as_deref(), Some("beveled"));
     }
 
     #[test]
