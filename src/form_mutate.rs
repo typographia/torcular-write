@@ -12,7 +12,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 
 use torcular_content::forms::rich_text_plain;
-use torcular_js::{ChoiceItem, FieldMutation, IconArtwork, OcgStateMutation};
+use torcular_js::{ChoiceItem, FieldMutation, IconArtwork, OcgStateMutation, PageBoxEdit};
 use torcular_syntax::lopdf::{dictionary, Dictionary, Object, ObjectId, Stream, StringFormat};
 use torcular_syntax::{Document, PdfFile};
 
@@ -1453,6 +1453,7 @@ pub fn write_with_document_state(
         mutations,
         ocg_states,
         &crate::metadata::InfoEdits::default(),
+        &[],
         flatten,
         incremental,
     )
@@ -1467,6 +1468,7 @@ pub fn write_with_document_state_and_info(
     mutations: &[FieldMutation],
     ocg_states: &[OcgStateMutation],
     info_edits: &crate::metadata::InfoEdits,
+    page_box_edits: &[PageBoxEdit],
     flatten: bool,
     incremental: bool,
 ) -> Result<Vec<u8>, WriteError> {
@@ -1501,7 +1503,48 @@ pub fn write_with_document_state_and_info(
         crate::metadata::sync_xmp_from_info(&mut document)
             .map_err(|error| WriteError::Edit(error.to_string()))?;
     }
+    apply_page_box_edits(&mut document, page_box_edits).map_err(WriteError::Edit)?;
     EditTransaction::save_document(document, input, original).map_err(WriteError::from)
+}
+
+fn apply_page_box_edits(document: &mut Document, edits: &[PageBoxEdit]) -> Result<(), String> {
+    if edits.is_empty() {
+        return Ok(());
+    }
+    let pages = document.get_pages();
+    for edit in edits {
+        let key = match edit.box_name.as_str() {
+            "Media" | "MediaBox" => "MediaBox",
+            "Crop" | "CropBox" => "CropBox",
+            "Trim" | "TrimBox" => "TrimBox",
+            "Bleed" | "BleedBox" => "BleedBox",
+            "Art" | "ArtBox" => "ArtBox",
+            other => return Err(format!("unknown page box {other:?}")),
+        };
+        let [left, bottom, right, top] = edit.rect;
+        if !left.is_finite()
+            || !bottom.is_finite()
+            || !right.is_finite()
+            || !top.is_finite()
+            || right <= left
+            || top <= bottom
+        {
+            return Err(format!("invalid page box rectangle {:?}", edit.rect));
+        }
+        let rect = Object::Array(vec![
+            Object::Real(left as f32),
+            Object::Real(bottom as f32),
+            Object::Real(right as f32),
+            Object::Real(top as f32),
+        ]);
+        for page_number in edit.start.saturating_add(1)..=edit.end.saturating_add(1) {
+            let Some((_, page_id)) = pages.iter().find(|(number, _)| **number == page_number) else {
+                continue;
+            };
+            dictionary_mut(document, *page_id)?.set(key.as_bytes().to_vec(), rect.clone());
+        }
+    }
+    Ok(())
 }
 
 fn dictionary_mut(document: &mut Document, id: ObjectId) -> Result<&mut Dictionary, String> {
@@ -3065,6 +3108,7 @@ mod tests {
             &[],
             &[],
             &info,
+            &[],
             false,
             false,
         )
@@ -3073,6 +3117,35 @@ mod tests {
         let metadata = torcular_content::document_metadata(&reloaded);
         assert_eq!(metadata.title.as_deref(), Some("JS Title"));
         assert_eq!(metadata.author.as_deref(), Some("Bob"));
+    }
+
+    #[test]
+    fn page_box_edits_are_saved_with_form_state() {
+        let input = form_fixture();
+        let edits = [PageBoxEdit {
+            box_name: "Crop".to_string(),
+            start: 0,
+            end: 0,
+            rect: [10.0, 20.0, 200.0, 250.0],
+        }];
+        let bytes = write_with_document_state_and_info(
+            &input,
+            &[],
+            &[],
+            &[],
+            &crate::metadata::InfoEdits::default(),
+            &edits,
+            false,
+            false,
+        )
+        .unwrap();
+        let reloaded = PdfFile::from_bytes(bytes).document().unwrap();
+        let info = torcular_content::document_info(&reloaded).unwrap();
+        let crop = info.pages[0].page_box.crop;
+        assert_eq!(crop.left, 10_000_000);
+        assert_eq!(crop.bottom, 20_000_000);
+        assert_eq!(crop.right, 200_000_000);
+        assert_eq!(crop.top, 250_000_000);
     }
 
     #[test]
