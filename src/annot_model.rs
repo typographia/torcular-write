@@ -222,6 +222,8 @@ impl Default for Annotation {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct AnnotEdit {
     pub colour: Option<[f32; 3]>,
+    /// Replacement `/IC` interior/fill colour.
+    pub fill_colour: Option<[f32; 3]>,
     pub opacity: Option<f32>,
     pub border_width: Option<f32>,
     pub border_style: Option<String>,
@@ -505,6 +507,9 @@ pub fn update_annotation(
         .unwrap_or_default();
     if let Some(colour) = edit.colour {
         dict.set("C", colour_object(&colour));
+    }
+    if let Some(colour) = edit.fill_colour {
+        dict.set("IC", colour_object(&colour));
     }
     if let Some(opacity) = edit.opacity {
         dict.set("CA", Object::Real(opacity.clamp(0.0, 1.0)));

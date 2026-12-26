@@ -336,6 +336,7 @@ pub fn apply_annotation_spec(
             );
             let edit = crate::annot_model::AnnotEdit {
                 colour: entry.get("color").map(|value| json_colour(Some(value))),
+                fill_colour: None,
                 opacity: entry
                     .get("opacity")
                     .and_then(|value| value.as_f64())
