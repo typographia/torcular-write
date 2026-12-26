@@ -755,6 +755,103 @@ fn embed_icon_artwork(
     }))
 }
 
+fn normalize_border_style(style: &str) -> Option<&'static str> {
+    match style.trim().to_ascii_lowercase().as_str() {
+        "s" | "solid" => Some("solid"),
+        "d" | "dashed" => Some("dashed"),
+        "b" | "beveled" => Some("beveled"),
+        "i" | "inset" => Some("inset"),
+        "u" | "underline" => Some("underline"),
+        _ => None,
+    }
+}
+
+fn border_style_letter(style: &str) -> &'static [u8] {
+    match style {
+        "dashed" => b"D",
+        "beveled" => b"B",
+        "inset" => b"I",
+        "underline" => b"U",
+        _ => b"S",
+    }
+}
+
+fn update_widget_border(
+    document: &mut Document,
+    widget_id: ObjectId,
+    line_width: Option<f32>,
+    border_style: Option<&'static str>,
+) -> Result<(), String> {
+    let existing = match document
+        .get_dictionary(widget_id)
+        .ok()
+        .and_then(|dict| dict.get(b"BS").ok())
+    {
+        Some(Object::Dictionary(dict)) => Some(dict.clone()),
+        Some(Object::Reference(id)) => document.get_dictionary(*id).ok().cloned(),
+        _ => None,
+    };
+    let mut bs = existing.unwrap_or_default();
+    if let Some(width) = line_width {
+        if width.is_finite() {
+            bs.set("W", Object::Real(width.clamp(0.0, 100.0)));
+        }
+    }
+    if let Some(style) = border_style {
+        bs.set(
+            "S",
+            Object::Name(border_style_letter(style).to_vec().into()),
+        );
+        if style == "dashed" {
+            if bs.get(b"D").is_err() {
+                bs.set(
+                    "D",
+                    Object::Array(vec![Object::Integer(3), Object::Integer(3)]),
+                );
+            }
+        } else {
+            bs.remove(b"D");
+        }
+    }
+    dictionary_mut(document, widget_id)?.set("BS", Object::Dictionary(bs));
+    Ok(())
+}
+
+fn widget_border_width_and_style(
+    document: &Document,
+    widget: &Dictionary,
+) -> (f32, Option<String>) {
+    if let Ok(bs) = widget.get_deref(b"BS", document).and_then(Object::as_dict) {
+        let width = bs
+            .get_deref(b"W", document)
+            .ok()
+            .and_then(|object| object.as_float().ok())
+            .filter(|value| value.is_finite())
+            .map(|value| value.clamp(0.0, 100.0) as f32)
+            .unwrap_or(1.0);
+        let style = bs
+            .get_deref(b"S", document)
+            .ok()
+            .and_then(|object| object.as_name().ok())
+            .map(|name| String::from_utf8_lossy(name).into_owned())
+            .and_then(|style| normalize_border_style(&style).map(str::to_string));
+        return (width, style);
+    }
+    if let Ok(array) = widget
+        .get_deref(b"Border", document)
+        .and_then(Object::as_array)
+    {
+        let width = array
+            .get(2)
+            .and_then(|object| object.as_float().ok())
+            .filter(|value| value.is_finite())
+            .map(|value| value.clamp(0.0, 100.0) as f32)
+            .unwrap_or(1.0);
+        return (width, Some("solid".to_string()));
+    }
+    (1.0, None)
+}
+
 /// Applies one field/widget property mutation to `document`.
 pub fn apply_field_mutation(
     document: &mut Document,
@@ -821,6 +918,21 @@ pub fn apply_field_mutation(
         for widget_id in &widget_ids {
             dictionary_mut(document, *widget_id)?
                 .set("F", Object::Integer(i64::from(annotation_flags)));
+        }
+    }
+    let border_changed = mutation.line_width.is_some() || mutation.border_style.is_some();
+    if border_changed {
+        let canonical_style = mutation
+            .border_style
+            .as_deref()
+            .and_then(normalize_border_style);
+        for widget_id in &widget_ids {
+            update_widget_border(
+                document,
+                *widget_id,
+                mutation.line_width,
+                canonical_style,
+            )?;
         }
     }
     if let Some(max_len) = mutation.max_len {
@@ -1197,11 +1309,11 @@ pub fn apply_field_mutation(
 
     if is_button
         && effective_flags & (1 << 16) == 0
-        && (any_geometry_changed || any_rotation_changed)
+        && (any_geometry_changed || any_rotation_changed || border_changed)
     {
         let is_radio = effective_flags & (1 << 15) != 0;
         for (index, widget_id) in widget_ids.iter().enumerate() {
-            if widget_geometry_changed[index] || widget_rotation_changed[index] {
+            if widget_geometry_changed[index] || widget_rotation_changed[index] || border_changed {
                 regenerate_button_state_appearances(
                     document,
                     *widget_id,
@@ -1214,12 +1326,16 @@ pub fn apply_field_mutation(
 
     if is_button
         && effective_flags & (1 << 16) != 0
-        && (caption_changed || any_mk_changed || any_geometry_changed || any_rotation_changed)
+        && (caption_changed
+            || any_mk_changed
+            || any_geometry_changed
+            || any_rotation_changed
+            || border_changed)
     {
         for (index, widget_id) in widget_ids.iter().enumerate() {
             let geometry = widget_geometry_changed[index];
             let rotation = widget_rotation_changed[index];
-            if !(caption_changed || any_mk_changed || geometry || rotation) {
+            if !(caption_changed || any_mk_changed || geometry || rotation || border_changed) {
                 continue;
             }
             let artwork = effective_icon(index, 0);
@@ -1251,7 +1367,8 @@ pub fn apply_field_mutation(
             || mutation.flags.is_some()
             || da_changed
             || any_geometry_changed
-            || any_rotation_changed)
+            || any_rotation_changed
+            || border_changed)
     {
         let value = text_display
             .unwrap_or_else(|| read_current_field_value(document, field_id).unwrap_or_default());
@@ -1262,7 +1379,8 @@ pub fn apply_field_mutation(
             || mutation.flags.is_some()
             || da_changed
             || any_geometry_changed
-            || any_rotation_changed)
+            || any_rotation_changed
+            || border_changed)
     {
         let items = read_choice_items(document, field_id);
         let labels: Vec<String> = items.iter().map(|item| item.display.clone()).collect();
@@ -2079,25 +2197,34 @@ fn fallback_state_appearance_ops(
     background: &str,
     border: Option<&str>,
     mark: &str,
+    border_width: f32,
+    border_style: Option<&str>,
 ) -> String {
     let width = logical_width.max(0.01);
     let height = logical_height.max(0.01);
     let border_color = border.unwrap_or("0 g");
-    let border_width = 1.0f32;
+    let border_width = border_width.clamp(0.0, 100.0);
+    let dash = if border_style == Some("dashed") {
+        "[3 3] 0 d "
+    } else {
+        ""
+    };
     let mut ops = String::new();
     ops.push_str(&format!("{background} 0 0 {width:.2} {height:.2} re f\n"));
     if is_radio {
         let cx = width / 2.0;
         let cy = height / 2.0;
         let radius = ((width.min(height) / 2.0) - border_width / 2.0).max(0.01);
-        ops.push_str(&format!(
-            "{border_color} {border_width:.2} w {} S\n",
-            circle_path_ops(cx, cy, radius)
-        ));
+        if border_width > 0.0 {
+            ops.push_str(&format!(
+                "{border_color} {border_width:.2} w {dash}{} S\n",
+                circle_path_ops(cx, cy, radius)
+            ));
+        }
         if is_on {
             let dot_radius = (radius * 0.55).max(0.01);
             ops.push_str(&format!(
-                "{mark} {} f\n",
+                "{mark} [] 0 d {} f\n",
                 circle_path_ops(cx, cy, dot_radius)
             ));
         }
@@ -2105,13 +2232,15 @@ fn fallback_state_appearance_ops(
         let inset = (border_width / 2.0).min(width / 2.0).min(height / 2.0);
         let box_width = (width - border_width).max(0.0);
         let box_height = (height - border_width).max(0.0);
-        ops.push_str(&format!(
-            "{border_color} {border_width:.2} w {inset:.2} {inset:.2} {box_width:.2} {box_height:.2} re S\n"
-        ));
+        if border_width > 0.0 {
+            ops.push_str(&format!(
+                "{border_color} {border_width:.2} w {dash}{inset:.2} {inset:.2} {box_width:.2} {box_height:.2} re S\n"
+            ));
+        }
         if is_on {
             let line_width = (width.min(height) * 0.12).clamp(1.0, 4.0);
             ops.push_str(&format!(
-                "{mark} {line_width:.2} w 1 J 1 j {:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l S\n",
+                "{mark} [] 0 d {line_width:.2} w 1 J 1 j {:.2} {:.2} m {:.2} {:.2} l {:.2} {:.2} l S\n",
                 width * 0.20,
                 height * 0.52,
                 width * 0.40,
@@ -2146,6 +2275,8 @@ fn state_appearance_content(
     background: &str,
     border: Option<&str>,
     mark: &str,
+    border_width: f32,
+    border_style: Option<&str>,
 ) -> String {
     let mut old_content = old_stream
         .and_then(|stream| {
@@ -2188,6 +2319,8 @@ fn state_appearance_content(
             background,
             border,
             mark,
+            border_width,
+            border_style,
         ));
     } else {
         if let Some((old_width, old_height)) = old_logical_size {
@@ -2272,6 +2405,7 @@ fn regenerate_button_state_appearances(
     let rotation = widget_rotation_degrees(document, widget_id);
     let (logical_width, logical_height, rotation_cm) =
         rotation_layout(rotation, physical_width, physical_height);
+    let (border_width, border_style) = widget_border_width_and_style(document, &widget);
     let background = read_mk_array(document, widget_id, b"BG")
         .map(|components| mk_color_ops(&components))
         .unwrap_or_else(|| "1 1 1 rg".to_string());
@@ -2299,6 +2433,8 @@ fn regenerate_button_state_appearances(
             &background,
             border.as_deref(),
             &mark,
+            border_width,
+            border_style.as_deref(),
         );
         let mut dict = dictionary! {
             "Type" => Object::Name(b"XObject".to_vec().into()),
@@ -2799,6 +2935,48 @@ mod tests {
         let dict = field_dict(&reloaded, "rich");
         assert!(dict.get(b"TU").is_err());
         assert!(dict.get(b"TM").is_err());
+    }
+
+    #[test]
+    fn line_width_and_border_style_mutation_writes_bs() {
+        let input = form_fixture();
+        let mut document = input.document().unwrap();
+        let mutation = FieldMutation {
+            line_width: Some(2.5),
+            border_style: Some("dashed".to_string()),
+            ..FieldMutation::new("rich")
+        };
+        apply_field_mutation(&mut document, &mutation).unwrap();
+        let dict = field_dict(&document, "rich");
+        let bs = dict.get(b"BS").unwrap().as_dict().unwrap();
+        assert_eq!(bs.get(b"W").unwrap().as_float().unwrap(), 2.5);
+        assert_eq!(bs.get(b"S").unwrap().as_name().unwrap(), b"D");
+        let dash = bs.get(b"D").unwrap().as_array().unwrap();
+        assert_eq!(dash.len(), 2);
+        let fields = document_form_fields(&document);
+        let rich = fields.iter().find(|field| field.name == "rich").unwrap();
+        assert_eq!(rich.border_width, Some(2.5));
+        assert_eq!(rich.border_style.as_deref(), Some("dashed"));
+
+        let bytes = write_with_form_state(&input, &[], &[mutation], false, false).unwrap();
+        let reloaded = PdfFile::from_bytes(bytes).document().unwrap();
+        let fields = document_form_fields(&reloaded);
+        let rich = fields.iter().find(|field| field.name == "rich").unwrap();
+        assert_eq!(rich.border_width, Some(2.5));
+        assert_eq!(rich.border_style.as_deref(), Some("dashed"));
+
+        let mut reloaded = reloaded;
+        let solid = FieldMutation {
+            line_width: Some(0.75),
+            border_style: Some("solid".to_string()),
+            ..FieldMutation::new("rich")
+        };
+        apply_field_mutation(&mut reloaded, &solid).unwrap();
+        let dict = field_dict(&reloaded, "rich");
+        let bs = dict.get(b"BS").unwrap().as_dict().unwrap();
+        assert_eq!(bs.get(b"W").unwrap().as_float().unwrap(), 0.75);
+        assert_eq!(bs.get(b"S").unwrap().as_name().unwrap(), b"S");
+        assert!(bs.get(b"D").is_err());
     }
 
     #[test]

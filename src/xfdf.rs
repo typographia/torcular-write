@@ -208,6 +208,8 @@ mod tests {
             field_type: FieldType::Text,
             user_name: None,
             submit_name: None,
+            border_width: None,
+            border_style: None,
             value: value.map(str::to_string),
             default_value: None,
             rich_text: None,
