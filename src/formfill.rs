@@ -177,9 +177,7 @@ fn fill_choice_field(
                     .collect();
                 let mut matched = !parts.is_empty();
                 for part in parts {
-                    if let Some(index) =
-                        options.iter().position(|(export, _)| export == part)
-                    {
+                    if let Some(index) = options.iter().position(|(export, _)| export == part) {
                         if !indices.contains(&index) {
                             indices.push(index);
                         }
@@ -227,7 +225,13 @@ fn fill_choice_field(
             )
         } else {
             Object::String(
-                exports.first().cloned().unwrap_or_default().as_bytes().to_vec().into(),
+                exports
+                    .first()
+                    .cloned()
+                    .unwrap_or_default()
+                    .as_bytes()
+                    .to_vec()
+                    .into(),
                 StringFormat::Literal,
             )
         };
@@ -1530,7 +1534,11 @@ pub(crate) fn parse_da(da: &str) -> (String, f32, [f32; 3]) {
 
 /// Field flags and /MaxLen, following the field /Parent chain; /MaxLen may
 /// also live on a widget kid.
-pub(crate) fn field_flags(document: &Document, field_id: ObjectId, widgets: &[ObjectId]) -> (u32, usize) {
+pub(crate) fn field_flags(
+    document: &Document,
+    field_id: ObjectId,
+    widgets: &[ObjectId],
+) -> (u32, usize) {
     let mut flags = 0u32;
     let mut max_len = 0usize;
     let mut current = document.get_dictionary(field_id).ok();
@@ -1571,6 +1579,70 @@ pub(crate) fn field_flags(document: &Document, field_id: ObjectId, widgets: &[Ob
     (flags, max_len)
 }
 
+pub(crate) fn normalize_rotation_degrees(degrees: i64) -> Option<i64> {
+    let normalized = degrees.rem_euclid(360);
+    (normalized % 90 == 0).then_some(normalized)
+}
+
+pub(crate) fn widget_rotation_degrees(document: &Document, widget_id: ObjectId) -> i64 {
+    let mut current = Some(widget_id);
+    for _ in 0..32 {
+        let Some(id) = current else {
+            break;
+        };
+        let Ok(dict) = document.get_dictionary(id) else {
+            break;
+        };
+        let mk = match dict.get(b"MK").ok() {
+            Some(Object::Dictionary(mk)) => Some(mk.clone()),
+            Some(Object::Reference(mk_id)) => document.get_dictionary(*mk_id).ok().cloned(),
+            _ => None,
+        };
+        if let Some(mk) = mk {
+            if let Some(value) = mk.get(b"R").ok().and_then(|object| object.as_i64().ok()) {
+                if let Some(normalized) = normalize_rotation_degrees(value) {
+                    return normalized;
+                }
+            }
+        }
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|parent| parent.as_reference().ok());
+    }
+    0
+}
+
+/// Applies `/MK /R` to an appearance body generated inside a physical BBox:
+/// returns the logical content size and the PDF `cm` operator that rotates it
+/// into the physical box.
+pub(crate) fn rotation_layout(
+    rotation: i64,
+    physical_width: f32,
+    physical_height: f32,
+) -> (f32, f32, Option<String>) {
+    match rotation.rem_euclid(360) {
+        90 => (
+            physical_height,
+            physical_width,
+            Some(format!("0 1 -1 0 {physical_width:.2} 0 cm")),
+        ),
+        180 => (
+            physical_width,
+            physical_height,
+            Some(format!(
+                "-1 0 0 -1 {physical_width:.2} {physical_height:.2} cm"
+            )),
+        ),
+        270 => (
+            physical_height,
+            physical_width,
+            Some(format!("0 -1 1 0 0 {physical_height:.2} cm")),
+        ),
+        _ => (physical_width, physical_height, None),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn generate_widget_appearance(
     document: &mut Document,
@@ -1597,11 +1669,13 @@ fn generate_widget_appearance(
         let da_font_ref = da_font_resource(document, field_id, widget_id, &font_name);
         (rect, da_font_ref)
     };
-    let width = rect[2] - rect[0];
-    let height = rect[3] - rect[1];
-    if width <= 0.0 || height <= 0.0 {
+    let physical_width = rect[2] - rect[0];
+    let physical_height = rect[3] - rect[1];
+    if physical_width <= 0.0 || physical_height <= 0.0 {
         return Ok(false); // Invisible widget: nothing to generate.
     }
+    let rotation = widget_rotation_degrees(document, widget_id);
+    let (width, height, rotation_cm) = rotation_layout(rotation, physical_width, physical_height);
     let (flags, max_len) = field_flags(document, field_id, widgets);
     let multiline = flags & (1 << 12) != 0;
     let password = flags & (1 << 13) != 0;
@@ -1633,8 +1707,13 @@ fn generate_widget_appearance(
     };
 
     let mut content = String::new();
+    content.push_str("/Tx BMC\nq\n");
+    if let Some(rotation_cm) = &rotation_cm {
+        content.push_str(rotation_cm);
+        content.push('\n');
+    }
     content.push_str(&format!(
-        "/Tx BMC\nq\n1 1 1 rg 0 0 {width:.2} {height:.2} re f\nBT\n/{font_name} {font_size:.2} Tf {} {} {} rg\n",
+        "1 1 1 rg 0 0 {width:.2} {height:.2} re f\nBT\n/{font_name} {font_size:.2} Tf {} {} {} rg\n",
         color[0], color[1], color[2]
     ));
     if let Some(choice) = choice.filter(|choice| !choice.combo) {
@@ -1724,8 +1803,8 @@ fn generate_widget_appearance(
             "BBox" => vec![
                 Object::Integer(0),
                 Object::Integer(0),
-                Object::Integer(width.round() as i64),
-                Object::Integer(height.round() as i64),
+                Object::Integer(physical_width.round() as i64),
+                Object::Integer(physical_height.round() as i64),
             ],
             "Resources" => dictionary! {
                 "Font" => dictionary! {
@@ -2687,13 +2766,11 @@ mod tests {
             .find(|field| field.name == "name")
             .expect("field");
         let field_id = field.object_id.expect("indirect field");
-        assert!(
-            document
-                .get_dictionary(field_id)
-                .unwrap()
-                .get(b"V")
-                .is_err()
-        );
+        assert!(document
+            .get_dictionary(field_id)
+            .unwrap()
+            .get(b"V")
+            .is_err());
         let content = appearance_content(&document, "name");
         assert!(!content.contains("filled value"), "{content}");
 
@@ -3378,9 +3455,7 @@ mod tests {
         let mut provider = CallbackProvider::new(|request: &JsRequest<'_>| {
             match (request.action, request.field_name) {
                 (ActionKind::Calculate, "b") => Ok(JsValue::String("2".to_string())),
-                (ActionKind::Validate, "b") => {
-                    Ok(JsValue::String("[true,\"2!\"]".to_string()))
-                }
+                (ActionKind::Validate, "b") => Ok(JsValue::String("[true,\"2!\"]".to_string())),
                 _ => Ok(JsValue::Undefined),
             }
         });

@@ -2,13 +2,17 @@
 //!
 //! [`apply_field_mutations`] updates field and widget dictionaries in place:
 //! rich-text `/RV`/`/V`, choice `/Opt`/`/I`/`/V`, button `/Opt` and `/AS`,
-//! flags, `/MaxLen`, `/Q`, `/DA`, and widget `/MK` captions/colours.  The
-//! combined [`write_with_form_state`] applies property mutations and value
-//! assignments in one transaction and uses the existing appearance baking,
-//! flattening and incremental/full save path.
+//! flags, `/MaxLen`, `/Q`, `/DA`, widget `/MK` captions/colours/rotation,
+//! `/Rect`, and embedded button icon artwork streams.  The combined
+//! [`write_with_form_state`] applies property mutations and value assignments
+//! in one transaction and uses the existing appearance baking, flattening and
+//! incremental/full save path.
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
 
 use torcular_content::forms::rich_text_plain;
-use torcular_js::{ChoiceItem, FieldMutation};
+use torcular_js::{ChoiceItem, FieldMutation, IconArtwork};
 use torcular_syntax::lopdf::{dictionary, Dictionary, Object, ObjectId, Stream, StringFormat};
 use torcular_syntax::{Document, PdfFile};
 
@@ -16,8 +20,9 @@ use crate::edit::EditTransaction;
 use crate::formfill::{
     annotation_rect, appearance_text_encodable, bake_form_appearances, da_font_resource,
     defer_appearance, escape_literal, field_default_appearance, field_flags, fill_text_field,
-    find_fillable_field, flatten_fields, inherited_read_only, named_field_read_only, parse_da,
-    regenerate_choice_appearance, regenerate_display, FieldValue,
+    find_fillable_field, flatten_fields, inherited_read_only, named_field_read_only,
+    normalize_rotation_degrees, parse_da, regenerate_choice_appearance, regenerate_display,
+    rotation_layout, widget_rotation_degrees, FieldValue,
 };
 use crate::WriteError;
 
@@ -32,6 +37,547 @@ pub fn apply_field_mutations(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug)]
+struct EmbeddedIcon {
+    form_id: ObjectId,
+    width: f32,
+    height: f32,
+}
+
+fn validate_widget_rect(rect: [f64; 4]) -> Result<[f64; 4], String> {
+    if !rect.iter().all(|value| value.is_finite()) {
+        return Err("widget rect must contain finite numbers".to_string());
+    }
+    let normalized = [
+        rect[0].min(rect[2]),
+        rect[1].min(rect[3]),
+        rect[0].max(rect[2]),
+        rect[1].max(rect[3]),
+    ];
+    if normalized[2] - normalized[0] <= 0.0 || normalized[3] - normalized[1] <= 0.0 {
+        return Err("widget rect must have positive width and height".to_string());
+    }
+    Ok(normalized)
+}
+
+fn pdf_rect_object(rect: [f64; 4]) -> Object {
+    Object::Array(
+        rect.iter()
+            .map(|value| Object::Real(*value as f32))
+            .collect(),
+    )
+}
+
+fn flate_compress(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+    encoder
+        .write_all(data)
+        .map_err(|error| format!("icon image compression failed: {error}"))?;
+    encoder
+        .finish()
+        .map_err(|error| format!("icon image compression failed: {error}"))
+}
+
+fn embed_raw_image(
+    document: &mut Document,
+    width: u32,
+    height: u32,
+    color_space: &str,
+    samples: Vec<u8>,
+    alpha: Option<Vec<u8>>,
+) -> Result<(ObjectId, u32, u32), String> {
+    if width == 0 || height == 0 {
+        return Err("icon image has zero dimensions".to_string());
+    }
+    let channels = if color_space == "DeviceRGB" { 3 } else { 1 };
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "icon image dimensions overflow".to_string())?;
+    if pixels > 16_777_216 {
+        return Err("icon image is larger than the 16 megapixel limit".to_string());
+    }
+    if samples.len() != pixels * channels {
+        return Err("icon raw pixel byte count does not match its dimensions".to_string());
+    }
+    let alpha =
+        alpha.filter(|mask| mask.len() == pixels && mask.iter().any(|sample| *sample != 255));
+    let smask_id = match alpha {
+        Some(mask) => {
+            let dict = dictionary! {
+                "Type" => Object::Name(b"XObject".to_vec().into()),
+                "Subtype" => Object::Name(b"Image".to_vec().into()),
+                "Width" => i64::from(width),
+                "Height" => i64::from(height),
+                "ColorSpace" => Object::Name(b"DeviceGray".to_vec().into()),
+                "BitsPerComponent" => 8,
+                "Filter" => Object::Name(b"FlateDecode".to_vec().into()),
+            };
+            let content = flate_compress(&mask)?;
+            Some(document.add_object(Stream::new(dict, content)))
+        }
+        None => None,
+    };
+    let mut dict = dictionary! {
+        "Type" => Object::Name(b"XObject".to_vec().into()),
+        "Subtype" => Object::Name(b"Image".to_vec().into()),
+        "Width" => i64::from(width),
+        "Height" => i64::from(height),
+        "ColorSpace" => Object::Name(color_space.as_bytes().to_vec().into()),
+        "BitsPerComponent" => 8,
+        "Filter" => Object::Name(b"FlateDecode".to_vec().into()),
+    };
+    if let Some(smask_id) = smask_id {
+        dict.set("SMask", Object::Reference(smask_id));
+    }
+    let content = flate_compress(&samples)?;
+    let image_id = document.add_object(Stream::new(dict, content));
+    Ok((image_id, width, height))
+}
+
+fn embed_jpeg_image(document: &mut Document, data: &[u8]) -> Result<(ObjectId, u32, u32), String> {
+    if !data.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Err("icon JPEG has no FF D8 FF magic".to_string());
+    }
+    let mut decoder = jpeg_decoder::Decoder::new(data);
+    decoder
+        .read_info()
+        .map_err(|error| format!("icon JPEG header parse failed: {error}"))?;
+    let info = decoder
+        .info()
+        .ok_or_else(|| "icon JPEG header has no image info".to_string())?;
+    let color_space = match info.pixel_format {
+        jpeg_decoder::PixelFormat::L8 => "DeviceGray",
+        jpeg_decoder::PixelFormat::RGB24 => "DeviceRGB",
+        other => {
+            return Err(format!(
+                "icon JPEG pixel format {other:?} is not supported; use RGB or Gray"
+            ))
+        }
+    };
+    let stream = Stream::new(
+        dictionary! {
+            "Type" => Object::Name(b"XObject".to_vec().into()),
+            "Subtype" => Object::Name(b"Image".to_vec().into()),
+            "Width" => i64::from(info.width),
+            "Height" => i64::from(info.height),
+            "ColorSpace" => Object::Name(color_space.as_bytes().to_vec().into()),
+            "BitsPerComponent" => 8,
+            "Filter" => Object::Name(b"DCTDecode".to_vec().into()),
+        },
+        data.to_vec(),
+    );
+    let image_id = document.add_object(stream);
+    Ok((image_id, u32::from(info.width), u32::from(info.height)))
+}
+
+struct DecodedPng {
+    width: u32,
+    height: u32,
+    color_space: &'static str,
+    samples: Vec<u8>,
+    alpha: Option<Vec<u8>>,
+}
+
+fn decode_png(data: &[u8]) -> Result<DecodedPng, String> {
+    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if !data.starts_with(SIGNATURE) {
+        return Err("icon PNG has an invalid signature".to_string());
+    }
+    let mut cursor = SIGNATURE.len();
+    let mut header: Option<(u32, u32, u8, u8, u8, u8, u8)> = None;
+    let mut palette: Vec<[u8; 3]> = Vec::new();
+    let mut transparency: Vec<u8> = Vec::new();
+    let mut idat = Vec::new();
+    while cursor + 8 <= data.len() {
+        let length = u32::from_be_bytes([
+            data[cursor],
+            data[cursor + 1],
+            data[cursor + 2],
+            data[cursor + 3],
+        ]) as usize;
+        let kind = &data[cursor + 4..cursor + 8];
+        let start = cursor + 8;
+        let end = start
+            .checked_add(length)
+            .ok_or_else(|| "icon PNG chunk length overflow".to_string())?;
+        if end + 4 > data.len() {
+            return Err("icon PNG chunk is truncated".to_string());
+        }
+        match kind {
+            b"IHDR" => {
+                if length != 13 {
+                    return Err("icon PNG IHDR has the wrong length".to_string());
+                }
+                let width = u32::from_be_bytes([
+                    data[start],
+                    data[start + 1],
+                    data[start + 2],
+                    data[start + 3],
+                ]);
+                let height = u32::from_be_bytes([
+                    data[start + 4],
+                    data[start + 5],
+                    data[start + 6],
+                    data[start + 7],
+                ]);
+                header = Some((
+                    width,
+                    height,
+                    data[start + 8],
+                    data[start + 9],
+                    data[start + 10],
+                    data[start + 11],
+                    data[start + 12],
+                ));
+            }
+            b"PLTE" => {
+                palette.clear();
+                for rgb in data[start..end].chunks_exact(3) {
+                    palette.push([rgb[0], rgb[1], rgb[2]]);
+                }
+            }
+            b"tRNS" => transparency = data[start..end].to_vec(),
+            b"IDAT" => idat.extend_from_slice(&data[start..end]),
+            b"IEND" => break,
+            _ => {}
+        }
+        cursor = end + 4;
+    }
+    let (width, height, bit_depth, color_type, compression, filter, interlace) =
+        header.ok_or_else(|| "icon PNG has no IHDR".to_string())?;
+    if width == 0 || height == 0 || width > 8192 || height > 8192 {
+        return Err("icon PNG dimensions are out of range".to_string());
+    }
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "icon PNG dimensions overflow".to_string())?;
+    if pixels > 16_777_216 {
+        return Err("icon PNG is larger than the 16 megapixel limit".to_string());
+    }
+    if bit_depth != 8 || compression != 0 || filter != 0 || interlace != 0 {
+        return Err(
+            "icon PNG must be 8-bit, non-interlaced with standard compression/filter".to_string(),
+        );
+    }
+    let channels = match color_type {
+        0 => 1,
+        2 => 3,
+        3 => 1,
+        4 => 2,
+        6 => 4,
+        other => return Err(format!("icon PNG color type {other} is not supported")),
+    };
+    let row_bytes = width as usize * channels;
+    let raw_len = height as usize * (row_bytes + 1);
+    let mut decoder = flate2::read::ZlibDecoder::new(idat.as_slice());
+    let mut raw = Vec::with_capacity(raw_len);
+    decoder
+        .by_ref()
+        .take(raw_len as u64 + 1)
+        .read_to_end(&mut raw)
+        .map_err(|error| format!("icon PNG decompression failed: {error}"))?;
+    if raw.len() != raw_len {
+        return Err("icon PNG decompressed pixel data has the wrong length".to_string());
+    }
+    let mut filtered = vec![0u8; pixels * channels];
+    let mut previous = vec![0u8; row_bytes];
+    for row in 0..height as usize {
+        let base = row * (row_bytes + 1);
+        let filter_type = raw[base];
+        let source = &raw[base + 1..base + 1 + row_bytes];
+        let destination = &mut filtered[row * row_bytes..(row + 1) * row_bytes];
+        for x in 0..row_bytes {
+            let left = if x >= channels {
+                destination[x - channels]
+            } else {
+                0
+            };
+            let up = previous[x];
+            let upper_left = if x >= channels {
+                previous[x - channels]
+            } else {
+                0
+            };
+            let predictor = match filter_type {
+                0 => 0,
+                1 => left,
+                2 => up,
+                3 => ((u16::from(left) + u16::from(up)) / 2) as u8,
+                4 => {
+                    let p = i32::from(left) + i32::from(up) - i32::from(upper_left);
+                    let pa = (p - i32::from(left)).abs();
+                    let pb = (p - i32::from(up)).abs();
+                    let pc = (p - i32::from(upper_left)).abs();
+                    if pa <= pb && pa <= pc {
+                        left
+                    } else if pb <= pc {
+                        up
+                    } else {
+                        upper_left
+                    }
+                }
+                other => return Err(format!("icon PNG uses invalid filter {other}")),
+            };
+            destination[x] = source[x].wrapping_add(predictor);
+        }
+        previous.copy_from_slice(destination);
+    }
+    match color_type {
+        0 => Ok(DecodedPng {
+            width,
+            height,
+            color_space: "DeviceGray",
+            samples: filtered,
+            alpha: None,
+        }),
+        2 => Ok(DecodedPng {
+            width,
+            height,
+            color_space: "DeviceRGB",
+            samples: filtered,
+            alpha: None,
+        }),
+        3 => {
+            if palette.is_empty() {
+                return Err("indexed icon PNG has no PLTE palette".to_string());
+            }
+            let has_alpha = !transparency.is_empty();
+            let mut samples = Vec::with_capacity(pixels * 3);
+            let mut alpha = has_alpha.then(|| Vec::with_capacity(pixels));
+            for index in filtered {
+                let color = palette
+                    .get(index as usize)
+                    .ok_or_else(|| "indexed icon PNG palette index out of range".to_string())?;
+                samples.extend_from_slice(color);
+                if let Some(mask) = alpha.as_mut() {
+                    mask.push(transparency.get(index as usize).copied().unwrap_or(255));
+                }
+            }
+            Ok(DecodedPng {
+                width,
+                height,
+                color_space: "DeviceRGB",
+                samples,
+                alpha,
+            })
+        }
+        4 => {
+            let mut samples = Vec::with_capacity(pixels);
+            let mut alpha = Vec::with_capacity(pixels);
+            for pixel in filtered.chunks_exact(2) {
+                samples.push(pixel[0]);
+                alpha.push(pixel[1]);
+            }
+            Ok(DecodedPng {
+                width,
+                height,
+                color_space: "DeviceGray",
+                samples,
+                alpha: Some(alpha),
+            })
+        }
+        6 => {
+            let mut samples = Vec::with_capacity(pixels * 3);
+            let mut alpha = Vec::with_capacity(pixels);
+            for pixel in filtered.chunks_exact(4) {
+                samples.extend_from_slice(&pixel[..3]);
+                alpha.push(pixel[3]);
+            }
+            Ok(DecodedPng {
+                width,
+                height,
+                color_space: "DeviceRGB",
+                samples,
+                alpha: Some(alpha),
+            })
+        }
+        _ => unreachable!("color type was validated above"),
+    }
+}
+
+fn detect_icon_format(
+    bytes: &[u8],
+    width: Option<u32>,
+    height: Option<u32>,
+) -> Result<String, String> {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Ok("jpeg".to_string());
+    }
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Ok("png".to_string());
+    }
+    if let (Some(width), Some(height)) = (width, height) {
+        if let Some(pixels) = (width as usize).checked_mul(height as usize) {
+            if bytes.len() == pixels * 3 {
+                return Ok("raw-rgb".to_string());
+            }
+            if bytes.len() == pixels * 4 {
+                return Ok("raw-rgba".to_string());
+            }
+            if bytes.len() == pixels {
+                return Ok("raw-gray".to_string());
+            }
+            if bytes.len() == pixels * 2 {
+                return Ok("raw-gray-alpha".to_string());
+            }
+        }
+    }
+    Err("icon artwork format is missing or unsupported".to_string())
+}
+
+fn embed_icon_artwork(
+    document: &mut Document,
+    artwork: &IconArtwork,
+) -> Result<Option<EmbeddedIcon>, String> {
+    if artwork.bytes.is_empty() {
+        return Ok(None);
+    }
+    let raw_format = artwork.format.trim().to_ascii_lowercase();
+    let raw_format = raw_format.strip_prefix("image/").unwrap_or(&raw_format);
+    let format = match raw_format {
+        "" | "raw" => detect_icon_format(&artwork.bytes, artwork.width, artwork.height)?,
+        "jpg" | "jpeg" | "pjpeg" => "jpeg".to_string(),
+        "rgb" | "raw-rgb" => "raw-rgb".to_string(),
+        "rgba" | "raw-rgba" => "raw-rgba".to_string(),
+        "gray" | "grey" | "grayscale" | "grey-scale" | "raw-gray" => "raw-gray".to_string(),
+        "gray-alpha" | "grey-alpha" | "grayalpha" | "greyalpha" | "raw-gray-alpha" => {
+            "raw-gray-alpha".to_string()
+        }
+        other => other.to_string(),
+    };
+    if matches!(
+        format.as_str(),
+        "appearance" | "form" | "form-xobject" | "content"
+    ) {
+        let width = artwork
+            .width
+            .ok_or_else(|| "icon appearance artwork requires a width".to_string())?;
+        let height = artwork
+            .height
+            .ok_or_else(|| "icon appearance artwork requires a height".to_string())?;
+        if width == 0 || height == 0 {
+            return Err("icon appearance artwork has zero dimensions".to_string());
+        }
+        let form_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => Object::Name(b"XObject".to_vec().into()),
+                "Subtype" => Object::Name(b"Form".to_vec().into()),
+                "BBox" => vec![
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(i64::from(width)),
+                    Object::Integer(i64::from(height)),
+                ],
+            },
+            artwork.bytes.clone(),
+        ));
+        return Ok(Some(EmbeddedIcon {
+            form_id,
+            width: width as f32,
+            height: height as f32,
+        }));
+    }
+    let (image_id, width, height) = match format.as_str() {
+        "jpeg" => embed_jpeg_image(document, &artwork.bytes)?,
+        "png" => {
+            let png = decode_png(&artwork.bytes)?;
+            embed_raw_image(
+                document,
+                png.width,
+                png.height,
+                png.color_space,
+                png.samples,
+                png.alpha,
+            )?
+        }
+        "raw-rgb" | "raw-rgba" | "raw-gray" | "raw-gray-alpha" => {
+            let width = artwork
+                .width
+                .ok_or_else(|| "icon raw artwork requires a width".to_string())?;
+            let height = artwork
+                .height
+                .ok_or_else(|| "icon raw artwork requires a height".to_string())?;
+            let pixels = (width as usize)
+                .checked_mul(height as usize)
+                .ok_or_else(|| "icon raw artwork dimensions overflow".to_string())?;
+            let expected = match format.as_str() {
+                "raw-rgb" => pixels * 3,
+                "raw-rgba" => pixels * 4,
+                "raw-gray" => pixels,
+                _ => pixels * 2,
+            };
+            if artwork.bytes.len() != expected {
+                return Err(format!(
+                    "icon {} artwork has {} bytes, expected {expected}",
+                    format,
+                    artwork.bytes.len()
+                ));
+            }
+            match format.as_str() {
+                "raw-rgb" => embed_raw_image(
+                    document,
+                    width,
+                    height,
+                    "DeviceRGB",
+                    artwork.bytes.clone(),
+                    None,
+                )?,
+                "raw-rgba" => {
+                    let mut samples = Vec::with_capacity(pixels * 3);
+                    let mut alpha = Vec::with_capacity(pixels);
+                    for pixel in artwork.bytes.chunks_exact(4) {
+                        samples.extend_from_slice(&pixel[..3]);
+                        alpha.push(pixel[3]);
+                    }
+                    embed_raw_image(document, width, height, "DeviceRGB", samples, Some(alpha))?
+                }
+                "raw-gray" => embed_raw_image(
+                    document,
+                    width,
+                    height,
+                    "DeviceGray",
+                    artwork.bytes.clone(),
+                    None,
+                )?,
+                _ => {
+                    let mut samples = Vec::with_capacity(pixels);
+                    let mut alpha = Vec::with_capacity(pixels);
+                    for pixel in artwork.bytes.chunks_exact(2) {
+                        samples.push(pixel[0]);
+                        alpha.push(pixel[1]);
+                    }
+                    embed_raw_image(document, width, height, "DeviceGray", samples, Some(alpha))?
+                }
+            }
+        }
+        other => return Err(format!("icon artwork format {other:?} is not supported")),
+    };
+    let content = format!("q {width} 0 0 {height} 0 0 cm /Im0 Do Q\n");
+    let form_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => Object::Name(b"XObject".to_vec().into()),
+            "Subtype" => Object::Name(b"Form".to_vec().into()),
+            "BBox" => vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(i64::from(width)),
+                Object::Integer(i64::from(height)),
+            ],
+            "Resources" => dictionary! {
+                "XObject" => dictionary! {
+                    "Im0" => Object::Reference(image_id),
+                },
+            },
+        },
+        content.into_bytes(),
+    ));
+    Ok(Some(EmbeddedIcon {
+        form_id,
+        width: width as f32,
+        height: height as f32,
+    }))
+}
+
 /// Applies one field/widget property mutation to `document`.
 pub fn apply_field_mutation(
     document: &mut Document,
@@ -41,6 +587,34 @@ pub fn apply_field_mutation(
     let field_type = inherited_name(document, field_id, b"FT").unwrap_or_default();
     let is_button = field_type.as_slice() == b"Btn";
     let read_only_before = inherited_read_only(document, field_id);
+
+    let mut widget_rects: BTreeMap<usize, [f64; 4]> = BTreeMap::new();
+    let mut widget_rotations: BTreeMap<usize, i64> = BTreeMap::new();
+    if !read_only_before {
+        for widget in &mutation.widgets {
+            if let Some(rect) = widget.rect {
+                widget_rects.insert(widget.index, validate_widget_rect(rect)?);
+            }
+            if let Some(rotation) = widget.rotation {
+                let normalized = normalize_rotation_degrees(rotation).ok_or_else(|| {
+                    format!("widget rotation {rotation} is not a multiple of 90 degrees")
+                })?;
+                widget_rotations.insert(widget.index, normalized);
+            }
+        }
+    }
+    let mut field_embedded_icons: BTreeMap<u8, Option<EmbeddedIcon>> = BTreeMap::new();
+    for artwork in &mutation.icon_artworks {
+        field_embedded_icons.insert(artwork.face.min(2), embed_icon_artwork(document, artwork)?);
+    }
+    let mut widget_embedded_icons: BTreeMap<(usize, u8), Option<EmbeddedIcon>> = BTreeMap::new();
+    for widget in &mutation.widgets {
+        if let Some(artwork) = &widget.icon_artwork {
+            let face = artwork.face.min(2);
+            widget_embedded_icons
+                .insert((widget.index, face), embed_icon_artwork(document, artwork)?);
+        }
+    }
 
     if let Some(flags) = mutation.flags {
         dictionary_mut(document, field_id)?.set("Ff", Object::Integer(i64::from(flags)));
@@ -289,10 +863,36 @@ pub fn apply_field_mutation(
             any_mk_changed = true;
         }
     };
-    for widget_id in &widget_ids {
-        with_mk(document, *widget_id, &mut apply_field_colors)?;
+    let field_mk_changed = field_fill.is_some()
+        || field_border.is_some()
+        || field_text_mk.is_some()
+        || !mutation.captions.is_empty()
+        || !mutation.icons.is_empty();
+    if field_mk_changed {
+        for widget_id in &widget_ids {
+            with_mk(document, *widget_id, &mut apply_field_colors)?;
+        }
+    }
+    if !field_embedded_icons.is_empty() {
+        for widget_id in &widget_ids {
+            with_mk(document, *widget_id, &mut |mk| {
+                for (face, embedded) in &field_embedded_icons {
+                    match embedded {
+                        Some(icon) => {
+                            mk.set(icon_key(*face), Object::Reference(icon.form_id));
+                        }
+                        None => {
+                            mk.remove(icon_key(*face));
+                        }
+                    }
+                    any_mk_changed = true;
+                }
+            })?;
+        }
     }
 
+    let mut widget_geometry_changed = vec![false; widget_ids.len()];
+    let mut widget_rotation_changed = vec![false; widget_ids.len()];
     for widget in &mutation.widgets {
         let Some(widget_id) = widget_ids.get(widget.index).copied() else {
             continue;
@@ -327,8 +927,41 @@ pub fn apply_field_mutation(
                 set_mk_color(mk, b"BC", components);
                 any_mk_changed = true;
             }
+            if let Some(artwork) = &widget.icon_artwork {
+                let face = artwork.face.min(2);
+                if let Some(embedded) = widget_embedded_icons.get(&(widget.index, face)) {
+                    match embedded {
+                        Some(icon) => {
+                            mk.set(icon_key(face), Object::Reference(icon.form_id));
+                        }
+                        None => {
+                            mk.remove(icon_key(face));
+                        }
+                    }
+                    any_mk_changed = true;
+                }
+            }
         };
-        with_mk(document, widget_id, &mut apply_widget)?;
+        let widget_mk_changed = widget.caption.is_some()
+            || widget.icon.is_some()
+            || widget.color.is_some()
+            || widget.background.is_some()
+            || widget.border_color.is_some()
+            || widget.icon_artwork.is_some()
+            || widget_rotations.contains_key(&widget.index);
+        if widget_mk_changed {
+            with_mk(document, widget_id, &mut apply_widget)?;
+        }
+        if let Some(rect) = widget_rects.get(&widget.index) {
+            dictionary_mut(document, widget_id)?.set("Rect", pdf_rect_object(*rect));
+            widget_geometry_changed[widget.index] = true;
+        }
+        if let Some(rotation) = widget_rotations.get(&widget.index) {
+            with_mk(document, widget_id, &mut |mk| {
+                mk.set("R", Object::Integer(*rotation));
+            })?;
+            widget_rotation_changed[widget.index] = true;
+        }
         if let Some(state) = &widget.current_state {
             let dict = dictionary_mut(document, widget_id)?;
             if state.is_empty() {
@@ -344,23 +977,68 @@ pub fn apply_field_mutation(
         }
     }
 
-    if is_button && effective_flags & (1 << 16) != 0 && (caption_changed || any_mk_changed) {
-        for widget_id in &widget_ids {
+    let any_geometry_changed = widget_geometry_changed.iter().any(|changed| *changed);
+    let any_rotation_changed = widget_rotation_changed.iter().any(|changed| *changed);
+    let effective_icon = |index: usize, face: u8| -> Option<&EmbeddedIcon> {
+        match widget_embedded_icons.get(&(index, face)) {
+            Some(value) => value.as_ref(),
+            None => field_embedded_icons
+                .get(&face)
+                .and_then(|value| value.as_ref()),
+        }
+    };
+
+    if is_button
+        && effective_flags & (1 << 16) != 0
+        && (caption_changed || any_mk_changed || any_geometry_changed || any_rotation_changed)
+    {
+        for (index, widget_id) in widget_ids.iter().enumerate() {
+            let geometry = widget_geometry_changed[index];
+            let rotation = widget_rotation_changed[index];
+            if !(caption_changed || any_mk_changed || geometry || rotation) {
+                continue;
+            }
+            let artwork = effective_icon(index, 0);
             let caption = widget_mk_caption(document, *widget_id)
                 .or_else(|| field_mk_caption(document, field_id))
                 .unwrap_or_default();
-            if !caption.is_empty() {
-                regenerate_button_appearance(document, field_id, *widget_id, &caption)?;
+            if artwork.is_some() || !caption.is_empty() || geometry || rotation {
+                regenerate_button_face_appearance(
+                    document, field_id, *widget_id, 0, &caption, artwork,
+                )?;
+            }
+            for face in [1u8, 2u8] {
+                if let Some(artwork) = effective_icon(index, face) {
+                    regenerate_button_face_appearance(
+                        document,
+                        field_id,
+                        *widget_id,
+                        face,
+                        "",
+                        Some(artwork),
+                    )?;
+                }
             }
         }
     }
 
-    if field_type.as_slice() == b"Tx" && (rich_changed || mutation.flags.is_some() || da_changed) {
+    if field_type.as_slice() == b"Tx"
+        && (rich_changed
+            || mutation.flags.is_some()
+            || da_changed
+            || any_geometry_changed
+            || any_rotation_changed)
+    {
         let value = text_display
             .unwrap_or_else(|| read_current_field_value(document, field_id).unwrap_or_default());
         regenerate_display(document, field_id, &widget_ids, &value)?;
     }
-    if field_type.as_slice() == b"Ch" && (choice_changed || mutation.flags.is_some() || da_changed)
+    if field_type.as_slice() == b"Ch"
+        && (choice_changed
+            || mutation.flags.is_some()
+            || da_changed
+            || any_geometry_changed
+            || any_rotation_changed)
     {
         let items = read_choice_items(document, field_id);
         let labels: Vec<String> = items.iter().map(|item| item.display.clone()).collect();
@@ -904,77 +1582,129 @@ fn mk_color_ops(components: &[f32]) -> String {
     }
 }
 
-fn regenerate_button_appearance(
+fn set_widget_appearance_face(
+    document: &mut Document,
+    widget_id: ObjectId,
+    face: u8,
+    appearance_id: ObjectId,
+) -> Result<(), String> {
+    let mut ap = match document
+        .get_dictionary(widget_id)
+        .ok()
+        .and_then(|dict| dict.get(b"AP").ok().cloned())
+    {
+        Some(Object::Dictionary(dict)) => dict,
+        Some(Object::Reference(id)) => document
+            .get_dictionary(id)
+            .ok()
+            .cloned()
+            .unwrap_or_default(),
+        _ => Dictionary::default(),
+    };
+    let key = match face {
+        1 => "R",
+        2 => "D",
+        _ => "N",
+    };
+    ap.set(key, Object::Reference(appearance_id));
+    dictionary_mut(document, widget_id)?.set("AP", Object::Dictionary(ap));
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn regenerate_button_face_appearance(
     document: &mut Document,
     field_id: ObjectId,
     widget_id: ObjectId,
+    face: u8,
     caption: &str,
+    artwork: Option<&EmbeddedIcon>,
 ) -> Result<bool, String> {
-    if !appearance_text_encodable(caption) {
+    if artwork.is_none() && !caption.is_empty() && !appearance_text_encodable(caption) {
         return defer_appearance(document);
     }
-    let Some(da) = field_default_appearance(document, field_id, &[widget_id]) else {
-        return defer_appearance(document);
-    };
     let rect = document
         .get_dictionary(widget_id)
         .ok()
         .and_then(annotation_rect)
         .unwrap_or([0.0, 0.0, 0.0, 0.0]);
-    let width = rect[2] - rect[0];
-    let height = rect[3] - rect[1];
-    if width <= 0.0 || height <= 0.0 {
+    let physical_width = rect[2] - rect[0];
+    let physical_height = rect[3] - rect[1];
+    if physical_width <= 0.0 || physical_height <= 0.0 {
         return Ok(false);
     }
-    let (font_name, mut font_size, da_color) = parse_da(&da);
-    let Some(font_id) = da_font_resource(document, field_id, widget_id, &font_name) else {
-        return defer_appearance(document);
-    };
-    if font_size <= 0.0 {
-        let characters = caption.chars().count().max(1) as f32;
-        font_size = (height * 0.7)
-            .min(width / (characters * 0.5))
-            .clamp(1.0, 200.0);
-    }
+    let rotation = widget_rotation_degrees(document, widget_id);
+    let (width, height, rotation_cm) = rotation_layout(rotation, physical_width, physical_height);
     let background = read_mk_array(document, widget_id, b"BG")
         .map(|components| mk_color_ops(&components))
         .unwrap_or_else(|| "1 1 1 rg".to_string());
-    let text_color = read_mk_array(document, widget_id, b"C")
-        .map(|components| mk_color_ops(&components))
-        .unwrap_or_else(|| {
-            color_ops(&[da_color[0] as f64, da_color[1] as f64, da_color[2] as f64])
-        });
-    let text_width = caption.chars().count() as f32 * font_size * 0.5;
-    let x = ((width - text_width) / 2.0).max(2.0);
-    let baseline = (height - font_size) / 2.0 + font_size * 0.2;
-    let content = format!(
-        "/Tx BMC\nq\n{background} 0 0 {width:.2} {height:.2} re f\nBT\n/{font_name} {font_size:.2} Tf {text_color}\n1 0 0 1 {x:.2} {baseline:.2} Tm ({}) Tj\nET\nQ\nEMC\n",
-        escape_literal(caption)
-    );
-    let appearance_id = document.add_object(Stream::new(
-        dictionary! {
-            "Type" => Object::Name(b"XObject".to_vec().into()),
-            "Subtype" => Object::Name(b"Form".to_vec().into()),
-            "BBox" => vec![
-                Object::Integer(0),
-                Object::Integer(0),
-                Object::Integer(width.round() as i64),
-                Object::Integer(height.round() as i64),
-            ],
-            "Resources" => dictionary! {
-                "Font" => dictionary! {
-                    font_name.clone() => Object::Reference(font_id),
-                },
-            },
-        },
-        content.into_bytes(),
-    ));
-    dictionary_mut(document, widget_id)?.set(
-        "AP",
-        Object::Dictionary(dictionary! {
-            "N" => Object::Reference(appearance_id),
-        }),
-    );
+    let mut content = String::from("/Tx BMC\nq\n");
+    if let Some(rotation_cm) = &rotation_cm {
+        content.push_str(rotation_cm);
+        content.push('\n');
+    }
+    content.push_str(&format!("{background} 0 0 {width:.2} {height:.2} re f\n"));
+    let mut resources = Dictionary::default();
+    if let Some(icon) = artwork {
+        let scale = (width / icon.width.max(1.0))
+            .min(height / icon.height.max(1.0))
+            .max(0.0001);
+        let drawn_width = icon.width * scale;
+        let drawn_height = icon.height * scale;
+        let x = (width - drawn_width) / 2.0;
+        let y = (height - drawn_height) / 2.0;
+        content.push_str(&format!(
+            "q {drawn_width:.3} 0 0 {drawn_height:.3} {x:.3} {y:.3} cm /Ico0 Do Q\n"
+        ));
+        let mut xobjects = Dictionary::default();
+        xobjects.set(b"Ico0".to_vec(), Object::Reference(icon.form_id));
+        resources.set("XObject", Object::Dictionary(xobjects));
+    } else if !caption.is_empty() {
+        let Some(da) = field_default_appearance(document, field_id, &[widget_id]) else {
+            return defer_appearance(document);
+        };
+        let (font_name, mut font_size, da_color) = parse_da(&da);
+        let Some(font_id) = da_font_resource(document, field_id, widget_id, &font_name) else {
+            return defer_appearance(document);
+        };
+        if font_size <= 0.0 {
+            let characters = caption.chars().count().max(1) as f32;
+            font_size = (height * 0.7)
+                .min(width / (characters * 0.5))
+                .clamp(1.0, 200.0);
+        }
+        let text_color = read_mk_array(document, widget_id, b"C")
+            .map(|components| mk_color_ops(&components))
+            .unwrap_or_else(|| {
+                color_ops(&[da_color[0] as f64, da_color[1] as f64, da_color[2] as f64])
+            });
+        let text_width = caption.chars().count() as f32 * font_size * 0.5;
+        let x = ((width - text_width) / 2.0).max(2.0);
+        let baseline = (height - font_size) / 2.0 + font_size * 0.2;
+        content.push_str(&format!(
+            "BT\n/{font_name} {font_size:.2} Tf {text_color}\n1 0 0 1 {x:.2} {baseline:.2} Tm ({}) Tj\nET\n",
+            escape_literal(caption)
+        ));
+        let mut fonts = Dictionary::default();
+        fonts.set(font_name.as_bytes().to_vec(), Object::Reference(font_id));
+        resources.set("Font", Object::Dictionary(fonts));
+    }
+    content.push_str("Q\nEMC\n");
+    let mut appearance_dict = dictionary! {
+        "Type" => Object::Name(b"XObject".to_vec().into()),
+        "Subtype" => Object::Name(b"Form".to_vec().into()),
+        "BBox" => vec![
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Integer(physical_width.round() as i64),
+            Object::Integer(physical_height.round() as i64),
+        ],
+    };
+    if !resources.is_empty() {
+        appearance_dict.set("Resources", Object::Dictionary(resources));
+    }
+    let appearance_id = document.add_object(Stream::new(appearance_dict, content.into_bytes()));
+    set_widget_appearance_face(document, widget_id, face, appearance_id)?;
     Ok(true)
 }
 
@@ -1477,5 +2207,333 @@ mod tests {
         assert_eq!(rich.value.as_deref(), Some("old"));
         assert_eq!(rich.rich_text.as_deref(), Some("<p>old</p>"));
         assert_eq!(rich.max_len, Some(16));
+    }
+    fn tiny_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut raw = Vec::new();
+        for row in 0..height {
+            raw.push(0);
+            for column in 0..width {
+                let offset = ((row * width + column) * 4) as usize;
+                raw.extend_from_slice(&rgba[offset..offset + 4]);
+            }
+        }
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(&raw).unwrap();
+        let idat = encoder.finish().unwrap();
+        fn chunk(output: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
+            output.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            output.extend_from_slice(kind);
+            output.extend_from_slice(data);
+            output.extend_from_slice(&[0, 0, 0, 0]);
+        }
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        chunk(&mut png, b"IHDR", &ihdr);
+        chunk(&mut png, b"IDAT", &idat);
+        chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    fn widget_ap_stream<'a>(document: &'a Document, widget_id: ObjectId) -> &'a Stream {
+        let dict = document.get_dictionary(widget_id).unwrap();
+        let ap = resolve(&document, dict.get(b"AP").unwrap()).unwrap();
+        let normal = resolve(&document, ap.as_dict().unwrap().get(b"N").unwrap()).unwrap();
+        normal.as_stream().unwrap()
+    }
+
+    #[test]
+    fn embedded_icon_artwork_embeds_png_stream_and_generates_appearance() {
+        let input = form_fixture();
+        let mut document = input.document().unwrap();
+        let png = tiny_png(
+            2,
+            2,
+            &[
+                255, 0, 0, 255, 0, 255, 0, 200, 0, 0, 255, 255, 255, 255, 255, 255,
+            ],
+        );
+        let mutation = FieldMutation {
+            icon_artworks: vec![IconArtwork::new(0, png)
+                .with_format("png")
+                .with_name("logo")],
+            ..FieldMutation::new("button")
+        };
+        apply_field_mutation(&mut document, &mutation).unwrap();
+        let fields = document_form_fields(&document);
+        let button_id = fields
+            .iter()
+            .find(|field| field.name == "button")
+            .and_then(|field| field.object_id)
+            .unwrap();
+        let dict = document.get_dictionary(button_id).unwrap();
+        let mk = resolve(&document, dict.get(b"MK").unwrap())
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        let icon_ref = mk.get(b"I").unwrap().as_reference().unwrap();
+        let icon_form = document.get_object(icon_ref).unwrap().as_stream().unwrap();
+        assert_eq!(
+            icon_form.dict.get(b"Subtype").unwrap().as_name().unwrap(),
+            b"Form"
+        );
+        let resources = icon_form.dict.get(b"Resources").unwrap().as_dict().unwrap();
+        let xobjects = resources.get(b"XObject").unwrap().as_dict().unwrap();
+        let image_ref = xobjects.get(b"Im0").unwrap().as_reference().unwrap();
+        let image = document.get_object(image_ref).unwrap().as_stream().unwrap();
+        assert_eq!(image.dict.get(b"Width").unwrap().as_i64().unwrap(), 2);
+        assert_eq!(
+            image.dict.get(b"ColorSpace").unwrap().as_name().unwrap(),
+            b"DeviceRGB"
+        );
+        assert_eq!(
+            image.dict.get(b"Filter").unwrap().as_name().unwrap(),
+            b"FlateDecode"
+        );
+        assert!(
+            image.dict.has(b"SMask"),
+            "semi-transparent pixel keeps SMask"
+        );
+        let normal = widget_ap_stream(&document, button_id);
+        assert_eq!(
+            normal.dict.get(b"BBox").unwrap().as_array().unwrap()[2]
+                .as_float()
+                .unwrap(),
+            100.0
+        );
+        let content = String::from_utf8_lossy(&normal.get_plain_content().unwrap()).into_owned();
+        assert!(content.contains("/Ico0 Do"), "{content}");
+        let ap_resources = normal.dict.get(b"Resources").unwrap().as_dict().unwrap();
+        let ap_xobjects = ap_resources.get(b"XObject").unwrap().as_dict().unwrap();
+        assert_eq!(
+            ap_xobjects.get(b"Ico0").unwrap().as_reference().unwrap(),
+            icon_ref
+        );
+
+        let full = write_with_form_state(&input, &[], &[mutation.clone()], false, false).unwrap();
+        let reloaded = PdfFile::from_bytes(full).document().unwrap();
+        let (reloaded_button, _) = find_fillable_field(&reloaded, "button").unwrap();
+        let ap = widget_ap_stream(&reloaded, reloaded_button);
+        let content = String::from_utf8_lossy(&ap.get_plain_content().unwrap()).into_owned();
+        assert!(content.contains("/Ico0 Do"), "{content}");
+
+        let incremental = write_with_form_state(&input, &[], &[mutation], false, true).unwrap();
+        assert!(incremental.starts_with(&input.bytes));
+        let reloaded = PdfFile::from_bytes(incremental).document().unwrap();
+        let (reloaded_button, _) = find_fillable_field(&reloaded, "button").unwrap();
+        let dict = reloaded.get_dictionary(reloaded_button).unwrap();
+        let mk = resolve(&reloaded, dict.get(b"MK").unwrap())
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        assert!(mk.get(b"I").unwrap().as_reference().is_ok());
+    }
+
+    #[test]
+    fn widget_icon_artwork_accepts_raw_rgba_bytes() {
+        let input = form_fixture();
+        let mut document = input.document().unwrap();
+        let mutation = FieldMutation {
+            widgets: vec![WidgetMutation {
+                icon_artwork: Some(IconArtwork {
+                    face: 1,
+                    bytes: vec![255, 0, 0, 128, 0, 255, 0, 255],
+                    format: "raw-rgba".to_string(),
+                    width: Some(2),
+                    height: Some(1),
+                    name: None,
+                }),
+                ..WidgetMutation::new(0)
+            }],
+            ..FieldMutation::new("button")
+        };
+        apply_field_mutation(&mut document, &mutation).unwrap();
+        let (button_id, _) = find_fillable_field(&document, "button").unwrap();
+        let dict = document.get_dictionary(button_id).unwrap();
+        let mk = resolve(&document, dict.get(b"MK").unwrap())
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        assert!(mk.get(b"RI").unwrap().as_reference().is_ok());
+        let ap = resolve(&document, dict.get(b"AP").unwrap()).unwrap();
+        assert!(ap
+            .as_dict()
+            .unwrap()
+            .get(b"R")
+            .unwrap()
+            .as_reference()
+            .is_ok());
+        let rollover = resolve(&document, ap.as_dict().unwrap().get(b"R").unwrap())
+            .unwrap()
+            .as_stream()
+            .unwrap();
+        let content = String::from_utf8_lossy(&rollover.get_plain_content().unwrap()).into_owned();
+        assert!(content.contains("/Ico0 Do"), "{content}");
+    }
+
+    #[test]
+    fn widget_rect_and_rotation_regenerate_text_choice_and_button_appearances() {
+        let input = form_fixture();
+        let mut document = input.document().unwrap();
+        let mutation = FieldMutation {
+            widgets: vec![WidgetMutation {
+                rect: Some([10.0, 20.0, 210.0, 80.0]),
+                rotation: Some(90),
+                ..WidgetMutation::new(0)
+            }],
+            ..FieldMutation::new("rich")
+        };
+        apply_field_mutation(&mut document, &mutation).unwrap();
+        let dict = field_dict(&document, "rich");
+        let rect = dict.get(b"Rect").unwrap().as_array().unwrap();
+        let values: Vec<f32> = rect
+            .iter()
+            .map(|value| value.as_float().unwrap() as f32)
+            .collect();
+        assert_eq!(values, vec![10.0, 20.0, 210.0, 80.0]);
+        let mk = dict.get(b"MK").unwrap().as_dict().unwrap();
+        assert_eq!(mk.get(b"R").unwrap().as_i64().unwrap(), 90);
+        let ap = widget_ap_stream(&document, find_fillable_field(&document, "rich").unwrap().0);
+        let bbox = ap.dict.get(b"BBox").unwrap().as_array().unwrap();
+        assert_eq!(bbox[2].as_float().unwrap(), 200.0);
+        assert_eq!(bbox[3].as_float().unwrap(), 60.0);
+        let content = String::from_utf8_lossy(&ap.get_plain_content().unwrap()).into_owned();
+        assert!(content.contains("0 1 -1 0 200.00 0 cm"), "{content}");
+        assert!(content.contains("(old) Tj"), "{content}");
+
+        let button = FieldMutation {
+            widgets: vec![WidgetMutation {
+                rect: Some([0.0, 0.0, 120.0, 40.0]),
+                rotation: Some(180),
+                ..WidgetMutation::new(0)
+            }],
+            ..FieldMutation::new("button")
+        };
+        apply_field_mutation(&mut document, &button).unwrap();
+        let button_id = find_fillable_field(&document, "button").unwrap().0;
+        let ap = widget_ap_stream(&document, button_id);
+        let content = String::from_utf8_lossy(&ap.get_plain_content().unwrap()).into_owned();
+        assert!(content.contains("-1 0 0 -1 120.00 40.00 cm"), "{content}");
+        assert!(content.contains("(Old) Tj"), "{content}");
+
+        let full = write_with_form_state(&input, &[], &[mutation.clone()], false, false).unwrap();
+        let reloaded = PdfFile::from_bytes(full).document().unwrap();
+        let (rich_id, _) = find_fillable_field(&reloaded, "rich").unwrap();
+        let dict = reloaded.get_dictionary(rich_id).unwrap();
+        assert_eq!(
+            dict.get(b"MK")
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get(b"R")
+                .unwrap()
+                .as_i64()
+                .unwrap(),
+            90
+        );
+        let rect = dict.get(b"Rect").unwrap().as_array().unwrap();
+        assert_eq!(rect[2].as_float().unwrap(), 210.0);
+        let incremental = write_with_form_state(&input, &[], &[mutation], false, true).unwrap();
+        assert!(incremental.starts_with(&input.bytes));
+        let reloaded = PdfFile::from_bytes(incremental).document().unwrap();
+        let (rich_id, _) = find_fillable_field(&reloaded, "rich").unwrap();
+        let dict = reloaded.get_dictionary(rich_id).unwrap();
+        assert_eq!(
+            dict.get(b"Rect").unwrap().as_array().unwrap()[3]
+                .as_float()
+                .unwrap(),
+            80.0
+        );
+    }
+
+    #[test]
+    fn geometry_and_rotation_mutations_are_ignored_on_read_only_fields() {
+        let mut input_doc = form_fixture().document().unwrap();
+        let button_id = find_fillable_field(&input_doc, "button").unwrap().0;
+        input_doc
+            .get_dictionary_mut(button_id)
+            .unwrap()
+            .set("Ff", Object::Integer((1 << 16) | 1));
+        let mut bytes = Vec::new();
+        input_doc.save_to(&mut bytes).unwrap();
+        let input = PdfFile::from_bytes(bytes);
+        let mut document = input.document().unwrap();
+        apply_field_mutation(
+            &mut document,
+            &FieldMutation {
+                widgets: vec![WidgetMutation {
+                    rect: Some([0.0, 0.0, 50.0, 20.0]),
+                    rotation: Some(270),
+                    caption: Some("Readonly".to_string()),
+                    ..WidgetMutation::new(0)
+                }],
+                ..FieldMutation::new("button")
+            },
+        )
+        .unwrap();
+        let button_id = find_fillable_field(&document, "button").unwrap().0;
+        let dict = document.get_dictionary(button_id).unwrap();
+        let rect = dict.get(b"Rect").unwrap().as_array().unwrap();
+        assert_eq!(rect[0].as_float().unwrap(), 50.0);
+        assert_eq!(rect[2].as_float().unwrap(), 150.0);
+        let mk = dict.get(b"MK").unwrap().as_dict().unwrap();
+        assert!(mk.get(b"R").is_err());
+        assert_eq!(
+            mk.get(b"CA").unwrap().as_str().unwrap(),
+            b"Readonly".as_slice()
+        );
+    }
+
+    #[test]
+    fn invalid_widget_rect_or_rotation_is_rejected() {
+        let input = form_fixture();
+        let mut document = input.document().unwrap();
+        let error = apply_field_mutation(
+            &mut document,
+            &FieldMutation {
+                widgets: vec![WidgetMutation {
+                    rect: Some([10.0, 10.0, 10.0, 20.0]),
+                    ..WidgetMutation::new(0)
+                }],
+                ..FieldMutation::new("rich")
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("positive width"), "{error}");
+        let error = apply_field_mutation(
+            &mut document,
+            &FieldMutation {
+                widgets: vec![WidgetMutation {
+                    rotation: Some(45),
+                    ..WidgetMutation::new(0)
+                }],
+                ..FieldMutation::new("rich")
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("multiple of 90"), "{error}");
+    }
+
+    #[test]
+    fn empty_rich_value_mutation_clears_rv_and_derived_v() {
+        let input = form_fixture();
+        let mut document = input.document().unwrap();
+        apply_field_mutation(
+            &mut document,
+            &FieldMutation {
+                rich_value: Some(Vec::new()),
+                ..FieldMutation::new("rich")
+            },
+        )
+        .unwrap();
+        let dict = field_dict(&document, "rich");
+        assert!(dict.get(b"RV").is_err());
+        assert!(dict.get(b"V").is_err());
+        let content = appearance_content(&document, "rich");
+        assert!(!content.contains("(old) Tj"), "{content}");
     }
 }
