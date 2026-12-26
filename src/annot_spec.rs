@@ -356,6 +356,14 @@ pub fn apply_annotation_spec(
                     .get("contents")
                     .and_then(|value| value.as_str())
                     .map(str::to_string),
+                author: entry
+                    .get("author")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string),
+                name: entry
+                    .get("name")
+                    .and_then(|value| value.as_str())
+                    .map(str::to_string),
                 rect: entry.get("rect").map(json_rect).transpose()?,
                 strokes: entry
                     .get("strokes")
