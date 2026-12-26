@@ -901,6 +901,9 @@ pub fn apply_field_mutation(
     document: &mut Document,
     mutation: &FieldMutation,
 ) -> Result<(), String> {
+    if mutation.remove_field {
+        return remove_form_field(document, &mutation.name);
+    }
     let (field_id, _) = find_fillable_field(document, &mutation.name)?;
     let field_type = inherited_name(document, field_id, b"FT").unwrap_or_default();
     let is_button = field_type.as_slice() == b"Btn";
@@ -1529,11 +1532,14 @@ pub fn write_with_document_state_and_info(
         .map_err(|error| WriteError::Parse(error.to_string()))?;
     let original = incremental.then(|| document.clone());
     apply_page_edits(&mut document, page_edits).map_err(WriteError::Edit)?;
-    let protected: std::collections::BTreeSet<String> = assignments
+    let mut protected: std::collections::BTreeSet<String> = assignments
         .iter()
         .filter(|assignment| named_field_read_only(&document, &assignment.name))
         .map(|assignment| assignment.name.clone())
         .collect();
+    for mutation in mutations.iter().filter(|mutation| mutation.remove_field) {
+        protected.insert(mutation.name.clone());
+    }
     apply_field_mutations(&mut document, mutations).map_err(WriteError::Edit)?;
     crate::form_ocg::apply_ocg_states(&mut document, ocg_states).map_err(WriteError::Edit)?;
     for assignment in assignments {
@@ -1621,6 +1627,169 @@ fn apply_page_box_edits(document: &mut Document, edits: &[PageBoxEdit]) -> Resul
                 continue;
             };
             dictionary_mut(document, *page_id)?.set(key.as_bytes().to_vec(), rect.clone());
+        }
+    }
+    Ok(())
+}
+
+fn remove_form_field(document: &mut Document, name: &str) -> Result<(), String> {
+    let (field_id, _) = find_fillable_field(document, name)?;
+    let widget_ids = mutation_widget_ids(document, field_id);
+    let mut remove_ids = vec![field_id];
+    let mut current = field_id;
+    for _ in 0..32 {
+        let parent = document
+            .get_dictionary(current)
+            .ok()
+            .and_then(|dict| dict.get(b"Parent").ok())
+            .and_then(|object| object.as_reference().ok());
+        if let Some(parent_id) = parent {
+            remove_array_reference(document, parent_id, b"Kids", current)?;
+            if array_object_len(document, parent_id, b"Kids")? == 0 {
+                if !remove_ids.contains(&parent_id) {
+                    remove_ids.push(parent_id);
+                }
+                current = parent_id;
+                continue;
+            }
+            break;
+        }
+        remove_acrofom_field_reference(document, current)?;
+        break;
+    }
+    remove_widget_annotations(document, &widget_ids)?;
+    for widget_id in widget_ids {
+        if !remove_ids.contains(&widget_id) {
+            remove_ids.push(widget_id);
+        }
+    }
+    for id in remove_ids {
+        document.objects.remove(&id);
+    }
+    Ok(())
+}
+
+fn array_object_len(
+    document: &Document,
+    holder_id: ObjectId,
+    key: &[u8],
+) -> Result<usize, String> {
+    let dict = document
+        .get_dictionary(holder_id)
+        .map_err(|error| format!("field array holder: {error}"))?;
+    let Some(value) = dict.get(key).ok() else {
+        return Ok(0);
+    };
+    let array = match value {
+        Object::Reference(id) => document
+            .get_object(*id)
+            .map_err(|error| format!("field array: {error}"))?
+            .as_array()
+            .map_err(|error| format!("field array: {error}"))?,
+        other => other
+            .as_array()
+            .map_err(|error| format!("field array: {error}"))?,
+    };
+    Ok(array.len())
+}
+
+fn remove_array_reference(
+    document: &mut Document,
+    holder_id: ObjectId,
+    key: &[u8],
+    target: ObjectId,
+) -> Result<(), String> {
+    let value = document
+        .get_dictionary(holder_id)
+        .map_err(|error| format!("field array holder: {error}"))?
+        .get(key)
+        .ok()
+        .cloned();
+    match value {
+        Some(Object::Reference(array_id)) => {
+            if let Ok(Object::Array(array)) = document.get_object_mut(array_id) {
+                array.retain(|item| item.as_reference().ok() != Some(target));
+            }
+        }
+        Some(Object::Array(mut array)) => {
+            array.retain(|item| item.as_reference().ok() != Some(target));
+            dictionary_mut(document, holder_id)?.set(key.to_vec(), Object::Array(array));
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn remove_acrofom_field_reference(document: &mut Document, target: ObjectId) -> Result<(), String> {
+    let acroform = document
+        .catalog()
+        .ok()
+        .and_then(|catalog| catalog.get(b"AcroForm").ok().cloned());
+    match acroform {
+        Some(Object::Reference(id)) => remove_array_reference(document, id, b"Fields", target),
+        Some(Object::Dictionary(dict)) => {
+            let fields = dict.get(b"Fields").ok().cloned();
+            match fields {
+                Some(Object::Reference(array_id)) => {
+                    if let Ok(Object::Array(array)) = document.get_object_mut(array_id) {
+                        array.retain(|item| item.as_reference().ok() != Some(target));
+                    }
+                    Ok(())
+                }
+                Some(Object::Array(mut array)) => {
+                    array.retain(|item| item.as_reference().ok() != Some(target));
+                    let catalog = document
+                        .catalog_mut()
+                        .map_err(|error| format!("catalog: {error}"))?;
+                    if let Ok(Object::Dictionary(acroform)) = catalog.get_mut(b"AcroForm") {
+                        acroform.set("Fields", Object::Array(array));
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+        _ => Err("document has no /AcroForm".to_string()),
+    }
+}
+
+fn remove_widget_annotations(
+    document: &mut Document,
+    widget_ids: &[ObjectId],
+) -> Result<(), String> {
+    if widget_ids.is_empty() {
+        return Ok(());
+    }
+    let pages: Vec<ObjectId> = document.get_pages().values().copied().collect();
+    for page_id in pages {
+        let annots = document
+            .get_dictionary(page_id)
+            .ok()
+            .and_then(|page| page.get(b"Annots").ok().cloned());
+        match annots {
+            Some(Object::Reference(array_id)) => {
+                if let Ok(Object::Array(array)) = document.get_object_mut(array_id) {
+                    array.retain(|item| {
+                        item.as_reference()
+                            .ok()
+                            .is_none_or(|id| !widget_ids.contains(&id))
+                    });
+                }
+            }
+            Some(Object::Array(mut array)) => {
+                array.retain(|item| {
+                    item.as_reference()
+                        .ok()
+                        .is_none_or(|id| !widget_ids.contains(&id))
+                });
+                let page = dictionary_mut(document, page_id)?;
+                if array.is_empty() {
+                    page.remove(b"Annots");
+                } else {
+                    page.set("Annots", Object::Array(array));
+                }
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -3291,6 +3460,35 @@ mod tests {
         assert_eq!(info.pages[1].page_box.media.right, 100_000_000);
         assert_eq!(info.pages[2].page_box.media.right, 150_000_000);
         assert_eq!(info.pages[2].page_box.media.top, 250_000_000);
+    }
+
+    #[test]
+    fn remove_field_mutation_removes_field_and_annotation() {
+        let input = form_fixture();
+        let mut document = input.document().unwrap();
+        let (rich_id, _) = find_fillable_field(&document, "rich").unwrap();
+        let mutation = FieldMutation {
+            remove_field: true,
+            ..FieldMutation::new("rich")
+        };
+        apply_field_mutation(&mut document, &mutation).unwrap();
+        assert!(find_fillable_field(&document, "rich").is_err());
+        assert!(!document.objects.contains_key(&rich_id));
+        let page = document.get_pages().values().copied().next().unwrap();
+        let annots = document
+            .get_dictionary(page)
+            .unwrap()
+            .get(b"Annots")
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(annots.len(), 3);
+        assert!(annots.iter().all(|item| item.as_reference().ok() != Some(rich_id)));
+        let bytes = write_with_form_state(&input, &[], &[mutation], false, false).unwrap();
+        let reloaded = PdfFile::from_bytes(bytes).document().unwrap();
+        assert!(find_fillable_field(&reloaded, "rich").is_err());
+        let fields = torcular_content::document_form_fields(&reloaded);
+        assert!(fields.iter().all(|field| field.name != "rich"));
     }
 
     #[test]
