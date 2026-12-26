@@ -136,6 +136,70 @@ fn embed_raw_image(
     Ok((image_id, width, height))
 }
 
+fn jpeg_precision(data: &[u8]) -> Option<u8> {
+    let mut index = 2usize;
+    while index + 4 <= data.len() {
+        if data[index] != 0xFF {
+            index += 1;
+            continue;
+        }
+        let marker = data[index + 1];
+        index += 2;
+        if marker == 0xD8 || marker == 0xD9 || (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if marker == 0xDA || index + 2 > data.len() {
+            break;
+        }
+        let length = usize::from(u16::from_be_bytes([data[index], data[index + 1]]));
+        if length < 2 || index + length > data.len() {
+            break;
+        }
+        if matches!(
+            marker,
+            0xC0 | 0xC1 | 0xC2 | 0xC3 | 0xC5 | 0xC6 | 0xC7 | 0xC9 | 0xCA | 0xCB | 0xCD | 0xCE | 0xCF
+        ) {
+            return data.get(index + 2).copied();
+        }
+        index += length;
+    }
+    None
+}
+
+fn embed_raw_image_16(
+    document: &mut Document,
+    width: u32,
+    height: u32,
+    color_space: &str,
+    samples: Vec<u8>,
+    channels: usize,
+) -> Result<(ObjectId, u32, u32), String> {
+    if width == 0 || height == 0 {
+        return Err("icon image has zero dimensions".to_string());
+    }
+    let pixels = (width as usize)
+        .checked_mul(height as usize)
+        .ok_or_else(|| "icon image dimensions overflow".to_string())?;
+    if pixels > 16_777_216 {
+        return Err("icon image is larger than the 16 megapixel limit".to_string());
+    }
+    if samples.len() != pixels * channels * 2 {
+        return Err("icon raw 16-bit pixel byte count does not match its dimensions".to_string());
+    }
+    let dict = dictionary! {
+        "Type" => Object::Name(b"XObject".to_vec().into()),
+        "Subtype" => Object::Name(b"Image".to_vec().into()),
+        "Width" => i64::from(width),
+        "Height" => i64::from(height),
+        "ColorSpace" => Object::Name(color_space.as_bytes().to_vec().into()),
+        "BitsPerComponent" => 16,
+        "Filter" => Object::Name(b"FlateDecode".to_vec().into()),
+    };
+    let content = flate_compress(&samples)?;
+    let image_id = document.add_object(Stream::new(dict, content));
+    Ok((image_id, width, height))
+}
+
 fn embed_jpeg_image(document: &mut Document, data: &[u8]) -> Result<(ObjectId, u32, u32), String> {
     if !data.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Err("icon JPEG has no FF D8 FF magic".to_string());
@@ -147,6 +211,36 @@ fn embed_jpeg_image(document: &mut Document, data: &[u8]) -> Result<(ObjectId, u
     let info = decoder
         .info()
         .ok_or_else(|| "icon JPEG header has no image info".to_string())?;
+    if jpeg_precision(data).is_some_and(|precision| precision > 8) {
+        let width = u32::from(info.width);
+        let height = u32::from(info.height);
+        let pixels = (width as usize)
+            .checked_mul(height as usize)
+            .ok_or_else(|| "icon image dimensions overflow".to_string())?;
+        if pixels > 16_777_216 {
+            return Err("icon image is larger than the 16 megapixel limit".to_string());
+        }
+        let decoded = decoder
+            .decode()
+            .map_err(|error| format!("icon high-bit-depth JPEG decode failed: {error}"))?;
+        let channels = match (decoded.len() == pixels * 2, decoded.len() == pixels * 6, decoded.len() == pixels * 8) {
+            (true, _, _) => 1,
+            (_, true, _) => 3,
+            (_, _, true) => 4,
+            _ => return Err("icon high-bit-depth JPEG decoded sample count is truncated".to_string()),
+        };
+        let color_space = match channels {
+            1 => "DeviceGray",
+            3 => "DeviceRGB",
+            _ => "DeviceCMYK",
+        };
+        let mut samples = Vec::with_capacity(decoded.len());
+        for chunk in decoded.chunks_exact(2) {
+            let value = u16::from_ne_bytes([chunk[0], chunk[1]]);
+            samples.extend_from_slice(&value.to_be_bytes());
+        }
+        return embed_raw_image_16(document, width, height, color_space, samples, channels);
+    }
     if info.pixel_format == jpeg_decoder::PixelFormat::CMYK32 {
         let width = u32::from(info.width);
         let height = u32::from(info.height);
@@ -4866,6 +4960,61 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.to_string().contains("multiple of 90"), "{error}");
+    }
+
+    #[test]
+    fn icon_artwork_accepts_16_bit_lossless_gray_jpeg() {
+        let jpeg: Vec<u8> = vec![
+            0xFF, 0xD8, 0xFF, 0xC3, 0x00, 0x0B, 0x10, 0x00, 0x01, 0x00, 0x01, 0x01, 0x01, 0x11,
+            0x00, 0xFF, 0xC4, 0x00, 0x14, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF, 0xDA, 0x00, 0x08,
+            0x01, 0x01, 0x00, 0x01, 0x00, 0x00, 0x7F, 0xFF, 0xD9,
+        ];
+        let input = form_fixture();
+        let mut document = input.document().unwrap();
+        apply_field_mutation(
+            &mut document,
+            &FieldMutation {
+                icon_artworks: vec![IconArtwork::new(0, jpeg)],
+                ..FieldMutation::new("button")
+            },
+        )
+        .unwrap();
+        let (button_id, _) = find_fillable_field(&document, "button").unwrap();
+        let dict = document.get_dictionary(button_id).unwrap();
+        let mk = resolve(&document, dict.get(b"MK").unwrap())
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        let icon_ref = mk.get(b"I").unwrap().as_reference().unwrap();
+        let icon_form = document.get_object(icon_ref).unwrap().as_stream().unwrap();
+        let resources = icon_form.dict.get(b"Resources").unwrap().as_dict().unwrap();
+        let image_ref = resources
+            .get(b"XObject")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"Im0")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let image = document.get_object(image_ref).unwrap().as_stream().unwrap();
+        assert_eq!(image.dict.get(b"Width").unwrap().as_i64().unwrap(), 1);
+        assert_eq!(image.dict.get(b"Height").unwrap().as_i64().unwrap(), 1);
+        assert_eq!(
+            image.dict.get(b"BitsPerComponent").unwrap().as_i64().unwrap(),
+            16
+        );
+        assert_eq!(
+            image.dict.get(b"ColorSpace").unwrap().as_name().unwrap(),
+            b"DeviceGray"
+        );
+        use std::io::Read;
+        let mut plain = Vec::new();
+        flate2::read::ZlibDecoder::new(image.content.as_slice())
+            .read_to_end(&mut plain)
+            .unwrap();
+        assert_eq!(plain, vec![0x80, 0x00]);
     }
 
     #[test]
