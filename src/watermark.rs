@@ -502,8 +502,10 @@ pub fn apply_image_watermark(
         crate::form_mutate::embed_png_bytes(document, bytes)?
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
         crate::form_mutate::embed_jpeg_image(document, bytes)?
+    } else if bytes.starts_with(b"%PDF-") {
+        embed_pdf_watermark_page(document, bytes, edit.source_page)?
     } else {
-        return Err("watermark file must be a PNG or JPEG image".to_string());
+        return Err("watermark file must be a PNG, JPEG or PDF".to_string());
     };
     if pixel_width == 0 || pixel_height == 0 {
         return Err("watermark image has zero dimensions".to_string());
@@ -605,6 +607,95 @@ pub fn apply_image_watermark(
         add_page_content(document, page_id, content.as_bytes(), edit.on_top)?;
     }
     Ok(())
+}
+
+fn embed_pdf_watermark_page(
+    document: &mut Document,
+    bytes: &[u8],
+    source_page: u32,
+) -> Result<(ObjectId, u32, u32), String> {
+    let source = PdfFile::from_bytes(bytes.to_vec())
+        .document()
+        .map_err(|error| format!("watermark PDF source: {error}"))?;
+    let pages = source.get_pages();
+    let page_number = source_page
+        .checked_add(1)
+        .ok_or_else(|| "watermark PDF source page overflow".to_string())?;
+    let page_id = pages
+        .get(&page_number)
+        .copied()
+        .ok_or_else(|| format!("watermark PDF source page {source_page} is out of range"))?;
+    let bbox = inherited_box(&source, page_id, b"CropBox")
+        .or_else(|| inherited_box(&source, page_id, b"MediaBox"))
+        .unwrap_or([0.0, 0.0, 612.0, 792.0]);
+    let width = bbox[2] - bbox[0];
+    let height = bbox[3] - bbox[1];
+    if width <= 0.0 || height <= 0.0 {
+        return Err("watermark PDF source page has no area".to_string());
+    }
+    let resources = inherited_value(&source, page_id, b"Resources")
+        .map(|value| crate::pages::copy_imported_value(document, &source, &value))
+        .transpose()
+        .map_err(|error| format!("watermark PDF resources: {error}"))?
+        .unwrap_or_else(|| Object::Dictionary(Dictionary::new()));
+    let content = source.get_page_content(page_id);
+    let mut form_content = format!(
+        "q\n{:.9} 0 0 {:.9} {:.9} {:.9} cm\n",
+        1.0 / width,
+        1.0 / height,
+        -bbox[0] / width,
+        -bbox[1] / height,
+    )
+    .into_bytes();
+    form_content.extend_from_slice(&content);
+    form_content.extend_from_slice(b"\nQ\n");
+    let form_id = document.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "FormType" => 1,
+            "BBox" => vec![0.into(), 0.into(), 1.into(), 1.into()],
+            "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), 0.into(), 0.into()],
+            "Resources" => resources,
+        },
+        form_content,
+    ));
+    Ok((form_id, width.ceil().max(1.0) as u32, height.ceil().max(1.0) as u32))
+}
+
+fn inherited_value(document: &Document, page_id: ObjectId, key: &[u8]) -> Option<Object> {
+    let mut current = Some(page_id);
+    for _ in 0..64 {
+        let id = current?;
+        let dict = document.get_dictionary(id).ok()?;
+        if let Some(value) = dict.get_opt(key) {
+            return match value {
+                Object::Reference(target) => document.get_object(*target).ok().cloned(),
+                other => Some(other.clone()),
+            };
+        }
+        current = dict.get(b"Parent").ok().and_then(|value| value.as_reference().ok());
+    }
+    None
+}
+
+fn inherited_box(document: &Document, page_id: ObjectId, key: &[u8]) -> Option<[f64; 4]> {
+    let Object::Array(values) = inherited_value(document, page_id, key)? else {
+        return None;
+    };
+    if values.len() < 4 {
+        return None;
+    }
+    let number = |index: usize| -> Option<f64> {
+        let value = values.get(index)?;
+        value
+            .as_float()
+            .ok()
+            .map(f64::from)
+            .or_else(|| value.as_i64().ok().map(|n| n as f64))
+    };
+    let (a, b, c, d) = (number(0)?, number(1)?, number(2)?, number(3)?);
+    Some([a.min(c), b.min(d), a.max(c), b.max(d)])
 }
 
 fn attach_image_resources(
@@ -795,6 +886,7 @@ mod tests {
             on_top: true,
             on_screen: true,
             on_print: true,
+            source_page: 0,
             rotation: 0.0,
             opacity: 0.5,
             scale: 100.0,
@@ -827,7 +919,7 @@ mod tests {
         assert!(text.contains("100.000000 0 0 100.000000 -50.000000 -50.000000 cm"));
         assert!(text.contains(" Do\nQ\nEMC\n"));
         let error = apply_image_watermark(&mut document, &edit, b"not an image").unwrap_err();
-        assert!(error.contains("PNG or JPEG"));
+        assert!(error.contains("PNG, JPEG or PDF"));
     }
 
     #[test]
@@ -870,6 +962,106 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(body).unwrap();
         assert!(text.starts_with(&format!("/OC /{name} BDC\n")));
+    }
+
+    #[test]
+    fn pdf_watermark_embeds_source_page_as_form_xobject() {
+        let mut source = Document::with_version("1.7");
+        let font = source.add_object(dictionary! {
+            "Type" => "Font",
+            "Subtype" => "Type1",
+            "BaseFont" => "Helvetica",
+        });
+        let source_content = source.add_object(Stream::new(
+            dictionary! {},
+            b"q 0 0 1 rg 10 20 100 50 re f Q\n".to_vec(),
+        ));
+        let source_page = source.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => 0,
+            "MediaBox" => vec![10.into(), 20.into(), 310.into(), 420.into()],
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => font } },
+            "Contents" => source_content,
+        });
+        let source_pages = source.add_object(dictionary! {
+            "Type" => "Pages",
+            "Kids" => vec![Object::Reference(source_page)],
+            "Count" => 1,
+        });
+        source.get_dictionary_mut(source_page).unwrap().set("Parent", source_pages);
+        let source_catalog = source.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => source_pages,
+        });
+        source.trailer.set("Root", source_catalog);
+        let mut bytes = Vec::new();
+        source.save_to(&mut bytes).unwrap();
+
+        let (mut document, page) = fixture();
+        let edit = ImageWatermarkEdit {
+            path: "/docs/mark.pdf".to_string(),
+            start: None,
+            end: None,
+            on_top: true,
+            on_screen: true,
+            on_print: true,
+            source_page: 0,
+            rotation: 0.0,
+            opacity: 0.5,
+            scale: 100.0,
+            horiz_align: "center".to_string(),
+            vert_align: "center".to_string(),
+            horiz_offset: 0.0,
+            vert_offset: 0.0,
+            percentage: false,
+        };
+        apply_image_watermark(&mut document, &edit, &bytes).unwrap();
+        let page_dict = document.get_dictionary(page).unwrap();
+        let resources = page_dict.get(b"Resources").unwrap().as_dict().unwrap();
+        let xobjects = resources.get(b"XObject").unwrap().as_dict().unwrap();
+        let (name, xobject) = xobjects
+            .iter()
+            .find(|(name, _)| name.starts_with(b"TorcularWatermarkImage"))
+            .expect("watermark form");
+        assert!(!name.is_empty());
+        let form = document
+            .get_object(xobject.as_reference().unwrap())
+            .unwrap()
+            .as_stream()
+            .unwrap();
+        assert_eq!(form.dict.get(b"Subtype").unwrap().as_name().unwrap(), b"Form");
+        assert_eq!(form.dict.get(b"FormType").unwrap().as_i64().unwrap(), 1);
+        assert_eq!(
+            form.dict.get(b"BBox").unwrap().as_array().unwrap().len(),
+            4
+        );
+        let copied_resources = form.dict.get(b"Resources").unwrap().as_dict().unwrap();
+        let copied_fonts = copied_resources.get(b"Font").unwrap().as_dict().unwrap();
+        let copied_font = copied_fonts
+            .get(b"F1")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        assert!(document.get_dictionary(copied_font).is_ok());
+        let content = String::from_utf8(form.get_plain_content().unwrap()).unwrap();
+        assert!(content.starts_with("q\n"));
+        assert!(content.contains("0.003333333 0 0 0.002500000 -0.033333333 -0.050000000 cm"));
+        assert!(content.contains("10 20 100 50 re f"));
+        assert!(content.ends_with("Q\n"));
+        let page_contents = page_dict.get(b"Contents").unwrap().as_array().unwrap();
+        let body = document
+            .get_object(page_contents[1].as_reference().unwrap())
+            .unwrap()
+            .as_stream()
+            .unwrap()
+            .get_plain_content()
+            .unwrap();
+        assert!(String::from_utf8(body).unwrap().contains(" Do\n"));
+
+        let mut missing = edit;
+        missing.source_page = 5;
+        let error = apply_image_watermark(&mut document, &missing, &bytes).unwrap_err();
+        assert!(error.contains("out of range"));
     }
 
 }

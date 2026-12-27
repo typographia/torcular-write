@@ -741,6 +741,32 @@ fn copy_page(
     Ok(())
 }
 
+/// Deep-copies one object from `src` into `dst`, rewriting every reachable
+/// reference and leaving source page-tree nodes as null placeholders.
+pub(crate) fn copy_imported_value(
+    dst: &mut Document,
+    src: &Document,
+    value: &Object,
+) -> Result<Object, PageError> {
+    let mut src_pages = BTreeSet::new();
+    for id in src.get_pages().values() {
+        src_pages.insert(*id);
+    }
+    let mut skip = page_tree_nodes(src);
+    if let Ok(catalog) = catalog_id(src) {
+        skip.insert(catalog);
+    }
+    let named = BTreeMap::new();
+    let context = CopyContext {
+        src,
+        named: &named,
+        src_pages: &src_pages,
+        skip: &skip,
+    };
+    let mut mapping = BTreeMap::new();
+    copy_value(&context, dst, value, &mut mapping)
+}
+
 fn copy_destination_value(
     context: &CopyContext<'_>,
     dst: &mut Document,
