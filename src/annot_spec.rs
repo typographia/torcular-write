@@ -305,6 +305,14 @@ pub fn apply_annotation_spec(
                         .get("author")
                         .and_then(|value| value.as_str())
                         .map(str::to_string),
+                    nm: entry
+                        .get("name")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string),
+                    subject: entry
+                        .get("subject")
+                        .and_then(|value| value.as_str())
+                        .map(str::to_string),
                     uri: entry
                         .get("uri")
                         .and_then(|value| value.as_str())

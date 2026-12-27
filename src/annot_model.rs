@@ -784,6 +784,10 @@ pub struct NewAnnotation {
     pub flags: u32,
     pub contents: Option<String>,
     pub author: Option<String>,
+    /// `/NM` annotation name.
+    pub nm: Option<String>,
+    /// `/Subj` subject.
+    pub subject: Option<String>,
     pub uri: Option<String>,
     /// `/Name` icon for Text (Comment, Note, ...).
     pub name: Option<String>,
@@ -807,6 +811,8 @@ impl Default for NewAnnotation {
             flags: 4,
             contents: None,
             author: None,
+            nm: None,
+            subject: None,
             uri: None,
             name: None,
         }
@@ -1002,6 +1008,12 @@ pub fn create_annotation(
     }
     if let Some(author) = &spec.author {
         annot.set("T", text_string(author));
+    }
+    if let Some(name) = &spec.nm {
+        annot.set("NM", text_string(name));
+    }
+    if let Some(subject) = &spec.subject {
+        annot.set("Subj", text_string(subject));
     }
     if let Some(uri) = &spec.uri {
         annot.set(
