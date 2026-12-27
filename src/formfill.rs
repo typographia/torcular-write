@@ -1189,6 +1189,15 @@ pub(crate) fn regenerate_choice_appearance(
 /// Composites every widget appearance into its page content and removes the
 /// widget annotations.
 pub fn flatten_fields(document: &mut Document) -> Result<usize, String> {
+    flatten_fields_in_range(document, 0, u32::MAX)
+}
+
+/// Flattens widgets on the zero-based inclusive page range `start..=end`.
+pub fn flatten_fields_in_range(
+    document: &mut Document,
+    start: u32,
+    end: u32,
+) -> Result<usize, String> {
     let pages: Vec<ObjectId> = torcular_content::document_info(document)
         .map_err(|error| format!("page tree: {error}"))?
         .pages
@@ -1197,7 +1206,11 @@ pub fn flatten_fields(document: &mut Document) -> Result<usize, String> {
         .collect();
     let mut flattened = 0usize;
     let mut flattened_ids = Vec::new();
-    for page_id in pages {
+    for (page_index, page_id) in pages.into_iter().enumerate() {
+        let page_index = page_index as u32;
+        if page_index < start || page_index > end {
+            continue;
+        }
         let annot_ids: Vec<ObjectId> = match document.get_dictionary(page_id) {
             Ok(page) => match page.get(b"Annots") {
                 Ok(Object::Reference(id)) => match document.get_object(*id) {
@@ -2780,6 +2793,15 @@ mod tests {
         fill_text_field(&mut document, "name", "").unwrap();
         let content = appearance_content(&document, "name");
         assert!(!content.contains("again"), "{content}");
+    }
+
+    #[test]
+    fn flattening_a_page_range_only_touches_that_range() {
+        let input = acroform_pdf();
+        let mut document = input.document().unwrap();
+        fill_text_field(&mut document, "name", "flatten me").unwrap();
+        assert_eq!(flatten_fields_in_range(&mut document, 1, 3).unwrap(), 0);
+        assert_eq!(flatten_fields_in_range(&mut document, 0, 0).unwrap(), 1);
     }
 
     #[test]
