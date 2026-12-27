@@ -1703,6 +1703,25 @@ fn apply_page_edits(document: &mut Document, edits: &[PageEdit]) -> Result<(), S
                 crate::pages::set_page_tab_order(document, page + 1, order)
                     .map_err(|error| error.to_string())?;
             }
+            PageEdit::Transitions {
+                start,
+                end,
+                remove,
+                duration,
+                transition,
+                trans_duration,
+            } => {
+                crate::pages::set_page_transitions(
+                    document,
+                    *start,
+                    *end,
+                    *remove,
+                    *duration,
+                    transition,
+                    *trans_duration,
+                )
+                .map_err(|error| error.to_string())?;
+            }
             PageEdit::Flatten { start, end } => {
                 crate::formfill::flatten_annotations_in_range(document, *start, *end)
                     .map_err(|error| error.to_string())?;

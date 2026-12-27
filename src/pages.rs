@@ -224,6 +224,79 @@ pub fn set_page_labels(dst: &mut Document, labels: &[String]) -> Result<(), Page
     Ok(())
 }
 
+/// Sets or removes `/Trans` and `/Dur` on the zero-based inclusive page range.
+pub fn set_page_transitions(
+    dst: &mut Document,
+    start: u32,
+    end: u32,
+    remove: bool,
+    duration: f64,
+    transition: &str,
+    trans_duration: f64,
+) -> Result<(), PageError> {
+    let order: Vec<ObjectId> = dst.get_pages().values().copied().collect();
+    let dictionary = if remove || transition == "Replace" {
+        None
+    } else {
+        Some(transition_dictionary(transition, trans_duration).ok_or_else(|| {
+            PageError::Edit(format!("unsupported page transition {transition:?}"))
+        })?)
+    };
+    for page_index in start..=end {
+        let page_id = *order
+            .get(page_index as usize)
+            .ok_or(PageError::PageOutOfRange(page_index))?;
+        let page = dst.get_dictionary_mut(page_id).map_err(edit)?;
+        if duration >= 0.0 {
+            page.set("Dur", Object::Real(duration as f32));
+        } else {
+            page.remove(b"Dur");
+        }
+        match &dictionary {
+            Some(dictionary) => page.set("Trans", Object::Dictionary(dictionary.clone())),
+            None => {
+                page.remove(b"Trans");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn transition_dictionary(name: &str, duration: f64) -> Option<Dictionary> {
+    let mut dictionary = dictionary! { "D" => Object::Real(duration as f32) };
+    let (style, dimension, motion, direction) = match name {
+        "SplitHorizontalIn" => ("Split", Some("H"), Some("I"), None),
+        "SplitHorizontalOut" => ("Split", Some("H"), Some("O"), None),
+        "SplitVerticalIn" => ("Split", Some("V"), Some("I"), None),
+        "SplitVerticalOut" => ("Split", Some("V"), Some("O"), None),
+        "BlindsHorizontal" => ("Blinds", Some("H"), None, None),
+        "BlindsVertical" => ("Blinds", Some("V"), None, None),
+        "BoxIn" => ("Box", None, Some("I"), None),
+        "BoxOut" => ("Box", None, Some("O"), None),
+        "WipeRight" => ("Wipe", None, None, Some("R")),
+        "WipeLeft" => ("Wipe", None, None, Some("L")),
+        "WipeUp" => ("Wipe", None, None, Some("U")),
+        "WipeDown" => ("Wipe", None, None, Some("D")),
+        "GlitterRight" => ("Glitter", None, None, Some("R")),
+        "GlitterDown" => ("Glitter", None, None, Some("D")),
+        "GlitterRightDown" => ("Glitter", None, None, Some("RD")),
+        "Dissolve" => ("Dissolve", None, None, None),
+        "Random" => ("R", None, None, None),
+        _ => return None,
+    };
+    dictionary.set("S", Object::Name(style.bytes().collect::<Vec<_>>().into()));
+    if let Some(dimension) = dimension {
+        dictionary.set("Dm", Object::Name(dimension.bytes().collect::<Vec<_>>().into()));
+    }
+    if let Some(motion) = motion {
+        dictionary.set("M", Object::Name(motion.bytes().collect::<Vec<_>>().into()));
+    }
+    if let Some(direction) = direction {
+        dictionary.set("Di", Object::Name(direction.bytes().collect::<Vec<_>>().into()));
+    }
+    Some(dictionary)
+}
+
 /// Sets the page's `/Tabs` entry to `R`, `C` or `S`.
 pub fn set_page_tab_order(dst: &mut Document, page: u32, order: &str) -> Result<(), PageError> {
     let name = match order {
@@ -1424,6 +1497,25 @@ mod tests {
             270
         );
         assert!(set_page_rotation(&mut document, 2, 45).is_err());
+    }
+
+    #[test]
+    fn set_page_transitions_writes_dur_and_trans_dictionaries() {
+        let mut document = fixture();
+        set_page_transitions(&mut document, 0, 1, false, 5.0, "WipeRight", 2.0)
+            .expect("transitions");
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        let reloaded = torcular_syntax::PdfFile::from_bytes(bytes);
+        let document = reloaded.document().unwrap();
+        let transitions = torcular_content::document_page_transitions(&document);
+        assert_eq!(transitions.len(), 3);
+        assert_eq!(transitions[0].duration, 5.0);
+        assert_eq!(transitions[0].transition, "WipeRight");
+        assert_eq!(transitions[0].trans_duration, 2.0);
+        assert_eq!(transitions[1].transition, "WipeRight");
+        assert_eq!(transitions[2].transition, "Replace");
+        assert_eq!(transitions[2].duration, -1.0);
     }
 
     #[test]
