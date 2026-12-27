@@ -7,7 +7,7 @@
 
 use std::collections::BTreeMap;
 
-use torcular_js::OcgStateMutation;
+use torcular_js::{OcgOrderNode, OcgStateMutation};
 use torcular_syntax::lopdf::{Dictionary, Object, ObjectId};
 use torcular_syntax::Document;
 
@@ -356,6 +356,96 @@ pub fn apply_ocg_states(
     Ok(())
 }
 
+/// Applies an OCG display-order tree to `/OCProperties /D /Order`.
+pub fn apply_ocg_order(document: &mut Document, order: &[OcgOrderNode]) -> Result<(), String> {
+    let catalog_id = document
+        .trailer
+        .get(b"Root")
+        .and_then(Object::as_reference)
+        .map_err(|error| format!("catalog root: {error}"))?;
+    let catalog = document
+        .get_dictionary(catalog_id)
+        .map_err(|error| format!("catalog: {error}"))?
+        .clone();
+    let ocproperties = catalog
+        .get(b"OCProperties")
+        .ok()
+        .cloned()
+        .ok_or_else(|| "document has no OCG properties".to_string())?;
+    let (properties_id, mut properties) = match ocproperties {
+        Object::Reference(id) => (
+            Some(id),
+            document
+                .get_dictionary(id)
+                .map_err(|error| format!("OCProperties: {error}"))?
+                .clone(),
+        ),
+        Object::Dictionary(dict) => (None, dict),
+        _ => return Err("document OCG properties are not a dictionary".to_string()),
+    };
+    let names = ocg_names(document, &properties);
+    fn encode(
+        nodes: &[OcgOrderNode],
+        names: &BTreeMap<String, ObjectId>,
+    ) -> Vec<Object> {
+        let mut out = Vec::with_capacity(nodes.len());
+        for node in nodes {
+            match node {
+                OcgOrderNode::Object(name) => {
+                    if let Some(id) = names.get(name) {
+                        out.push(Object::Reference(*id));
+                    }
+                }
+                OcgOrderNode::Label(label) => {
+                    out.push(crate::metadata::text_object(label));
+                }
+                OcgOrderNode::Group(children) => {
+                    let group = encode(children, names);
+                    if !group.is_empty() {
+                        out.push(Object::Array(group));
+                    }
+                }
+            }
+        }
+        out
+    }
+    let order_array = encode(order, &names);
+    let (config_id, mut config) = match properties.get(b"D").ok().cloned() {
+        Some(Object::Reference(id)) => (
+            Some(id),
+            document
+                .get_dictionary(id)
+                .map_err(|error| format!("OCMD config: {error}"))?
+                .clone(),
+        ),
+        Some(Object::Dictionary(dict)) => (None, dict),
+        _ => (None, Dictionary::new()),
+    };
+    if order_array.is_empty() {
+        config.remove(b"Order");
+    } else {
+        config.set("Order", Object::Array(order_array));
+    }
+    if let Some(id) = config_id {
+        *document
+            .get_dictionary_mut(id)
+            .map_err(|error| format!("OCMD config: {error}"))? = config;
+    } else {
+        properties.set("D", Object::Dictionary(config));
+    }
+    if let Some(id) = properties_id {
+        *document
+            .get_dictionary_mut(id)
+            .map_err(|error| format!("OCProperties: {error}"))? = properties;
+    } else {
+        document
+            .get_dictionary_mut(catalog_id)
+            .map_err(|error| format!("catalog: {error}"))?
+            .set("OCProperties", Object::Dictionary(properties));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -573,4 +663,34 @@ mod tests {
         )
         .is_err());
     }
+    #[test]
+    fn writes_nested_ocg_order_with_labels() {
+        let (mut document, ocg_a, ocg_b, properties_id) = ocg_document();
+        apply_ocg_order(
+            &mut document,
+            &[
+                OcgOrderNode::Object("Layer B".to_string()),
+                OcgOrderNode::Group(vec![
+                    OcgOrderNode::Object("Layer A".to_string()),
+                    OcgOrderNode::Label("Section".to_string()),
+                ]),
+            ],
+        )
+        .unwrap();
+        let properties = document.get_dictionary(properties_id).unwrap().clone();
+        let config = properties.get(b"D").unwrap().as_dict().unwrap();
+        let order = config.get(b"Order").unwrap().as_array().unwrap();
+        assert_eq!(order.len(), 2);
+        assert_eq!(order[0].as_reference().unwrap(), ocg_b);
+        let group = order[1].as_array().unwrap();
+        assert_eq!(group.len(), 2);
+        assert_eq!(group[0].as_reference().unwrap(), ocg_a);
+        assert_eq!(group[1].as_str().unwrap(), b"Section");
+
+        apply_ocg_order(&mut document, &[]).unwrap();
+        let properties = document.get_dictionary(properties_id).unwrap().clone();
+        let config = properties.get(b"D").unwrap().as_dict().unwrap();
+        assert!(config.get(b"Order").is_err());
+    }
+
 }
