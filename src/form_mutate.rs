@@ -1695,6 +1695,10 @@ fn apply_page_edits(document: &mut Document, edits: &[PageEdit]) -> Result<(), S
                         .map_err(|error| error.to_string())?;
                 }
             }
+            PageEdit::Labels { labels } => {
+                crate::pages::set_page_labels(document, labels)
+                    .map_err(|error| error.to_string())?;
+            }
         }
     }
     Ok(())

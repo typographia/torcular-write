@@ -200,6 +200,28 @@ pub fn insert_blank_page(
     Ok(position as u32 + 1)
 }
 
+/// Replaces the catalog `/PageLabels` tree with explicit per-page labels.
+/// Entries are written with `/P` only, so every page displays exactly the
+/// supplied string; an empty list removes the tree and restores default
+/// numeric labels.
+pub fn set_page_labels(dst: &mut Document, labels: &[String]) -> Result<(), PageError> {
+    if labels.is_empty() {
+        dst.catalog_mut().map_err(edit)?.remove(b"PageLabels");
+        return Ok(());
+    }
+    let mut nums = Vec::with_capacity(labels.len() * 2);
+    for (index, label) in labels.iter().enumerate() {
+        nums.push(Object::Integer(index as i64));
+        let mut entry = Dictionary::new();
+        entry.set("P", Object::string_literal(label.as_str()));
+        nums.push(Object::Dictionary(entry));
+    }
+    dst.catalog_mut()
+        .map_err(edit)?
+        .set("PageLabels", dictionary! { "Nums" => Object::Array(nums) });
+    Ok(())
+}
+
 /// Sets the page's effective `/Rotate` to `rotation`, modulo 360.
 pub fn set_page_rotation(dst: &mut Document, page: u32, rotation: i32) -> Result<(), PageError> {
     if rotation % 90 != 0 {
@@ -1382,6 +1404,25 @@ mod tests {
             270
         );
         assert!(set_page_rotation(&mut document, 2, 45).is_err());
+    }
+
+    #[test]
+    fn set_page_labels_writes_explicit_display_strings() {
+        let mut document = fixture();
+        set_page_labels(
+            &mut document,
+            &["Cover".to_string(), "i".to_string(), "2".to_string()],
+        )
+        .expect("labels");
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        let reloaded = torcular_syntax::PdfFile::from_bytes(bytes);
+        let document = reloaded.document().unwrap();
+        let labels = torcular_content::document_page_labels(&document);
+        assert_eq!(
+            labels.iter().map(|label| label.label.as_str()).collect::<Vec<_>>(),
+            vec!["Cover", "i", "2"]
+        );
     }
 
     #[test]
