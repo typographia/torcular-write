@@ -203,6 +203,7 @@ pub fn apply_annotation_spec(
             | "line" | "polygon" | "polyline" => {
                 let subtype = match kind {
                     "text" | "note" => crate::annot_model::AnnotSubtype::Text,
+                    "link" => crate::annot_model::AnnotSubtype::Link,
                     "underline" => crate::annot_model::AnnotSubtype::Underline,
                     "strikeout" => crate::annot_model::AnnotSubtype::StrikeOut,
                     "squiggly" => crate::annot_model::AnnotSubtype::Squiggly,

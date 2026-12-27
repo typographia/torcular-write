@@ -55,6 +55,7 @@ impl std::error::Error for AnnotError {}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AnnotSubtype {
     Text,
+    Link,
     Underline,
     StrikeOut,
     Squiggly,
@@ -75,6 +76,7 @@ impl AnnotSubtype {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Text => "Text",
+            Self::Link => "Link",
             Self::Underline => "Underline",
             Self::StrikeOut => "StrikeOut",
             Self::Squiggly => "Squiggly",
@@ -95,6 +97,7 @@ impl AnnotSubtype {
     pub fn parse(name: &str) -> Option<Self> {
         Some(match name.trim_start_matches('/') {
             "Text" => Self::Text,
+            "Link" => Self::Link,
             "Underline" => Self::Underline,
             "StrikeOut" => Self::StrikeOut,
             "Squiggly" => Self::Squiggly,
@@ -851,6 +854,7 @@ pub fn create_annotation(
         "P" => Object::Reference(page_id),
     };
     match spec.subtype {
+        AnnotSubtype::Link => {}
         AnnotSubtype::Text => {
             annot.set("C", colour_object(&spec.colour));
             annot.set("CA", Object::Real(spec.opacity));
@@ -1102,6 +1106,7 @@ fn build_appearance_from_spec(
     let height = spec.rect[3] - spec.rect[1];
     let origin = (spec.rect[0], spec.rect[1]);
     match spec.subtype {
+        AnnotSubtype::Link => Ok(None),
         AnnotSubtype::Text => {
             let content = text_note_content(width, height, spec.colour, spec.opacity);
             let stream = appearance_form(width, height, opacity_resources(spec.opacity), content);
