@@ -5,7 +5,9 @@
 //! resources before the watermark font/ExtGState entries are inserted, so
 //! shared resource dictionaries are never mutated.
 
-use torcular_js::TextWatermarkEdit;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use torcular_js::{ImageWatermarkEdit, TextWatermarkEdit};
 use torcular_syntax::lopdf::{dictionary, Dictionary};
 use torcular_syntax::{Document, Object, ObjectId, PdfFile, Stream};
 
@@ -344,6 +346,152 @@ pub fn write_with_watermarks(
     })
 }
 
+static IMAGE_WATERMARK_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Applies one host-resolved PNG/JPEG image watermark on its page range.
+///
+/// `bytes` must already be resolved from the host file table; the writer
+/// never opens paths itself.
+pub fn apply_image_watermark(
+    document: &mut Document,
+    edit: &ImageWatermarkEdit,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let pages = document.get_pages();
+    if pages.is_empty() {
+        return Err("document has no pages for image watermark".to_string());
+    }
+    let (image_id, pixel_width, pixel_height) = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        crate::form_mutate::embed_png_bytes(document, bytes)?
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        crate::form_mutate::embed_jpeg_image(document, bytes)?
+    } else {
+        return Err("watermark file must be a PNG or JPEG image".to_string());
+    };
+    if pixel_width == 0 || pixel_height == 0 {
+        return Err("watermark image has zero dimensions".to_string());
+    }
+    let count = pages.len() as u32;
+    let (start, end) = match (edit.start, edit.end) {
+        (None, None) => (0, count - 1),
+        (Some(start), None) => (start, start),
+        (None, Some(end)) => (0, end),
+        (Some(start), Some(end)) => (start, end),
+    };
+    if start > end || start >= count || end >= count {
+        return Err(format!(
+            "watermark page range {start}..={end} is outside 0..{}",
+            count - 1
+        ));
+    }
+    let gs_id = if edit.opacity < 0.999 {
+        Some(document.add_object(dictionary! {
+            "Type" => "ExtGState",
+            "ca" => Object::Real(edit.opacity.clamp(0.0, 1.0)),
+            "CA" => Object::Real(edit.opacity.clamp(0.0, 1.0)),
+        }))
+    } else {
+        None
+    };
+    let serial = IMAGE_WATERMARK_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let resource_name = format!("TorcularWatermarkImage{serial}");
+    for index in start..=end {
+        let Some(page_id) = pages.get(&(index as u32 + 1)).copied() else {
+            continue;
+        };
+        let page_box = page_media_box(document, page_id)?;
+        let page_width = page_box[2] - page_box[0];
+        let page_height = page_box[3] - page_box[1];
+        if page_width <= 0.0 || page_height <= 0.0 {
+            return Err("page box has no area for image watermark".to_string());
+        }
+        let base_width = f64::from(pixel_width);
+        let base_height = f64::from(pixel_height);
+        let scale = if edit.scale < 0.0 {
+            (page_width * 0.9 / base_width)
+                .min(page_height * 0.9 / base_height)
+                .max(0.01)
+        } else if edit.scale > 0.0 {
+            edit.scale
+        } else {
+            1.0
+        };
+        let width = base_width * scale;
+        let height = base_height * scale;
+        let horiz_offset = if edit.percentage {
+            edit.horiz_offset / 100.0 * page_width
+        } else {
+            edit.horiz_offset
+        };
+        let vert_offset = if edit.percentage {
+            edit.vert_offset / 100.0 * page_height
+        } else {
+            edit.vert_offset
+        };
+        let center_x = match edit.horiz_align.as_str() {
+            "left" => page_box[0] + width / 2.0 + horiz_offset,
+            "right" => page_box[2] - width / 2.0 + horiz_offset,
+            _ => (page_box[0] + page_box[2]) / 2.0 + horiz_offset,
+        };
+        let center_y = match edit.vert_align.as_str() {
+            "top" => page_box[3] - height / 2.0 + vert_offset,
+            "bottom" => page_box[1] + height / 2.0 + vert_offset,
+            _ => (page_box[1] + page_box[3]) / 2.0 + vert_offset,
+        };
+        let (sin, cos) = edit.rotation.to_radians().sin_cos();
+        let mut content = String::new();
+        content.push_str("q\n");
+        if gs_id.is_some() {
+            content.push_str("/TorcularWatermarkAlpha gs\n");
+        }
+        content.push_str(&format!(
+            "{cos:.6} {sin:.6} {:.6} {cos:.6} {center_x:.6} {center_y:.6} cm\n",
+            -sin
+        ));
+        content.push_str(&format!(
+            "{width:.6} 0 0 {height:.6} {:.6} {:.6} cm\n",
+            -width / 2.0,
+            -height / 2.0
+        ));
+        content.push_str(&format!("/{resource_name} Do\nQ\n"));
+        attach_image_resources(document, page_id, &resource_name, image_id, gs_id)?;
+        add_page_content(document, page_id, content.as_bytes(), edit.on_top)?;
+    }
+    Ok(())
+}
+
+fn attach_image_resources(
+    document: &mut Document,
+    page_id: ObjectId,
+    name: &str,
+    image_id: ObjectId,
+    gs_id: Option<ObjectId>,
+) -> Result<(), String> {
+    let mut resources = inherited_resources(document, page_id)?;
+    for category in [b"Font".as_slice(), b"XObject".as_slice(), b"ExtGState".as_slice()] {
+        if let Ok(Object::Reference(id)) = resources.get(category) {
+            let copied = document
+                .get_dictionary(*id)
+                .map_err(|error| format!("watermark resource {category:?}: {error}"))?
+                .clone();
+            resources.set(category.to_vec(), Object::Dictionary(copied));
+        }
+    }
+    {
+        let xobjects = ensure_category(&mut resources, b"XObject");
+        xobjects.set(name.as_bytes().to_vec(), Object::Reference(image_id));
+    }
+    if let Some(gs_id) = gs_id {
+        let ext = ensure_category(&mut resources, b"ExtGState");
+        ext.set(WATERMARK_ALPHA.to_vec(), Object::Reference(gs_id));
+    }
+    let page = document
+        .get_dictionary_mut(page_id)
+        .map_err(|error| format!("watermark page: {error}"))?;
+    page.set("Resources", Object::Dictionary(resources));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,4 +622,47 @@ mod tests {
         let error = apply_text_watermarks(&mut document, &[watermark("中文")]).unwrap_err();
         assert!(error.contains("standard Helvetica cannot show"));
     }
+    #[test]
+    fn image_watermark_registers_xobject_and_centered_transform() {
+        let (mut document, page) = fixture();
+        let edit = ImageWatermarkEdit {
+            path: "/icons/logo.png".to_string(),
+            start: None,
+            end: None,
+            on_top: true,
+            rotation: 0.0,
+            opacity: 0.5,
+            scale: 100.0,
+            horiz_align: "center".to_string(),
+            vert_align: "center".to_string(),
+            horiz_offset: 0.0,
+            vert_offset: 0.0,
+            percentage: false,
+        };
+        apply_image_watermark(&mut document, &edit, crate::formula::TEST_PNG_1X1).unwrap();
+        let page_dict = document.get_dictionary(page).unwrap();
+        let resources = page_dict.get(b"Resources").unwrap().as_dict().unwrap();
+        let xobjects = resources.get(b"XObject").unwrap().as_dict().unwrap();
+        assert!(xobjects.iter().any(|(name, _)| name.starts_with(b"TorcularWatermarkImage")));
+        assert!(resources
+            .get(b"ExtGState")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .has(b"TorcularWatermarkAlpha"));
+        let contents = page_dict.get(b"Contents").unwrap().as_array().unwrap();
+        let body = document
+            .get_object(contents[1].as_reference().unwrap())
+            .unwrap()
+            .as_stream()
+            .unwrap()
+            .get_plain_content()
+            .unwrap();
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.contains("100.000000 0 0 100.000000 -50.000000 -50.000000 cm"));
+        assert!(text.contains(" Do\nQ\n"));
+        let error = apply_image_watermark(&mut document, &edit, b"not an image").unwrap_err();
+        assert!(error.contains("PNG or JPEG"));
+    }
+
 }

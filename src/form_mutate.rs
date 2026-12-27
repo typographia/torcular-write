@@ -215,7 +215,7 @@ fn embed_raw_image_16(
     Ok((image_id, width, height))
 }
 
-fn embed_jpeg_image(document: &mut Document, data: &[u8]) -> Result<(ObjectId, u32, u32), String> {
+pub(crate) fn embed_jpeg_image(document: &mut Document, data: &[u8]) -> Result<(ObjectId, u32, u32), String> {
     if !data.starts_with(&[0xFF, 0xD8, 0xFF]) {
         return Err("icon JPEG has no FF D8 FF magic".to_string());
     }
