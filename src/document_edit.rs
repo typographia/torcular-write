@@ -150,4 +150,262 @@ mod tests {
         .unwrap();
         assert!(document.catalog().unwrap().get(b"AA").is_err());
     }
+    #[test]
+    fn rewrites_javascript_name_tree_and_preserves_other_names() {
+        use torcular_js::DocumentScriptEdit;
+        use torcular_syntax::lopdf::dictionary;
+        let mut document = fixture();
+        document
+            .catalog_mut()
+            .unwrap()
+            .set(
+                "Names",
+                Object::Dictionary(dictionary! {
+                    "Dests" => Object::Dictionary(dictionary! {}),
+                }),
+            );
+        apply_document_scripts(
+            &mut document,
+            &[
+                DocumentScriptEdit {
+                    name: "My Code".to_string(),
+                    script: "app.beep(0);".to_string(),
+                    remove: false,
+                },
+                DocumentScriptEdit {
+                    name: "Other".to_string(),
+                    script: "app.alert(1);".to_string(),
+                    remove: false,
+                },
+            ],
+        )
+        .unwrap();
+        let names = document
+            .catalog()
+            .unwrap()
+            .get_deref(b"Names", &document)
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .clone();
+        assert!(names.get(b"Dests").is_ok());
+        let leaf = names
+            .get(b"JavaScript")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .clone();
+        let pairs = leaf.get(b"Names").unwrap().as_array().unwrap();
+        assert_eq!(pairs.len(), 4);
+        assert_eq!(pairs[0].as_str().unwrap(), b"My Code");
+        let first = document
+            .get_object(pairs[1].as_reference().unwrap())
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        assert_eq!(first.get(b"S").unwrap().as_name().unwrap(), b"JavaScript");
+        assert_eq!(first.get(b"JS").unwrap().as_str().unwrap(), b"app.beep(0);");
+        assert_eq!(pairs[2].as_str().unwrap(), b"Other");
+
+        apply_document_scripts(
+            &mut document,
+            &[
+                DocumentScriptEdit {
+                    name: "My Code".to_string(),
+                    script: "app.beep(1);".to_string(),
+                    remove: false,
+                },
+                DocumentScriptEdit {
+                    name: "Other".to_string(),
+                    script: String::new(),
+                    remove: true,
+                },
+            ],
+        )
+        .unwrap();
+        let names = document
+            .catalog()
+            .unwrap()
+            .get_deref(b"Names", &document)
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .clone();
+        let leaf = names
+            .get(b"JavaScript")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .clone();
+        let pairs = leaf.get(b"Names").unwrap().as_array().unwrap();
+        assert_eq!(pairs.len(), 2);
+        assert_eq!(pairs[0].as_str().unwrap(), b"My Code");
+        let first = document
+            .get_object(pairs[1].as_reference().unwrap())
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        assert_eq!(first.get(b"JS").unwrap().as_str().unwrap(), b"app.beep(1);");
+
+        apply_document_scripts(
+            &mut document,
+            &[DocumentScriptEdit {
+                name: "My Code".to_string(),
+                script: String::new(),
+                remove: true,
+            }],
+        )
+        .unwrap();
+        let names = document
+            .catalog()
+            .unwrap()
+            .get_deref(b"Names", &document)
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .clone();
+        assert!(names.get(b"JavaScript").is_err());
+        assert!(names.get(b"Dests").is_ok());
+    }
+
+}
+
+/// Applies document-level `/Names /JavaScript` script edits, rebuilding one
+/// sorted name-tree leaf while preserving other `/Names` categories.
+pub fn apply_document_scripts(
+    document: &mut Document,
+    edits: &[torcular_js::DocumentScriptEdit],
+) -> Result<(), String> {
+    use std::collections::BTreeMap;
+    let names_value = document
+        .catalog()
+        .ok()
+        .and_then(|catalog| catalog.get(b"Names").ok())
+        .cloned();
+    let (names_id, mut names) = match names_value {
+        Some(Object::Reference(id)) => (
+            Some(id),
+            document.get_dictionary(id).ok().cloned().unwrap_or_default(),
+        ),
+        Some(Object::Dictionary(dict)) => (None, dict),
+        _ => (None, Dictionary::new()),
+    };
+    let mut entries: BTreeMap<String, Object> = BTreeMap::new();
+    if let Some(tree) = names.get(b"JavaScript").ok() {
+        collect_script_tree(document, tree, &mut entries, 0);
+    }
+    for edit in edits {
+        if edit.name.is_empty() {
+            continue;
+        }
+        if edit.remove || edit.script.is_empty() {
+            entries.remove(&edit.name);
+        } else {
+            let mut entry = Dictionary::new();
+            entry.set("S", Object::Name(b"JavaScript".to_vec().into()));
+            entry.set("JS", crate::metadata::text_object(&edit.script));
+            let action_id = document.add_object(entry);
+            entries.insert(edit.name.clone(), Object::Reference(action_id));
+        }
+    }
+    if entries.is_empty() {
+        names.remove(b"JavaScript");
+    } else {
+        let mut sorted: Vec<(Vec<u8>, Object)> = entries
+            .into_iter()
+            .map(|(name, value)| {
+                let key = match crate::metadata::text_object(&name) {
+                    Object::String(bytes, _) => bytes.to_vec(),
+                    _ => name.into_bytes(),
+                };
+                (key, value)
+            })
+            .collect();
+        sorted.sort_by(|left, right| left.0.cmp(&right.0));
+        let mut pairs = Vec::with_capacity(sorted.len() * 2);
+        for (key, value) in sorted {
+            pairs.push(Object::String(
+                torcular_syntax::lopdf::PdfString::new(key),
+                torcular_syntax::lopdf::StringFormat::Literal,
+            ));
+            pairs.push(value);
+        }
+        let mut leaf = Dictionary::new();
+        leaf.set("Names", Object::Array(pairs));
+        names.set("JavaScript", Object::Dictionary(leaf));
+    }
+    if let Some(id) = names_id {
+        *document
+            .get_dictionary_mut(id)
+            .map_err(|error| format!("catalog Names dictionary: {error}"))? = names;
+    } else {
+        document
+            .catalog_mut()
+            .map_err(|error| format!("catalog: {error}"))?
+            .set("Names", Object::Dictionary(names));
+    }
+    Ok(())
+}
+
+fn collect_script_tree(
+    document: &Document,
+    object: &Object,
+    entries: &mut std::collections::BTreeMap<String, Object>,
+    depth: u8,
+) {
+    if depth > 16 {
+        return;
+    }
+    let resolved = match object {
+        Object::Reference(id) => document.get_object(*id).ok(),
+        other => Some(other),
+    };
+    let Some(resolved) = resolved else {
+        return;
+    };
+    match resolved {
+        Object::Dictionary(dict) => {
+            if let Ok(Object::Array(pairs)) = dict.get(b"Names") {
+                let mut index = 0usize;
+                while index + 1 < pairs.len() {
+                    let key_bytes = match &pairs[index] {
+                        Object::String(bytes, _) => Some(bytes.as_slice()),
+                        _ => None,
+                    };
+                    if let Some(key_bytes) = key_bytes {
+                        let name = torcular_content::metadata::decode_pdf_string(key_bytes);
+                        entries.insert(name, pairs[index + 1].clone());
+                    }
+                    index += 2;
+                }
+            }
+            if let Ok(Object::Array(kids)) = dict.get(b"Kids") {
+                for kid in kids {
+                    collect_script_tree(document, kid, entries, depth + 1);
+                }
+            }
+        }
+        Object::Array(pairs) => {
+            let mut index = 0usize;
+            while index + 1 < pairs.len() {
+                if let Object::String(bytes, _) = &pairs[index] {
+                    let name = torcular_content::metadata::decode_pdf_string(bytes.as_slice());
+                    entries.insert(name, pairs[index + 1].clone());
+                }
+                index += 2;
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Applies document-level JavaScript script edits and saves the result.
+pub fn write_with_document_scripts(
+    input: &PdfFile,
+    edits: &[torcular_js::DocumentScriptEdit],
+    incremental: bool,
+) -> Result<Vec<u8>, WriteError> {
+    crate::annotation::write_with_edit(input, incremental, |document| {
+        apply_document_scripts(document, edits)
+    })
 }
