@@ -2188,7 +2188,7 @@ fn flattened_counter() -> usize {
     COUNTER.fetch_add(1, Ordering::Relaxed)
 }
 
-fn register_page_xobject(
+pub(crate) fn register_page_xobject(
     document: &mut Document,
     page_id: ObjectId,
     name: &str,
@@ -2258,7 +2258,7 @@ fn register_page_xobject(
     Ok(())
 }
 
-fn append_to_page_content(
+pub(crate) fn append_to_page_content(
     document: &mut Document,
     page_id: ObjectId,
     extra: &[u8],

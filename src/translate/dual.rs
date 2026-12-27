@@ -1489,6 +1489,21 @@ pub(crate) fn translate_dual_core(
                 bold_id,
             )?;
         }
+        if let Some(analyzed_page) =
+            analysis.and_then(|analysis| analysis.page(ir.pages[page_index].index))
+        {
+            for region in &analyzed_page.regions {
+                if let Some(png) = &region.formula_png {
+                    crate::formula::append_formula_png(
+                        &mut document,
+                        clone_ids[page_index],
+                        region.bbox,
+                        png,
+                    )
+                    .map_err(WriteError::Edit)?;
+                }
+            }
+        }
         let page_report = &mut reports[page_index];
         page_report.translated = translated;
         page_report.overflowed = overflowed;

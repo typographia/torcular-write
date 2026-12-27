@@ -1876,6 +1876,68 @@ BT /F1 11 Tf 72 680 Td (It ends with a period.) Tj ET";
     }
 
     #[test]
+    fn rendered_formula_analysis_embeds_image_without_ocr_text() {
+        use torcular_layout::doc_ir::{
+            AnalyzedLine, AnalyzedPage, AnalyzedRegion, LayoutAnalysis,
+        };
+
+        let (input, font_data) = ocr_fixture();
+        let analysis = LayoutAnalysis {
+            producer: Some("test".to_string()),
+            pages: vec![AnalyzedPage {
+                page: Some(1),
+                regions: vec![AnalyzedRegion {
+                    label: "display_formula".to_string(),
+                    bbox: [100.0, 100.0, 220.0, 160.0],
+                    order: Some(0),
+                    confidence: Some(0.9),
+                    lines: vec![AnalyzedLine {
+                        bbox: [100.0, 100.0, 220.0, 160.0],
+                        text: "E = mc^2".to_string(),
+                    }],
+                    latex: Some("E = mc^2".to_string()),
+                    formula_png: Some(crate::formula::TEST_PNG_1X1.to_vec()),
+                }],
+                tables: Vec::new(),
+            }],
+        };
+        let options = TypesetOptions::default();
+        let (output, report) = translate_dual_with_layout(
+            &input,
+            font_data,
+            None,
+            None,
+            Some(&analysis),
+            &options,
+            7,
+            TranslateMock::Shift,
+        )
+        .expect("formula dual");
+        assert_eq!(report.total_paragraphs, 1);
+        assert_eq!(report.translated, 0);
+        let out_document = Document::load_mem(&output).expect("parse");
+        let clone_id = out_document.page_iter().nth(1).expect("clone page");
+        let resources = out_document
+            .get_dictionary(clone_id)
+            .unwrap()
+            .get_deref(b"Resources", &out_document)
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .clone();
+        let xobjects = resources
+            .get_deref(b"XObject", &out_document)
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .clone();
+        assert!(
+            xobjects.iter().any(|(name, _)| name.starts_with(b"TorcularFormula")),
+            "rendered formula image must be registered on the clone page"
+        );
+    }
+
+    #[test]
     fn staged_ocr_inventory_follows_analysis_reading_order() {
         use torcular_layout::doc_ir::LayoutAnalysis;
 

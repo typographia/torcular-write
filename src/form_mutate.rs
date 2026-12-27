@@ -136,6 +136,21 @@ fn embed_raw_image(
     Ok((image_id, width, height))
 }
 
+pub(crate) fn embed_png_bytes(
+    document: &mut Document,
+    data: &[u8],
+) -> Result<(ObjectId, u32, u32), String> {
+    let png = decode_png(data)?;
+    embed_raw_image(
+        document,
+        png.width,
+        png.height,
+        png.color_space,
+        png.samples,
+        png.alpha,
+    )
+}
+
 fn jpeg_precision(data: &[u8]) -> Option<u8> {
     let mut index = 2usize;
     while index + 4 <= data.len() {
