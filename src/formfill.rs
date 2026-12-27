@@ -1198,6 +1198,25 @@ pub fn flatten_fields_in_range(
     start: u32,
     end: u32,
 ) -> Result<usize, String> {
+    flatten_range(document, start, end, false)
+}
+
+/// Flattens every annotation with a normal appearance on the zero-based
+/// inclusive page range, removing both markup and widget annotations.
+pub fn flatten_annotations_in_range(
+    document: &mut Document,
+    start: u32,
+    end: u32,
+) -> Result<usize, String> {
+    flatten_range(document, start, end, true)
+}
+
+fn flatten_range(
+    document: &mut Document,
+    start: u32,
+    end: u32,
+    include_annotations: bool,
+) -> Result<usize, String> {
     let pages: Vec<ObjectId> = torcular_content::document_info(document)
         .map_err(|error| format!("page tree: {error}"))?
         .pages
@@ -1233,8 +1252,15 @@ pub fn flatten_fields_in_range(
             let Some(dict) = document.get_dictionary(annot_id).ok().cloned() else {
                 continue;
             };
-            // Invisible, hidden and NoView widgets are not painted; they stay
-            // in /Annots and /Fields (pdfium fpdf_flatten.cpp:130-160).
+            let is_widget = dict
+                .get(b"Subtype")
+                .and_then(Object::as_name)
+                .is_ok_and(|name| name == b"Widget");
+            if !is_widget && !include_annotations {
+                continue;
+            }
+            // Invisible, hidden and NoView annotations are not painted; they
+            // stay in /Annots and /Fields (pdfium fpdf_flatten.cpp:130-160).
             let flags = dict.get(b"F").and_then(Object::as_i64).unwrap_or(0);
             if flags & 0x23 != 0 {
                 continue;
@@ -1248,7 +1274,9 @@ pub fn flatten_fields_in_range(
             composite_appearance(document, page_id, appearance, rect)?;
             flattened += 1;
             page_flattened.push(annot_id);
-            flattened_ids.push(annot_id);
+            if is_widget {
+                flattened_ids.push(annot_id);
+            }
         }
         remove_widget_annots(document, page_id, &page_flattened)?;
     }

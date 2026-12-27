@@ -1700,7 +1700,7 @@ fn apply_page_edits(document: &mut Document, edits: &[PageEdit]) -> Result<(), S
                     .map_err(|error| error.to_string())?;
             }
             PageEdit::Flatten { start, end } => {
-                crate::formfill::flatten_fields_in_range(document, *start, *end)
+                crate::formfill::flatten_annotations_in_range(document, *start, *end)
                     .map_err(|error| error.to_string())?;
             }
         }
