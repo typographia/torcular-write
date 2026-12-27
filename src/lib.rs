@@ -11,6 +11,7 @@ pub mod annot_spec;
 pub mod attachments;
 mod content_edit;
 pub mod document_edit;
+pub mod watermark;
 pub mod edit;
 mod errors;
 use crate::edit::EditTransaction;
