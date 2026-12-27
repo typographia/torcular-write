@@ -10,6 +10,7 @@ pub mod annot_model;
 pub mod annot_spec;
 pub mod attachments;
 mod content_edit;
+pub mod document_edit;
 pub mod edit;
 mod errors;
 use crate::edit::EditTransaction;
