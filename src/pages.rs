@@ -39,6 +39,7 @@ pub enum PageError {
     MissingPageTree,
     PageOutOfRange(u32),
     InvalidRotation(i32),
+    InvalidTabOrder(String),
     NoDocuments,
     ObjectIdOverflow,
     Edit(String),
@@ -51,6 +52,7 @@ impl std::fmt::Display for PageError {
             Self::MissingPageTree => write!(f, "document catalog has no /Pages tree"),
             Self::PageOutOfRange(page) => write!(f, "page {page} is out of range"),
             Self::InvalidRotation(value) => write!(f, "/Rotate {value} is not a multiple of 90"),
+            Self::InvalidTabOrder(value) => write!(f, "unsupported page tab order {value:?}"),
             Self::NoDocuments => write!(f, "merge requires at least one document"),
             Self::ObjectIdOverflow => write!(f, "document has no free object id"),
             Self::Edit(message) => write!(f, "page edit failed: {message}"),
@@ -219,6 +221,24 @@ pub fn set_page_labels(dst: &mut Document, labels: &[String]) -> Result<(), Page
     dst.catalog_mut()
         .map_err(edit)?
         .set("PageLabels", dictionary! { "Nums" => Object::Array(nums) });
+    Ok(())
+}
+
+/// Sets the page's `/Tabs` entry to `R`, `C` or `S`.
+pub fn set_page_tab_order(dst: &mut Document, page: u32, order: &str) -> Result<(), PageError> {
+    let name = match order {
+        "R" | "rows" | "row" => "R",
+        "C" | "columns" | "column" => "C",
+        "S" | "structure" => "S",
+        other => return Err(PageError::InvalidTabOrder(other.to_string())),
+    };
+    let order_ids: Vec<ObjectId> = dst.get_pages().values().copied().collect();
+    let page_id = *order_ids
+        .get(page.checked_sub(1).ok_or(PageError::PageOutOfRange(page))? as usize)
+        .ok_or(PageError::PageOutOfRange(page))?;
+    dst.get_dictionary_mut(page_id)
+        .map_err(edit)?
+        .set("Tabs", Object::Name(name.bytes().collect::<Vec<_>>().into()));
     Ok(())
 }
 
@@ -1404,6 +1424,23 @@ mod tests {
             270
         );
         assert!(set_page_rotation(&mut document, 2, 45).is_err());
+    }
+
+    #[test]
+    fn set_page_tab_order_writes_the_page_tabs_name() {
+        let mut document = fixture();
+        let page = page_ids(&document)[1];
+        set_page_tab_order(&mut document, 2, "C").expect("tab order");
+        assert_eq!(
+            document
+                .get_dictionary(page)
+                .expect("page")
+                .get(b"Tabs")
+                .and_then(Object::as_name)
+                .expect("tabs"),
+            b"C"
+        );
+        assert!(set_page_tab_order(&mut document, 2, "diagonal").is_err());
     }
 
     #[test]

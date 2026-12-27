@@ -51,7 +51,9 @@ impl From<PageError> for EngineError {
             PageError::MissingCatalog
             | PageError::MissingPageTree
             | PageError::PageOutOfRange(_) => ErrorKind::NotFound,
-            PageError::InvalidRotation(_) | PageError::NoDocuments => ErrorKind::InvalidInput,
+            PageError::InvalidRotation(_)
+            | PageError::InvalidTabOrder(_)
+            | PageError::NoDocuments => ErrorKind::InvalidInput,
             PageError::ObjectIdOverflow => ErrorKind::Limit,
             PageError::Edit(_) => ErrorKind::Edit,
         };
