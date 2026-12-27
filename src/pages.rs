@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use torcular_syntax::lopdf::dictionary;
+use torcular_syntax::lopdf::{dictionary, StringFormat};
 use torcular_syntax::{Dictionary, Document, Object, ObjectId, Stream};
 
 /// A page selection.  Indices are 1-based, ranges are inclusive and clamped
@@ -222,6 +222,66 @@ pub fn set_page_labels(dst: &mut Document, labels: &[String]) -> Result<(), Page
         .map_err(edit)?
         .set("PageLabels", dictionary! { "Nums" => Object::Array(nums) });
     Ok(())
+}
+
+/// Sets or removes a page `/AA` JavaScript action (`Open` -> `/O`, `Close` -> `/C`).
+pub fn set_page_action(
+    dst: &mut Document,
+    page_index: u32,
+    trigger: &str,
+    script: &str,
+    remove: bool,
+) -> Result<(), PageError> {
+    let key: &[u8] = match trigger.trim().to_ascii_lowercase().as_str() {
+        "open" | "o" => b"O",
+        "close" | "c" => b"C",
+        other => {
+            return Err(PageError::Edit(format!(
+                "unsupported page action trigger {other:?}"
+            )));
+        }
+    };
+    let order: Vec<ObjectId> = dst.get_pages().values().copied().collect();
+    let page_id = *order
+        .get(page_index as usize)
+        .ok_or(PageError::PageOutOfRange(page_index))?;
+    let existing = match dst
+        .get_dictionary(page_id)
+        .ok()
+        .and_then(|page| page.get(b"AA").ok())
+    {
+        Some(Object::Dictionary(dict)) => Some(dict.clone()),
+        Some(Object::Reference(id)) => dst.get_dictionary(*id).ok().cloned(),
+        _ => None,
+    };
+    let mut aa = existing.unwrap_or_default();
+    if remove || script.is_empty() {
+        aa.remove(key);
+    } else {
+        let mut entry = Dictionary::new();
+        entry.set("S", Object::Name(b"JavaScript".to_vec().into()));
+        entry.set("JS", pdf_text_object(script));
+        aa.set(key.to_vec(), Object::Dictionary(entry));
+    }
+    let page = dst.get_dictionary_mut(page_id).map_err(edit)?;
+    if aa.is_empty() {
+        page.remove(b"AA");
+    } else {
+        page.set("AA", Object::Dictionary(aa));
+    }
+    Ok(())
+}
+
+fn pdf_text_object(text: &str) -> Object {
+    if text.chars().all(|ch| (' '..='~').contains(&ch)) {
+        Object::String(text.as_bytes().to_vec().into(), StringFormat::Literal)
+    } else {
+        let mut units = vec![0xFE, 0xFF];
+        for unit in text.encode_utf16() {
+            units.extend_from_slice(&unit.to_be_bytes());
+        }
+        Object::String(units.into(), StringFormat::Hexadecimal)
+    }
 }
 
 /// Sets or removes `/Trans` and `/Dur` on the zero-based inclusive page range.
@@ -1497,6 +1557,50 @@ mod tests {
             270
         );
         assert!(set_page_rotation(&mut document, 2, 45).is_err());
+    }
+
+    #[test]
+    fn set_page_action_writes_javascript_and_removes_it() {
+        let mut document = fixture();
+        set_page_action(&mut document, 0, "Open", "app.alert('hi');", false).unwrap();
+        set_page_action(&mut document, 1, "Close", "\u{4e2d}\u{6587}", false).unwrap();
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        let reloaded = torcular_syntax::PdfFile::from_bytes(bytes);
+        let document = reloaded.document().unwrap();
+        let pages: Vec<ObjectId> = document.get_pages().values().copied().collect();
+        let first = document.get_dictionary(pages[0]).unwrap();
+        let aa = first.get(b"AA").unwrap().as_dict().unwrap();
+        let open = aa.get(b"O").unwrap().as_dict().unwrap();
+        assert_eq!(open.get(b"S").unwrap().as_name().unwrap(), b"JavaScript");
+        assert_eq!(
+            open.get(b"JS").unwrap().as_str().unwrap(),
+            b"app.alert('hi');"
+        );
+        let second = document.get_dictionary(pages[1]).unwrap();
+        let close = second
+            .get(b"AA")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"C")
+            .unwrap()
+            .as_dict()
+            .unwrap();
+        let mut expected = vec![0xFE, 0xFF];
+        for unit in "\u{4e2d}\u{6587}".encode_utf16() {
+            expected.extend_from_slice(&unit.to_be_bytes());
+        }
+        assert_eq!(close.get(b"JS").unwrap().as_str().unwrap(), expected.as_slice());
+
+        let mut document = document.clone();
+        set_page_action(&mut document, 0, "Open", "", true).unwrap();
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        let reloaded = torcular_syntax::PdfFile::from_bytes(bytes);
+        let document = reloaded.document().unwrap();
+        let pages: Vec<ObjectId> = document.get_pages().values().copied().collect();
+        assert!(document.get_dictionary(pages[0]).unwrap().get(b"AA").is_err());
     }
 
     #[test]

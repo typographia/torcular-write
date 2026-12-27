@@ -1703,6 +1703,15 @@ fn apply_page_edits(document: &mut Document, edits: &[PageEdit]) -> Result<(), S
                 crate::pages::set_page_tab_order(document, page + 1, order)
                     .map_err(|error| error.to_string())?;
             }
+            PageEdit::PageAction {
+                page,
+                trigger,
+                script,
+                remove,
+            } => {
+                crate::pages::set_page_action(document, *page, trigger, script, *remove)
+                    .map_err(|error| error.to_string())?;
+            }
             PageEdit::Transitions {
                 start,
                 end,
