@@ -15,6 +15,118 @@ use crate::WriteError;
 
 const WATERMARK_FONT: &[u8] = b"TorcularWatermark";
 const WATERMARK_ALPHA: &[u8] = b"TorcularWatermarkAlpha";
+static WATERMARK_OCG_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn create_watermark_ocg(
+    document: &mut Document,
+    on_screen: bool,
+    on_print: bool,
+) -> Result<(ObjectId, String), String> {
+    let serial = WATERMARK_OCG_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let resource_name = format!("TorcularWatermarkOCG{serial}");
+    let state = |on: bool| {
+        Object::Name(if on { b"ON".to_vec() } else { b"OFF".to_vec() }.into())
+    };
+    let ocg_id = document.add_object(dictionary! {
+        "Type" => "OCG",
+        "Name" => Object::string_literal(format!("Watermark {serial}")),
+        "Usage" => dictionary! {
+            "View" => dictionary! { "ViewState" => state(on_screen) },
+            "Print" => dictionary! { "PrintState" => state(on_print) },
+        },
+    });
+    register_ocg_in_catalog(document, ocg_id, on_screen)?;
+    Ok((ocg_id, resource_name))
+}
+
+fn array_objects(document: &Document, dict: &Dictionary, key: &[u8]) -> Vec<Object> {
+    match dict.get(key).ok() {
+        Some(Object::Array(items)) => items.clone(),
+        Some(Object::Reference(id)) => document
+            .get_object(*id)
+            .ok()
+            .and_then(|object| object.as_array().ok().cloned())
+            .unwrap_or_default(),
+        _ => Vec::new(),
+    }
+}
+
+fn dictionary_from(
+    document: &Document,
+    dict: &Dictionary,
+    key: &[u8],
+) -> (Option<ObjectId>, Dictionary) {
+    match dict.get(key).ok() {
+        Some(Object::Reference(id)) => (
+            Some(*id),
+            document
+                .get_dictionary(*id)
+                .map(Clone::clone)
+                .unwrap_or_default(),
+        ),
+        Some(Object::Dictionary(value)) => (None, value.clone()),
+        _ => (None, Dictionary::new()),
+    }
+}
+
+fn register_ocg_in_catalog(
+    document: &mut Document,
+    ocg_id: ObjectId,
+    on_screen: bool,
+) -> Result<(), String> {
+    let catalog_id = document
+        .trailer
+        .get(b"Root")
+        .and_then(Object::as_reference)
+        .map_err(|error| format!("watermark catalog: {error}"))?;
+    let catalog = document
+        .get_dictionary(catalog_id)
+        .map_err(|error| format!("watermark catalog: {error}"))?
+        .clone();
+    let (properties_id, mut properties) = dictionary_from(document, &catalog, b"OCProperties");
+    let mut ocgs = array_objects(document, &properties, b"OCGs");
+    if !ocgs.iter().any(|item| item.as_reference().ok() == Some(ocg_id)) {
+        ocgs.push(Object::Reference(ocg_id));
+    }
+    properties.set("OCGs", Object::Array(ocgs));
+    let (config_id, mut config) = dictionary_from(document, &properties, b"D");
+    let mut order = array_objects(document, &config, b"Order");
+    if !order.iter().any(|item| item.as_reference().ok() == Some(ocg_id)) {
+        order.push(Object::Reference(ocg_id));
+    }
+    config.set("Order", Object::Array(order));
+    for (key, enabled) in [(b"ON".as_slice(), on_screen), (b"OFF".as_slice(), !on_screen)] {
+        let mut items = array_objects(document, &config, key);
+        items.retain(|item| item.as_reference().ok() != Some(ocg_id));
+        if enabled {
+            items.push(Object::Reference(ocg_id));
+        }
+        if items.is_empty() {
+            config.remove(key);
+        } else {
+            config.set(key.to_vec(), Object::Array(items));
+        }
+    }
+    if let Some(id) = config_id {
+        *document
+            .get_dictionary_mut(id)
+            .map_err(|error| format!("watermark OCProperties D: {error}"))? = config;
+    } else {
+        properties.set("D", Object::Dictionary(config));
+    }
+    if let Some(id) = properties_id {
+        *document
+            .get_dictionary_mut(id)
+            .map_err(|error| format!("watermark OCProperties: {error}"))? = properties;
+    } else {
+        let mut updated = catalog;
+        updated.set("OCProperties", Object::Dictionary(properties));
+        *document
+            .get_dictionary_mut(catalog_id)
+            .map_err(|error| format!("watermark catalog: {error}"))? = updated;
+    }
+    Ok(())
+}
 
 /// Applies all text watermarks in order, on their selected page ranges.
 pub fn apply_text_watermarks(
@@ -51,6 +163,8 @@ pub fn apply_text_watermarks(
                 count - 1
             ));
         }
+        let _ = encode_watermark_lines(&edit.text, edit.font_size)?;
+        let (ocg_id, ocg_name) = create_watermark_ocg(document, edit.on_screen, edit.on_print)?;
         let gs_id = if edit.opacity < 0.999 {
             Some(document.add_object(dictionary! {
                 "Type" => "ExtGState",
@@ -64,7 +178,15 @@ pub fn apply_text_watermarks(
             let Some(page_id) = pages.get(&(index as u32 + 1)).copied() else {
                 continue;
             };
-            apply_page_watermark(document, page_id, edit, font_id, gs_id)?;
+            apply_page_watermark(
+                document,
+                page_id,
+                edit,
+                font_id,
+                gs_id,
+                ocg_id,
+                &ocg_name,
+            )?;
         }
     }
     Ok(())
@@ -76,6 +198,8 @@ fn apply_page_watermark(
     edit: &TextWatermarkEdit,
     font_id: ObjectId,
     gs_id: Option<ObjectId>,
+    ocg_id: ObjectId,
+    ocg_name: &str,
 ) -> Result<(), String> {
     let page_box = page_media_box(document, page_id)?;
     let lines = encode_watermark_lines(&edit.text, edit.font_size)?;
@@ -130,6 +254,7 @@ fn apply_page_watermark(
     let radians = edit.rotation.to_radians();
     let (sin, cos) = radians.sin_cos();
     let mut content = String::new();
+    content.push_str(&format!("/OC /{ocg_name} BDC\n"));
     content.push_str("q\n");
     if gs_id.is_some() {
         content.push_str("/TorcularWatermarkAlpha gs\n");
@@ -159,8 +284,9 @@ fn apply_page_watermark(
         ));
     }
     content.push_str("ET\nQ\n");
+    content.push_str("EMC\n");
 
-    attach_page_resources(document, page_id, font_id, gs_id)?;
+    attach_page_resources(document, page_id, font_id, gs_id, ocg_id, ocg_name)?;
     add_page_content(document, page_id, content.as_bytes(), edit.on_top)
 }
 
@@ -169,9 +295,16 @@ fn attach_page_resources(
     page_id: ObjectId,
     font_id: ObjectId,
     gs_id: Option<ObjectId>,
+    ocg_id: ObjectId,
+    ocg_name: &str,
 ) -> Result<(), String> {
     let mut resources = inherited_resources(document, page_id)?;
-    for category in [b"Font".as_slice(), b"XObject".as_slice(), b"ExtGState".as_slice()] {
+    for category in [
+        b"Font".as_slice(),
+        b"XObject".as_slice(),
+        b"ExtGState".as_slice(),
+        b"Properties".as_slice(),
+    ] {
         if let Ok(Object::Reference(id)) = resources.get(category) {
             let copied = document
                 .get_dictionary(*id)
@@ -187,6 +320,10 @@ fn attach_page_resources(
     if let Some(gs_id) = gs_id {
         let ext = ensure_category(&mut resources, b"ExtGState");
         ext.set(WATERMARK_ALPHA.to_vec(), Object::Reference(gs_id));
+    }
+    {
+        let properties = ensure_category(&mut resources, b"Properties");
+        properties.set(ocg_name.as_bytes().to_vec(), Object::Reference(ocg_id));
     }
     let page = document
         .get_dictionary_mut(page_id)
@@ -395,6 +532,7 @@ pub fn apply_image_watermark(
     };
     let serial = IMAGE_WATERMARK_COUNTER.fetch_add(1, Ordering::Relaxed);
     let resource_name = format!("TorcularWatermarkImage{serial}");
+    let (ocg_id, ocg_name) = create_watermark_ocg(document, edit.on_screen, edit.on_print)?;
     for index in start..=end {
         let Some(page_id) = pages.get(&(index as u32 + 1)).copied() else {
             continue;
@@ -440,6 +578,7 @@ pub fn apply_image_watermark(
         };
         let (sin, cos) = edit.rotation.to_radians().sin_cos();
         let mut content = String::new();
+        content.push_str(&format!("/OC /{ocg_name} BDC\n"));
         content.push_str("q\n");
         if gs_id.is_some() {
             content.push_str("/TorcularWatermarkAlpha gs\n");
@@ -453,8 +592,16 @@ pub fn apply_image_watermark(
             -width / 2.0,
             -height / 2.0
         ));
-        content.push_str(&format!("/{resource_name} Do\nQ\n"));
-        attach_image_resources(document, page_id, &resource_name, image_id, gs_id)?;
+        content.push_str(&format!("/{resource_name} Do\nQ\nEMC\n"));
+        attach_image_resources(
+            document,
+            page_id,
+            &resource_name,
+            image_id,
+            gs_id,
+            ocg_id,
+            &ocg_name,
+        )?;
         add_page_content(document, page_id, content.as_bytes(), edit.on_top)?;
     }
     Ok(())
@@ -466,9 +613,16 @@ fn attach_image_resources(
     name: &str,
     image_id: ObjectId,
     gs_id: Option<ObjectId>,
+    ocg_id: ObjectId,
+    ocg_name: &str,
 ) -> Result<(), String> {
     let mut resources = inherited_resources(document, page_id)?;
-    for category in [b"Font".as_slice(), b"XObject".as_slice(), b"ExtGState".as_slice()] {
+    for category in [
+        b"Font".as_slice(),
+        b"XObject".as_slice(),
+        b"ExtGState".as_slice(),
+        b"Properties".as_slice(),
+    ] {
         if let Ok(Object::Reference(id)) = resources.get(category) {
             let copied = document
                 .get_dictionary(*id)
@@ -484,6 +638,10 @@ fn attach_image_resources(
     if let Some(gs_id) = gs_id {
         let ext = ensure_category(&mut resources, b"ExtGState");
         ext.set(WATERMARK_ALPHA.to_vec(), Object::Reference(gs_id));
+    }
+    {
+        let properties = ensure_category(&mut resources, b"Properties");
+        properties.set(ocg_name.as_bytes().to_vec(), Object::Reference(ocg_id));
     }
     let page = document
         .get_dictionary_mut(page_id)
@@ -530,6 +688,8 @@ mod tests {
             start: None,
             end: None,
             on_top: true,
+            on_screen: true,
+            on_print: true,
             rotation: 45.0,
             opacity: 0.25,
             scale: 1.0,
@@ -561,6 +721,9 @@ mod tests {
             .get_plain_content()
             .unwrap();
         let text = String::from_utf8(body).unwrap();
+        assert!(text.starts_with("/OC /TorcularWatermarkOCG"));
+        assert!(text.contains(" BDC\n"));
+        assert!(text.ends_with("Q\nEMC\n"));
         assert!(text.contains("/TorcularWatermarkAlpha gs"));
         assert!(text.contains("/TorcularWatermark 48.000000 Tf"));
         assert!(text.contains("306.000000 396.000000 cm"));
@@ -630,6 +793,8 @@ mod tests {
             start: None,
             end: None,
             on_top: true,
+            on_screen: true,
+            on_print: true,
             rotation: 0.0,
             opacity: 0.5,
             scale: 100.0,
@@ -660,9 +825,51 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(body).unwrap();
         assert!(text.contains("100.000000 0 0 100.000000 -50.000000 -50.000000 cm"));
-        assert!(text.contains(" Do\nQ\n"));
+        assert!(text.contains(" Do\nQ\nEMC\n"));
         let error = apply_image_watermark(&mut document, &edit, b"not an image").unwrap_err();
         assert!(error.contains("PNG or JPEG"));
+    }
+
+    #[test]
+    fn watermark_ocg_records_screen_print_usage_and_properties() {
+        let (mut document, page) = fixture();
+        let mut edit = watermark("Draft");
+        edit.on_screen = false;
+        edit.on_print = true;
+        apply_text_watermarks(&mut document, &[edit]).unwrap();
+        let catalog = document.catalog().unwrap().clone();
+        let properties = catalog.get(b"OCProperties").unwrap().as_dict().unwrap();
+        let ocgs = properties.get(b"OCGs").unwrap().as_array().unwrap();
+        assert_eq!(ocgs.len(), 1);
+        let ocg = document
+            .get_dictionary(ocgs[0].as_reference().unwrap())
+            .unwrap();
+        assert_eq!(ocg.get(b"Type").unwrap().as_name().unwrap(), b"OCG");
+        let usage = ocg.get(b"Usage").unwrap().as_dict().unwrap();
+        let view = usage.get(b"View").unwrap().as_dict().unwrap();
+        assert_eq!(view.get(b"ViewState").unwrap().as_name().unwrap(), b"OFF");
+        let print = usage.get(b"Print").unwrap().as_dict().unwrap();
+        assert_eq!(print.get(b"PrintState").unwrap().as_name().unwrap(), b"ON");
+        let config = properties.get(b"D").unwrap().as_dict().unwrap();
+        assert_eq!(config.get(b"OFF").unwrap().as_array().unwrap().len(), 1);
+        assert!(config.get(b"ON").is_err());
+        let order = config.get(b"Order").unwrap().as_array().unwrap();
+        assert_eq!(order.len(), 1);
+        let page_dict = document.get_dictionary(page).unwrap();
+        let resources = page_dict.get(b"Resources").unwrap().as_dict().unwrap();
+        let map = resources.get(b"Properties").unwrap().as_dict().unwrap();
+        let name = String::from_utf8_lossy(map.iter().next().unwrap().0).into_owned();
+        assert!(name.starts_with("TorcularWatermarkOCG"));
+        let contents = page_dict.get(b"Contents").unwrap().as_array().unwrap();
+        let body = document
+            .get_object(contents[1].as_reference().unwrap())
+            .unwrap()
+            .as_stream()
+            .unwrap()
+            .get_plain_content()
+            .unwrap();
+        let text = String::from_utf8(body).unwrap();
+        assert!(text.starts_with(&format!("/OC /{name} BDC\n")));
     }
 
 }
