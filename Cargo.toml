@@ -20,6 +20,7 @@ der = { version = "0.8", features = ["std", "derive", "oid", "alloc"], optional 
 x509-cert = { version = "0.3", default-features = false, features = ["pem", "std"], optional = true }
 rsa = { version = "0.10", default-features = false, features = ["std", "pkcs1v15", "encoding"], optional = true }
 sha2 = { version = "0.11", optional = true }
+sha1 = { version = "0.11", optional = true }
 const-oid = { version = "0.10", features = ["db"], optional = true }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"], optional = true }
 p384 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"], optional = true }
@@ -45,6 +46,7 @@ edit = [
     "dep:x509-cert",
     "dep:rsa",
     "dep:sha2",
+    "dep:sha1",
     "dep:const-oid",
     "dep:p256",
     "dep:p384",

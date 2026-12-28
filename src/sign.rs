@@ -22,7 +22,7 @@ use der::{Any, Decode, Encode, Sequence};
 use rsa::pkcs8::DecodePrivateKey;
 use rsa::signature::{SignatureEncoding, Signer};
 use sha2::{Digest, Sha256, Sha384};
-use torcular_syntax::lopdf::{Dictionary, Object, ObjectId};
+use torcular_syntax::lopdf::{Dictionary, Object, ObjectId, Stream};
 use torcular_syntax::{Document, PdfFile};
 use x509_cert::attr::Attribute;
 use x509_cert::der::DecodePem;
@@ -119,6 +119,7 @@ pub enum SignError {
     PlaceholderMissing,
     ContentsTooLarge,
     Cms,
+    NoSignature,
     Signature,
     Edit(crate::edit::EditError),
 }
@@ -139,6 +140,7 @@ impl std::fmt::Display for SignError {
             Self::PlaceholderMissing => write!(f, "signature placeholder is missing"),
             Self::ContentsTooLarge => write!(f, "signature does not fit the /Contents placeholder"),
             Self::Cms => write!(f, "could not encode the CMS SignedData"),
+            Self::NoSignature => write!(f, "document has no signed signature to attach validation data to"),
             Self::Signature => write!(f, "could not produce the signature value"),
             Self::Edit(error) => write!(f, "edit failed: {error}"),
         }
@@ -791,6 +793,220 @@ fn build_timestamp_token(
     assemble_cms(certificate, ID_CT_TST_INFO, Some(&tst_der), parts, None)
 }
 
+/// Validation data embedded in a PDF `/DSS` store for PAdES B-LT.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ValidationData {
+    /// DER-encoded certificates.
+    pub certs: Vec<Vec<u8>>,
+    /// DER-encoded OCSP responses.
+    pub ocsps: Vec<Vec<u8>>,
+    /// DER-encoded CRLs.
+    pub crls: Vec<Vec<u8>>,
+}
+
+/// Embeds host-supplied revocation/validation data in the catalog `/DSS`
+/// (plus `/VRI` keyed by the last signature's SHA-1 value) as an incremental
+/// update, preserving every signed byte range.
+pub fn embed_validation_data(
+    document_bytes: &[u8],
+    data: &ValidationData,
+) -> Result<Vec<u8>, SignError> {
+    if data.certs.is_empty() && data.ocsps.is_empty() && data.crls.is_empty() {
+        return Ok(document_bytes.to_vec());
+    }
+    let file = PdfFile::from_bytes(document_bytes.to_vec());
+    let mut document = file.document().map_err(|_| SignError::Parse)?;
+    if document.is_encrypted() || document.was_encrypted() {
+        return Err(SignError::EncryptedInput);
+    }
+    let signature = last_signature(&document).ok_or(SignError::NoSignature)?;
+    let vri_key = sha1_vri_key(&signature);
+    let certs: Vec<Vec<u8>> = data
+        .certs
+        .iter()
+        .map(|bytes| normalize_certificate(bytes))
+        .collect::<Result<_, _>>()?;
+    let crls: Vec<Vec<u8>> = data
+        .crls
+        .iter()
+        .map(|bytes| normalize_crl(bytes))
+        .collect::<Result<_, _>>()?;
+    let mut edits: Vec<Edit> = Vec::new();
+    let cert_refs: Vec<Object> = certs
+        .iter()
+        .map(|bytes| {
+            let id = document.new_object_id();
+            edits.push(Edit::SetObject {
+                id,
+                value: Object::Stream(Stream::new(Dictionary::new(), bytes.clone())),
+            });
+            Object::Reference(id)
+        })
+        .collect();
+    let ocsp_refs: Vec<Object> = data
+        .ocsps
+        .iter()
+        .map(|bytes| {
+            let id = document.new_object_id();
+            edits.push(Edit::SetObject {
+                id,
+                value: Object::Stream(Stream::new(Dictionary::new(), bytes.clone())),
+            });
+            Object::Reference(id)
+        })
+        .collect();
+    let crl_refs: Vec<Object> = crls
+        .iter()
+        .map(|bytes| {
+            let id = document.new_object_id();
+            edits.push(Edit::SetObject {
+                id,
+                value: Object::Stream(Stream::new(Dictionary::new(), bytes.clone())),
+            });
+            Object::Reference(id)
+        })
+        .collect();
+    let existing = existing_dss_entries(&document, b"Certs");
+    let existing_ocsp = existing_dss_entries(&document, b"OCSPs");
+    let existing_crl = existing_dss_entries(&document, b"CRLs");
+    let mut dss = Dictionary::new();
+    let mut certs = existing;
+    certs.extend(cert_refs.iter().cloned());
+    if !certs.is_empty() {
+        dss.set("Certs", Object::Array(certs));
+    }
+    let mut ocsps = existing_ocsp;
+    ocsps.extend(ocsp_refs.iter().cloned());
+    if !ocsps.is_empty() {
+        dss.set("OCSPs", Object::Array(ocsps));
+    }
+    let mut crls = existing_crl;
+    crls.extend(crl_refs.iter().cloned());
+    if !crls.is_empty() {
+        dss.set("CRLs", Object::Array(crls));
+    }
+    let mut vri_entry = Dictionary::new();
+    if !cert_refs.is_empty() {
+        vri_entry.set("Cert", Object::Array(cert_refs));
+    }
+    if !ocsp_refs.is_empty() {
+        vri_entry.set("OCSP", Object::Array(ocsp_refs));
+    }
+    if !crl_refs.is_empty() {
+        vri_entry.set("CRL", Object::Array(crl_refs));
+    }
+    if !vri_entry.is_empty() {
+        let mut vri = existing_vri(&document);
+        vri.set(vri_key, Object::Dictionary(vri_entry));
+        dss.set("VRI", Object::Dictionary(vri));
+    }
+    let dss_id = document.new_object_id();
+    edits.push(Edit::SetObject {
+        id: dss_id,
+        value: Object::Dictionary(dss),
+    });
+    edits.push(Edit::SetCatalog {
+        key: b"DSS".to_vec(),
+        value: Some(Object::Reference(dss_id)),
+    });
+    let mut transaction = EditTransaction::from_file(&mut document, &file);
+    for edit in edits {
+        transaction.apply(edit)?;
+    }
+    transaction
+        .save(SaveMode::Incremental)
+        .map_err(SignError::Edit)
+}
+
+fn normalize_certificate(bytes: &[u8]) -> Result<Vec<u8>, SignError> {
+    if bytes.starts_with(b"-----BEGIN") {
+        let certificate =
+            Certificate::from_pem(bytes).map_err(|_| SignError::InvalidCertificate)?;
+        certificate.to_der().map_err(|_| SignError::Cms)
+    } else {
+        Ok(bytes.to_vec())
+    }
+}
+
+fn normalize_crl(bytes: &[u8]) -> Result<Vec<u8>, SignError> {
+    if bytes.starts_with(b"-----BEGIN") {
+        let crl: x509_cert::crl::CertificateList =
+            x509_cert::crl::CertificateList::from_pem(bytes)
+                .map_err(|_| SignError::InvalidCertificate)?;
+        crl.to_der().map_err(|_| SignError::Cms)
+    } else {
+        Ok(bytes.to_vec())
+    }
+}
+
+fn last_signature(document: &Document) -> Option<Vec<u8>> {
+    let signatures = torcular_content::document_signatures(document);
+    let signature = signatures.iter().rev().find(|signature| signature.signed)?;
+    let mut bytes = signature.contents.clone();
+    if bytes.len() % 2 == 0
+        && !bytes.is_empty()
+        && bytes.iter().all(|byte| byte.is_ascii_hexdigit())
+    {
+        let mut decoded = Vec::with_capacity(bytes.len() / 2);
+        for pair in bytes.chunks_exact(2) {
+            let text = std::str::from_utf8(pair).ok()?;
+            decoded.push(u8::from_str_radix(text, 16).ok()?);
+        }
+        bytes = decoded;
+    }
+    let mut reader = der::SliceReader::new(&bytes).ok()?;
+    let info = ContentInfo::decode(&mut reader).ok()?;
+    if info.content_type != ID_SIGNED_DATA {
+        return None;
+    }
+    let encoded = info.content.to_der().ok()?;
+    let signed_data = SignedData::from_der(&encoded).ok()?;
+    let signer = signed_data.signer_infos.0.iter().next()?;
+    Some(signer.signature.as_bytes().to_vec())
+}
+
+fn sha1_vri_key(signature: &[u8]) -> Vec<u8> {
+    use sha1::Digest as _;
+    let digest = sha1::Sha1::digest(signature);
+    let mut out = Vec::with_capacity(digest.len() * 2);
+    for byte in digest {
+        out.push(hex_upper(byte >> 4));
+        out.push(hex_upper(byte & 0x0f));
+    }
+    out
+}
+
+fn hex_upper(value: u8) -> u8 {
+    match value {
+        0..=9 => b'0' + value,
+        _ => b'A' + (value - 10),
+    }
+}
+
+fn existing_dss_entries(document: &Document, key: &[u8]) -> Vec<Object> {
+    document
+        .catalog()
+        .ok()
+        .and_then(|catalog| catalog.get_deref(b"DSS", document).ok())
+        .and_then(|dss| dss.as_dict().ok())
+        .and_then(|dss| dss.get_deref(key, document).ok())
+        .and_then(|value| value.as_array().ok())
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn existing_vri(document: &Document) -> Dictionary {
+    document
+        .catalog()
+        .ok()
+        .and_then(|catalog| catalog.get_deref(b"DSS", document).ok())
+        .and_then(|dss| dss.as_dict().ok())
+        .and_then(|dss| dss.get_deref(b"VRI", document).ok())
+        .and_then(|vri| vri.as_dict().ok())
+        .cloned()
+        .unwrap_or_default()
+}
+
 fn single_value(value: Any) -> Result<SetOfVec<Any>, SignError> {
     let mut set = SetOfVec::<Any>::default();
     set.insert(value).map_err(|_| SignError::Cms)?;
@@ -988,6 +1204,55 @@ mod tests {
         let mut tampered = signature_value.clone();
         tampered[0] ^= 1;
         assert!(!field.verify(&tampered).verified);
+    }
+
+    #[test]
+    fn validation_data_embeds_dss_and_preserves_signature() {
+        let original = sample_pdf();
+        let key = SigningKey::from_pkcs8_pem(RSA_KEY).expect("signer key");
+        let tsa_key = SigningKey::from_pkcs8_pem(EC256_KEY).expect("TSA key");
+        let signed = sign_with_timestamp(
+            &original,
+            &key,
+            &options(RSA_CERT, "ltv"),
+            &tsa_key,
+            EC256_CERT,
+        )
+        .expect("sign with timestamp");
+        let tsa_der = Certificate::from_pem(EC256_CERT.as_bytes())
+            .expect("TSA cert")
+            .to_der()
+            .expect("TSA DER");
+        let data = ValidationData {
+            certs: vec![tsa_der],
+            ocsps: vec![vec![1, 2, 3, 4]],
+            crls: vec![vec![5, 6, 7]],
+        };
+        let extended = embed_validation_data(&signed, &data).expect("embed DSS");
+        assert!(extended.starts_with(&signed), "DSS update must be incremental");
+
+        let document = PdfFile::from_bytes(extended.clone()).document().unwrap();
+        let signatures = document_signatures(&document);
+        assert_eq!(signatures.len(), 1);
+        assert!(signatures[0].verify(&extended).verified);
+
+        let catalog = document.catalog().unwrap();
+        let dss = catalog.get_deref(b"DSS", &document).unwrap().as_dict().unwrap();
+        assert_eq!(dss.get_deref(b"Certs", &document).unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(dss.get_deref(b"OCSPs", &document).unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(dss.get_deref(b"CRLs", &document).unwrap().as_array().unwrap().len(), 1);
+        let vri = dss.get_deref(b"VRI", &document).unwrap().as_dict().unwrap();
+        let signature = &signatures[0];
+        let mut reader = der::SliceReader::new(&signature.contents).expect("reader");
+        let info = cms::content_info::ContentInfo::decode(&mut reader).expect("CMS");
+        let encoded = info.content.to_der().expect("content DER");
+        let signed_data = cms::signed_data::SignedData::from_der(&encoded).expect("SignedData");
+        let signer = signed_data.signer_infos.0.iter().next().expect("signer");
+        let key = sha1_vri_key(signer.signature.as_bytes());
+        let entry = vri.get_deref(&key, &document).unwrap().as_dict().unwrap();
+        assert_eq!(entry.get_deref(b"Cert", &document).unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(entry.get_deref(b"OCSP", &document).unwrap().as_array().unwrap().len(), 1);
+        assert_eq!(entry.get_deref(b"CRL", &document).unwrap().as_array().unwrap().len(), 1);
     }
 
     fn message_digest(contents: &[u8]) -> Vec<u8> {

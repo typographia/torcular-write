@@ -96,7 +96,7 @@ impl From<SignError> for EngineError {
             SignError::MissingCertificate
             | SignError::InvalidCertificate
             | SignError::InvalidKey => ErrorKind::InvalidInput,
-            SignError::NoPages | SignError::FieldNotFound => ErrorKind::NotFound,
+            SignError::NoPages | SignError::FieldNotFound | SignError::NoSignature => ErrorKind::NotFound,
             SignError::AlreadySigned => ErrorKind::Unsupported,
             SignError::ContentsTooLarge => ErrorKind::Limit,
             SignError::FieldNotIndirect
