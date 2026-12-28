@@ -1,6 +1,6 @@
 //! Document-level Acrobat JavaScript actions (`/AA` on the catalog).
 
-use torcular_js::DocumentActionEdit;
+pub use torcular_js::{DocumentActionEdit, DocumentScriptEdit};
 use torcular_syntax::lopdf::Dictionary;
 use torcular_syntax::{Document, Object, PdfFile};
 
