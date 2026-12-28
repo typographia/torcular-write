@@ -1222,11 +1222,57 @@ pub fn flatten_annotations_in_range(
     flatten_range(document, start, end, true)
 }
 
+/// Flattens every annotation with a normal appearance on all pages.
+#[cfg(feature = "edit")]
+pub fn flatten_annotations(document: &mut Document) -> Result<usize, String> {
+    flatten_selected(document, None, true)
+}
+
+/// Flattens every annotation with a normal appearance on the listed zero-based
+/// pages.  Duplicate page indices are ignored.
+#[cfg(feature = "edit")]
+pub fn flatten_annotations_in_pages(
+    document: &mut Document,
+    pages: &[u32],
+) -> Result<usize, String> {
+    let selected: std::collections::BTreeSet<u32> = pages.iter().copied().collect();
+    flatten_selected(document, Some(&selected), true)
+}
+
 fn flatten_range(
     document: &mut Document,
     start: u32,
     end: u32,
     include_annotations: bool,
+) -> Result<usize, String> {
+    flatten_bounded(document, start, end, include_annotations)
+}
+
+fn flatten_bounded(
+    document: &mut Document,
+    start: u32,
+    end: u32,
+    include_annotations: bool,
+) -> Result<usize, String> {
+    flatten_filtered(document, include_annotations, |page_index| {
+        page_index >= start && page_index <= end
+    })
+}
+
+fn flatten_selected(
+    document: &mut Document,
+    selected: Option<&std::collections::BTreeSet<u32>>,
+    include_annotations: bool,
+) -> Result<usize, String> {
+    flatten_filtered(document, include_annotations, |page_index| {
+        selected.is_none_or(|selected| selected.contains(&page_index))
+    })
+}
+
+fn flatten_filtered(
+    document: &mut Document,
+    include_annotations: bool,
+    include_page: impl Fn(u32) -> bool,
 ) -> Result<usize, String> {
     let pages: Vec<ObjectId> = torcular_content::document_info(document)
         .map_err(|error| format!("page tree: {error}"))?
@@ -1238,7 +1284,7 @@ fn flatten_range(
     let mut flattened_ids = Vec::new();
     for (page_index, page_id) in pages.into_iter().enumerate() {
         let page_index = page_index as u32;
-        if page_index < start || page_index > end {
+        if !include_page(page_index) {
             continue;
         }
         let annot_ids: Vec<ObjectId> = match document.get_dictionary(page_id) {

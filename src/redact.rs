@@ -68,6 +68,9 @@ pub struct RedactionReport {
     pub operations_removed: usize,
     /// Annotations dropped from `/Annots` arrays.
     pub annotations_removed: usize,
+    /// Page `/Thumb` streams dropped from redacted pages (they can retain the
+    /// unredacted appearance).
+    pub thumbnails_removed: usize,
     /// Objects removed because the edit made them unreachable.
     pub objects_removed: usize,
     /// `true` when the output kept the original bytes as a prefix.  Redaction
@@ -168,6 +171,14 @@ pub fn apply_redactions(
 
         report.annotations_removed +=
             filter_annotations(&mut document, page_id, rects, plan.remove_annotations)?;
+
+        // A cached thumbnail still paints the original unredacted page in
+        // viewers and file explorers, so drop it with the visible content.
+        if let Ok(page) = document.get_dictionary_mut(page_id) {
+            if page.remove(b"Thumb").is_some() {
+                report.thumbnails_removed += 1;
+            }
+        }
 
         let paint = paint_stream(rects, plan.fill);
         append_content_stream(&mut document, page_id, &paint)?;
@@ -977,6 +988,39 @@ q 100 0 0 100 100 170 cm /Im1 Do Q"
         });
         assert!(!has_image, "image XObject survived the redaction");
         assert!(report.objects_removed >= 1);
+    }
+
+    #[test]
+    fn redaction_removes_page_thumbnails_that_could_leak_the_original() {
+        let mut document = Document::load_mem(&sample_pdf()).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let thumb_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 7,
+                "Height" => 5,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            vec![10, 20, 30],
+        ));
+        document.get_dictionary_mut(page_id).unwrap().set("Thumb", Object::Reference(thumb_id));
+        let mut input = Vec::new();
+        document.save_to(&mut input).unwrap();
+
+        let (output, report) = apply_redactions(&input, &plan()).unwrap();
+        assert_eq!(report.thumbnails_removed, 1, "{report:?}");
+        let parsed = Document::load_mem(&output).unwrap();
+        let page_id = *parsed.get_pages().get(&1).unwrap();
+        assert!(parsed.get_dictionary(page_id).unwrap().get(b"Thumb").is_err());
+        let survives = parsed.objects.values().any(|object| {
+            object.as_stream().ok().is_some_and(|stream| {
+                stream.dict.get(b"Width").and_then(Object::as_i64).ok() == Some(7)
+                    && stream.dict.get(b"Height").and_then(Object::as_i64).ok() == Some(5)
+            })
+        });
+        assert!(!survives, "thumbnail stream survived redaction");
     }
 
     #[test]

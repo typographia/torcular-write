@@ -30,6 +30,8 @@ pub struct SanitizeOptions {
     pub javascript: bool,
     /// Remove every page `/Annots` array and catalog `/AcroForm`.
     pub annotations: bool,
+    /// Remove page `/Thumb` thumbnail streams (default true).
+    pub thumbnails: bool,
 }
 
 impl Default for SanitizeOptions {
@@ -40,6 +42,7 @@ impl Default for SanitizeOptions {
             xfa: true,
             javascript: true,
             annotations: false,
+            thumbnails: true,
         }
     }
 }
@@ -55,6 +58,7 @@ pub struct SanitizeReport {
     pub removed_xfa: usize,
     pub removed_javascript: usize,
     pub removed_annotations: usize,
+    pub removed_thumbnails: usize,
     pub removed_objects: usize,
 }
 
@@ -93,6 +97,9 @@ pub fn sanitize(
     }
     if options.embedded_files {
         strip_embedded_files(&mut document, &mut report);
+    }
+    if options.thumbnails {
+        strip_thumbnails(&mut document, &mut report);
     }
     // Drop unreachable data objects.  XRef/ObjStm streams are structural
     // writer artifacts (the xref stream itself is not referenced from the
@@ -151,6 +158,17 @@ fn strip_embedded_files(document: &mut Document, report: &mut SanitizeReport) {
     if let Ok(catalog) = document.catalog_mut() {
         if catalog.remove(b"AF").is_some() {
             report.removed_embedded_files += 1;
+        }
+    }
+}
+
+fn strip_thumbnails(document: &mut Document, report: &mut SanitizeReport) {
+    let pages: Vec<ObjectId> = document.get_pages().values().copied().collect();
+    for page_id in pages {
+        if let Ok(page) = document.get_dictionary_mut(page_id) {
+            if page.remove(b"Thumb").is_some() {
+                report.removed_thumbnails += 1;
+            }
         }
     }
 }
@@ -493,6 +511,7 @@ mod tests {
             "JavaScript" => Object::Dictionary(dictionary! {}),
             "Dests" => Object::Dictionary(dictionary! {}),
         });
+        let thumb_id = document.add_object(Stream::new(dictionary! {}, b"thumb".to_vec()));
         let page_id = document.add_object(dictionary! {
             "Type" => "Page",
             "Parent" => Object::Reference(pages_id),
@@ -502,6 +521,7 @@ mod tests {
                 Object::Reference(note_id),
             ]),
             "AA" => Object::Dictionary(dictionary! { "O" => Object::Reference(action_id) }),
+            "Thumb" => Object::Reference(thumb_id),
         });
         document.objects.insert(
             pages_id,
@@ -539,6 +559,7 @@ mod tests {
         assert_eq!(report.removed_xfa, 1, "{report:?}");
         assert!(report.removed_javascript >= 2, "{report:?}");
         assert_eq!(report.removed_annotations, 0, "{report:?}");
+        assert_eq!(report.removed_thumbnails, 1, "{report:?}");
         assert!(report.removed_objects >= 4, "{report:?}");
 
         let parsed = PdfFile::from_bytes(output).document().expect("parses");
@@ -564,6 +585,7 @@ mod tests {
         let page_id = *parsed.get_pages().get(&1).unwrap();
         let page = parsed.get_dictionary(page_id).unwrap();
         assert!(page.get(b"AA").is_err());
+        assert!(page.get(b"Thumb").is_err());
         let annots = page.get(b"Annots").unwrap().as_array().unwrap();
         assert_eq!(annots.len(), 1);
         let note = parsed
@@ -584,6 +606,7 @@ mod tests {
             xfa: false,
             javascript: false,
             annotations: true,
+            thumbnails: false,
         };
         let (output, report) = sanitize(&file, &options).expect("sanitize annotations");
         assert_eq!(report.removed_metadata, 0);
@@ -620,6 +643,7 @@ mod tests {
             xfa: false,
             javascript: false,
             annotations: false,
+            thumbnails: false,
         };
         let (output, report) = sanitize(&file, &options).expect("sanitize no-op");
         assert_eq!(report.removed_metadata, 0);
