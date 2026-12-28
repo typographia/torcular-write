@@ -76,6 +76,9 @@ pub struct RedactionReport {
     /// Painted vector paths partially intersecting a region (clipped to keep
     /// only the part outside the redaction regions).
     pub vector_paths_clipped: usize,
+    /// Decoded raster image pixels cleared because a partially covered image
+    /// placement intersects a redaction region.
+    pub image_pixels_redacted: usize,
     /// Objects removed because the edit made them unreachable.
     pub objects_removed: usize,
     /// `true` when the output kept the original bytes as a prefix.  Redaction
@@ -180,6 +183,7 @@ pub fn apply_redactions(
 
         report.annotations_removed +=
             filter_annotations(&mut document, page_id, rects, plan.remove_annotations)?;
+        report.image_pixels_redacted += redact_partial_image_pixels(&mut document, page_id, rects);
 
         // A cached thumbnail still paints the original unredacted page in
         // viewers and file explorers, so drop it with the visible content.
@@ -725,6 +729,17 @@ fn collect_images_in_regions(
     regions: &[[f64; 4]],
     out: &mut BTreeSet<ObjectId>,
 ) {
+    let mut partial = Vec::new();
+    walk_page_images(document, page_id, regions, out, &mut partial);
+}
+
+fn walk_page_images(
+    document: &Document,
+    page_id: ObjectId,
+    regions: &[[f64; 4]],
+    out: &mut BTreeSet<ObjectId>,
+    partial: &mut Vec<(ObjectId, Matrix)>,
+) {
     let Ok(page) = document.get_dictionary(page_id) else {
         return;
     };
@@ -748,6 +763,7 @@ fn collect_images_in_regions(
             Matrix::IDENTITY,
             regions,
             out,
+            partial,
             &mut form_stack,
             0,
         );
@@ -761,6 +777,7 @@ fn walk_do(
     start: Matrix,
     regions: &[[f64; 4]],
     out: &mut BTreeSet<ObjectId>,
+    partial: &mut Vec<(ObjectId, Matrix)>,
     form_stack: &mut Vec<ObjectId>,
     depth: usize,
 ) {
@@ -804,8 +821,11 @@ fn walk_do(
                 match subtype {
                     Some(name) if name == b"Image" => {
                         if let Some(id) = id {
-                            if wholly_inside(unit_square(ctm), regions) {
+                            let bbox = unit_square(ctm);
+                            if wholly_inside(bbox, regions) {
                                 out.insert(id);
+                            } else if path_intersects(bbox, regions) {
+                                partial.push((id, ctm));
                             }
                         }
                     }
@@ -836,6 +856,7 @@ fn walk_do(
                                 matrix.then(ctm),
                                 regions,
                                 out,
+                                partial,
                                 form_stack,
                                 depth + 1,
                             );
@@ -850,6 +871,176 @@ fn walk_do(
             _ => {}
         }
     }
+}
+
+fn redact_partial_image_pixels(
+    document: &mut Document,
+    page_id: ObjectId,
+    regions: &[[f64; 4]],
+) -> usize {
+    let mut doomed = BTreeSet::new();
+    let mut placements = Vec::new();
+    walk_page_images(document, page_id, regions, &mut doomed, &mut placements);
+    let mut per_image: BTreeMap<ObjectId, Vec<Matrix>> = BTreeMap::new();
+    for (id, matrix) in placements {
+        if !doomed.contains(&id) {
+            per_image.entry(id).or_default().push(matrix);
+        }
+    }
+    let mut total = 0usize;
+    for (id, matrices) in per_image {
+        total += redact_image_stream(document, id, &matrices, regions);
+    }
+    total
+}
+
+fn redact_image_stream(
+    document: &mut Document,
+    id: ObjectId,
+    matrices: &[Matrix],
+    regions: &[[f64; 4]],
+) -> usize {
+    let Ok(object) = document.get_object(id) else {
+        return 0;
+    };
+    let Ok(stream) = object.as_stream() else {
+        return 0;
+    };
+    let dict = &stream.dict;
+    if dict
+        .get(b"ImageMask")
+        .ok()
+        .and_then(|value| value.as_bool().ok())
+        .unwrap_or(false)
+    {
+        return 0;
+    }
+    if dict.has(b"Decode") || dict.has(b"DecodeParms") {
+        return 0;
+    }
+    let width = dict
+        .get(b"Width")
+        .ok()
+        .and_then(|value| value.as_i64().ok())
+        .unwrap_or(0);
+    let height = dict
+        .get(b"Height")
+        .ok()
+        .and_then(|value| value.as_i64().ok())
+        .unwrap_or(0);
+    if !(1..=100_000).contains(&width) || !(1..=100_000).contains(&height) {
+        return 0;
+    }
+    let bits = dict
+        .get(b"BitsPerComponent")
+        .ok()
+        .and_then(|value| value.as_i64().ok())
+        .unwrap_or(8);
+    if bits != 8 {
+        return 0;
+    }
+    let color_space = resolve_name(document, dict.get(b"ColorSpace").ok());
+    let components = match color_space.as_deref() {
+        Some(b"DeviceGray") => 1usize,
+        Some(b"DeviceRGB") => 3,
+        Some(b"DeviceCMYK") => 4,
+        _ => return 0,
+    };
+    let filter = resolve_name(document, dict.get(b"Filter").ok());
+    let flate = match filter.as_deref() {
+        None => false,
+        Some(b"FlateDecode") => true,
+        _ => return 0,
+    };
+    let width = width as usize;
+    let height = height as usize;
+    let Some(expected) = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(components))
+    else {
+        return 0;
+    };
+    if expected > 128 * 1024 * 1024 {
+        return 0;
+    }
+    let mut raw = if flate {
+        match stream.decompressed_content_with_limit(expected) {
+            Ok(raw) if raw.len() == expected => raw,
+            _ => return 0,
+        }
+    } else if stream.content.len() == expected {
+        stream.content.clone()
+    } else {
+        return 0;
+    };
+    let mut cleared = 0usize;
+    let mut touched = false;
+    for matrix in matrices {
+        let [a, b, c, d, e, f] = matrix.0;
+        if b.abs() > 1e-9 || c.abs() > 1e-9 || a.abs() < 1e-12 || d.abs() < 1e-12 {
+            continue;
+        }
+        for region in regions {
+            let region = normalize(*region);
+            let u0 = (region[0] - e) / a;
+            let u1 = (region[2] - e) / a;
+            let v0 = (region[1] - f) / d;
+            let v1 = (region[3] - f) / d;
+            let (u_min, u_max) = (u0.min(u1), u0.max(u1));
+            let (v_min, v_max) = (v0.min(v1), v0.max(v1));
+            let px0 = (u_min * width as f64).floor().max(0.0) as usize;
+            let px1 = ((u_max * width as f64).ceil()).clamp(0.0, width as f64) as usize;
+            let py0 = ((1.0 - v_max) * height as f64).floor().max(0.0) as usize;
+            let py1 = (((1.0 - v_min) * height as f64).ceil()).clamp(0.0, height as f64) as usize;
+            if px0 >= px1 || py0 >= py1 {
+                continue;
+            }
+            for py in py0..py1 {
+                for px in px0..px1 {
+                    let offset = (py * width + px) * components;
+                    let slice = &mut raw[offset..offset + components];
+                    if slice.iter().any(|byte| *byte != 0) {
+                        cleared += 1;
+                    }
+                    slice.fill(0);
+                }
+            }
+            touched = true;
+        }
+    }
+    if !touched || cleared == 0 {
+        return 0;
+    }
+    let Ok(object) = document.get_object_mut(id) else {
+        return 0;
+    };
+    let Ok(stream) = object.as_stream_mut() else {
+        return 0;
+    };
+    let content = if flate {
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        if std::io::Write::write_all(&mut encoder, &raw).is_err() {
+            return 0;
+        }
+        match encoder.finish() {
+            Ok(compressed) => compressed,
+            Err(_) => return 0,
+        }
+    } else {
+        raw
+    };
+    stream.dict.set("Length", content.len() as i64);
+    stream.content = content;
+    cleared
+}
+
+fn resolve_name(document: &Document, value: Option<&Object>) -> Option<Vec<u8>> {
+    let value = match value? {
+        Object::Reference(id) => document.get_object(*id).ok()?,
+        other => other,
+    };
+    value.as_name().ok().map(|name| name.to_vec())
 }
 
 fn resolve_xobject<'a>(
@@ -1354,6 +1545,83 @@ q 100 0 0 100 100 170 cm /Im1 Do Q"
             })
         });
         assert!(!survives, "thumbnail stream survived redaction");
+    }
+
+    #[test]
+    fn partially_covered_image_pixels_inside_region_are_cleared() {
+        let mut document = Document::load_mem(&sample_pdf()).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let resources_id = document
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"Resources")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let image_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 4,
+                "Height" => 4,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            [255u8, 0, 0].repeat(16),
+        ));
+        let resources = document.get_dictionary_mut(resources_id).unwrap();
+        let mut xobjects = resources
+            .get(b"XObject")
+            .ok()
+            .and_then(|value| value.as_dict().ok().cloned())
+            .unwrap_or_default();
+        xobjects.set("Im2", Object::Reference(image_id));
+        resources.set("XObject", Object::Dictionary(xobjects));
+        let content = document.get_page_content(page_id);
+        let mut updated = content.clone();
+        updated.extend_from_slice(b"\nq 100 0 0 100 240 200 cm /Im2 Do Q\n");
+        let stream_id = document.add_object(Stream::new(dictionary! {}, updated));
+        document
+            .get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Contents", Object::Reference(stream_id));
+        let mut input = Vec::new();
+        document.save_to(&mut input).unwrap();
+        let (output, report) = apply_redactions(&input, &plan()).unwrap();
+        assert_eq!(report.image_pixels_redacted, 4, "{report:?}");
+        let parsed = Document::load_mem(&output).unwrap();
+        let image = parsed
+            .objects
+            .values()
+            .filter_map(|object| object.as_stream().ok())
+            .find(|stream| {
+                stream
+                    .dict
+                    .get(b"Width")
+                    .and_then(|value| value.as_i64())
+                    .ok()
+                    == Some(4)
+                    && stream
+                        .dict
+                        .get(b"Height")
+                        .and_then(|value| value.as_i64())
+                        .ok()
+                        == Some(4)
+            })
+            .expect("partially redacted image stream");
+        let raw = image.content.clone();
+        assert_eq!(raw.len(), 48);
+        for row in 0..4 {
+            let left = (row * 4) * 3;
+            assert_eq!(&raw[left..left + 3], &[0, 0, 0], "covered column");
+            for col in 1..4 {
+                let offset = (row * 4 + col) * 3;
+                assert_eq!(&raw[offset..offset + 3], &[255, 0, 0], "outside column");
+            }
+        }
+        let (second, second_report) = apply_redactions(&output, &plan()).unwrap();
+        assert_eq!(second_report.image_pixels_redacted, 0, "{second_report:?}");
+        assert!(!second.is_empty());
     }
 
     #[test]
