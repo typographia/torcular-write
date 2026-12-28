@@ -253,6 +253,73 @@ fn apply_page_watermark(
     };
     let radians = edit.rotation.to_radians();
     let (sin, cos) = radians.sin_cos();
+    if edit.fixed_print {
+        let mut content = String::new();
+        content.push_str("q\n");
+        if gs_id.is_some() {
+            content.push_str("/TorcularWatermarkAlpha gs\n");
+        }
+        content.push_str(&format!(
+            "{:.6} {:.6} {:.6} rg\n",
+            edit.color[0], edit.color[1], edit.color[2]
+        ));
+        content.push_str(&format!(
+            "{cos:.6} {sin:.6} {:.6} {cos:.6} {:.6} {:.6} cm\n",
+            -sin,
+            center_x - page_box[0],
+            center_y - page_box[1]
+        ));
+        content.push_str("BT\n");
+        content.push_str(&format!("/TorcularWatermark {:.6} Tf\n", edit.font_size * scale));
+        for (index, (line_width, bytes)) in lines.iter().enumerate() {
+            let local_x = match edit.text_align.as_str() {
+                "center" => -(line_width * scale) / 2.0,
+                "right" => -line_width * scale,
+                _ => -width / 2.0,
+            };
+            let baseline = height / 2.0
+                - index as f64 * line_height * scale
+                - edit.font_size * scale * 0.8;
+            content.push_str(&format!(
+                "1 0 0 1 {local_x:.6} {baseline:.6} Tm\n({}) Tj\n",
+                escape_pdf_literal(bytes)
+            ));
+        }
+        content.push_str("ET\nQ\n");
+        let mut fonts = Dictionary::new();
+        fonts.set(WATERMARK_FONT.to_vec(), Object::Reference(font_id));
+        let mut form_resources = Dictionary::new();
+        form_resources.set(b"Font".to_vec(), Object::Dictionary(fonts));
+        if let Some(gs_id) = gs_id {
+            let mut ext = Dictionary::new();
+            ext.set(WATERMARK_ALPHA.to_vec(), Object::Reference(gs_id));
+            form_resources.set(b"ExtGState".to_vec(), Object::Dictionary(ext));
+        }
+        let form_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Form",
+                "FormType" => 1,
+                "BBox" => vec![
+                    Object::Real(0.0),
+                    Object::Real(0.0),
+                    Object::Real(page_width as f32),
+                    Object::Real(page_height as f32),
+                ],
+                "Resources" => Object::Dictionary(form_resources),
+            },
+            content.into_bytes(),
+        ));
+        return attach_fixed_print_watermark(
+            document,
+            page_id,
+            page_box,
+            form_id,
+            ocg_id,
+            edit.on_screen,
+            edit.on_print,
+        );
+    }
     let mut content = String::new();
     content.push_str(&format!("/OC /{ocg_name} BDC\n"));
     content.push_str("q\n");
@@ -288,6 +355,43 @@ fn apply_page_watermark(
 
     attach_page_resources(document, page_id, font_id, gs_id, ocg_id, ocg_name)?;
     add_page_content(document, page_id, content.as_bytes(), edit.on_top)
+}
+
+fn attach_fixed_print_watermark(
+    document: &mut Document,
+    page_id: ObjectId,
+    page_box: [f64; 4],
+    appearance_id: ObjectId,
+    ocg_id: ObjectId,
+    on_screen: bool,
+    on_print: bool,
+) -> Result<(), String> {
+    let mut flags = 0_i64;
+    if on_print {
+        flags |= 4;
+    }
+    if !on_screen {
+        flags |= 32;
+    }
+    let [x0, y0, x1, y1] = page_box;
+    let annotation_id = document.add_object(dictionary! {
+        "Type" => "Annot",
+        "Subtype" => "Watermark",
+        "Rect" => vec![x0.into(), y0.into(), x1.into(), y1.into()],
+        "F" => Object::Integer(flags),
+        "OC" => Object::Reference(ocg_id),
+        "AP" => dictionary! {
+            "N" => Object::Reference(appearance_id),
+        },
+        "FixedPrint" => dictionary! {
+            "Type" => "FixedPrint",
+            "Matrix" => vec![1.into(), 0.into(), 0.into(), 1.into(), x0.into(), y0.into()],
+            "H" => Object::Real(0.0),
+            "V" => Object::Real(0.0),
+        },
+        "P" => Object::Reference(page_id),
+    });
+    crate::annotation::attach_to_page(document, page_id, annotation_id)
 }
 
 fn attach_page_resources(
@@ -579,6 +683,59 @@ pub fn apply_image_watermark(
             _ => (page_box[1] + page_box[3]) / 2.0 + vert_offset,
         };
         let (sin, cos) = edit.rotation.to_radians().sin_cos();
+        if edit.fixed_print {
+            let mut content = String::new();
+            content.push_str("q\n");
+            if gs_id.is_some() {
+                content.push_str("/TorcularWatermarkAlpha gs\n");
+            }
+            content.push_str(&format!(
+                "{cos:.6} {sin:.6} {:.6} {cos:.6} {:.6} {:.6} cm\n",
+                -sin,
+                center_x - page_box[0],
+                center_y - page_box[1]
+            ));
+            content.push_str(&format!(
+                "{width:.6} 0 0 {height:.6} {:.6} {:.6} cm\n",
+                -width / 2.0,
+                -height / 2.0
+            ));
+            content.push_str(&format!("/{resource_name} Do\nQ\n"));
+            let mut xobjects = Dictionary::new();
+            xobjects.set(resource_name.as_bytes().to_vec(), Object::Reference(image_id));
+            let mut form_resources = Dictionary::new();
+            form_resources.set(b"XObject".to_vec(), Object::Dictionary(xobjects));
+            if let Some(gs_id) = gs_id {
+                let mut ext = Dictionary::new();
+                ext.set(WATERMARK_ALPHA.to_vec(), Object::Reference(gs_id));
+                form_resources.set(b"ExtGState".to_vec(), Object::Dictionary(ext));
+            }
+            let form_id = document.add_object(Stream::new(
+                dictionary! {
+                    "Type" => "XObject",
+                    "Subtype" => "Form",
+                    "FormType" => 1,
+                    "BBox" => vec![
+                        Object::Real(0.0),
+                        Object::Real(0.0),
+                        Object::Real(page_width as f32),
+                        Object::Real(page_height as f32),
+                    ],
+                    "Resources" => Object::Dictionary(form_resources),
+                },
+                content.into_bytes(),
+            ));
+            attach_fixed_print_watermark(
+                document,
+                page_id,
+                page_box,
+                form_id,
+                ocg_id,
+                edit.on_screen,
+                edit.on_print,
+            )?;
+            continue;
+        }
         let mut content = String::new();
         content.push_str(&format!("/OC /{ocg_name} BDC\n"));
         content.push_str("q\n");
@@ -781,6 +938,7 @@ mod tests {
             on_top: true,
             on_screen: true,
             on_print: true,
+            fixed_print: false,
             rotation: 45.0,
             opacity: 0.25,
             scale: 1.0,
@@ -886,6 +1044,7 @@ mod tests {
             on_top: true,
             on_screen: true,
             on_print: true,
+            fixed_print: false,
             source_page: 0,
             rotation: 0.0,
             opacity: 0.5,
@@ -1005,6 +1164,7 @@ mod tests {
             on_top: true,
             on_screen: true,
             on_print: true,
+            fixed_print: false,
             source_page: 0,
             rotation: 0.0,
             opacity: 0.5,
@@ -1064,4 +1224,235 @@ mod tests {
         assert!(error.contains("out of range"));
     }
 
+
+    #[test]
+    fn fixed_print_text_watermark_writes_annotation_ap_fixed_print_and_survives_save() {
+        let (mut document, page) = fixture();
+        let mut edit = watermark("Draft");
+        edit.fixed_print = true;
+        edit.on_top = false;
+        edit.on_screen = false;
+        edit.on_print = true;
+        apply_text_watermarks(&mut document, &[edit]).unwrap();
+
+        let page_dict = document.get_dictionary(page).unwrap();
+        assert!(page_dict.get(b"Contents").unwrap().as_reference().is_ok());
+        let annots = page_dict.get(b"Annots").unwrap().as_array().unwrap();
+        assert_eq!(annots.len(), 1);
+        let annot_id = annots[0].as_reference().unwrap();
+        let annot = document.get_dictionary(annot_id).unwrap();
+        assert_eq!(annot.get(b"Type").unwrap().as_name().unwrap(), b"Annot");
+        assert_eq!(
+            annot.get(b"Subtype").unwrap().as_name().unwrap(),
+            b"Watermark"
+        );
+        let rect = annot.get(b"Rect").unwrap().as_array().unwrap();
+        let rect: Vec<f32> = rect.iter().map(|value| value.as_float().unwrap()).collect();
+        assert_eq!(rect, vec![0.0, 0.0, 612.0, 792.0]);
+        assert_eq!(annot.get(b"F").unwrap().as_i64().unwrap(), 36);
+        let ocg_id = annot.get(b"OC").unwrap().as_reference().unwrap();
+        let ocg = document.get_dictionary(ocg_id).unwrap();
+        assert_eq!(ocg.get(b"Type").unwrap().as_name().unwrap(), b"OCG");
+        let catalog = document.catalog().unwrap().clone();
+        let properties = catalog.get(b"OCProperties").unwrap().as_dict().unwrap();
+        let ocgs = properties.get(b"OCGs").unwrap().as_array().unwrap();
+        assert!(ocgs
+            .iter()
+            .any(|value| value.as_reference().ok() == Some(ocg_id)));
+
+        let fixed = annot.get(b"FixedPrint").unwrap().as_dict().unwrap();
+        assert_eq!(
+            fixed.get(b"Type").unwrap().as_name().unwrap(),
+            b"FixedPrint"
+        );
+        let matrix = fixed.get(b"Matrix").unwrap().as_array().unwrap();
+        assert_eq!(matrix.len(), 6);
+        assert_eq!(matrix[0].as_float().unwrap(), 1.0);
+        assert_eq!(matrix[3].as_float().unwrap(), 1.0);
+        assert_eq!(fixed.get(b"H").unwrap().as_float().unwrap(), 0.0);
+        assert_eq!(fixed.get(b"V").unwrap().as_float().unwrap(), 0.0);
+
+        let appearance_id = annot
+            .get(b"AP")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"N")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let form = document
+            .get_object(appearance_id)
+            .unwrap()
+            .as_stream()
+            .unwrap();
+        assert_eq!(form.dict.get(b"Subtype").unwrap().as_name().unwrap(), b"Form");
+        assert_eq!(form.dict.get(b"FormType").unwrap().as_i64().unwrap(), 1);
+        let bbox = form.dict.get(b"BBox").unwrap().as_array().unwrap();
+        let bbox: Vec<f32> = bbox.iter().map(|value| value.as_float().unwrap()).collect();
+        assert_eq!(bbox, vec![0.0, 0.0, 612.0, 792.0]);
+        let resources = form.dict.get(b"Resources").unwrap().as_dict().unwrap();
+        assert!(resources
+            .get(b"Font")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .has(b"TorcularWatermark"));
+        assert!(resources
+            .get(b"ExtGState")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .has(b"TorcularWatermarkAlpha"));
+        let content = String::from_utf8(form.get_plain_content().unwrap()).unwrap();
+        assert!(content.starts_with("q\n"));
+        assert!(content.contains("/TorcularWatermarkAlpha gs"));
+        assert!(content.contains("/TorcularWatermark 48.000000 Tf"));
+        assert!(content.contains("(Draft) Tj"));
+        assert!(!content.contains("/OC "));
+        assert!(content.ends_with("ET\nQ\n"));
+
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        let file = torcular_syntax::PdfFile::from_bytes(bytes);
+        let saved = file.document().unwrap();
+        let saved_page_id = *saved.get_pages().get(&1).unwrap();
+        let saved_page = saved.get_dictionary(saved_page_id).unwrap();
+        let saved_annots = saved_page
+            .get_deref(b"Annots", &saved)
+            .unwrap()
+            .as_array()
+            .unwrap();
+        assert_eq!(saved_annots.len(), 1);
+        let saved_annot = saved
+            .get_dictionary(saved_annots[0].as_reference().unwrap())
+            .unwrap();
+        assert_eq!(
+            saved_annot.get(b"Subtype").unwrap().as_name().unwrap(),
+            b"Watermark"
+        );
+        assert_eq!(
+            saved_annot
+                .get(b"FixedPrint")
+                .unwrap()
+                .as_dict()
+                .unwrap()
+                .get(b"Type")
+                .unwrap()
+                .as_name()
+                .unwrap(),
+            b"FixedPrint"
+        );
+        let saved_form_id = saved_annot
+            .get(b"AP")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"N")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        assert_eq!(
+            saved
+                .get_object(saved_form_id)
+                .unwrap()
+                .as_stream()
+                .unwrap()
+                .dict
+                .get(b"Subtype")
+                .unwrap()
+                .as_name()
+                .unwrap(),
+            b"Form"
+        );
+    }
+
+    #[test]
+    fn fixed_print_image_watermark_writes_annotation_with_xobject_appearance() {
+        let (mut document, page) = fixture();
+        let edit = ImageWatermarkEdit {
+            path: "/icons/logo.png".to_string(),
+            start: None,
+            end: None,
+            on_top: true,
+            on_screen: true,
+            on_print: false,
+            fixed_print: true,
+            source_page: 0,
+            rotation: 0.0,
+            opacity: 0.5,
+            scale: 100.0,
+            horiz_align: "center".to_string(),
+            vert_align: "center".to_string(),
+            horiz_offset: 0.0,
+            vert_offset: 0.0,
+            percentage: false,
+        };
+        apply_image_watermark(&mut document, &edit, crate::formula::TEST_PNG_1X1).unwrap();
+        let page_dict = document.get_dictionary(page).unwrap();
+        assert!(page_dict.get(b"Contents").unwrap().as_reference().is_ok());
+        let page_resources = page_dict.get(b"Resources").unwrap().as_dict().unwrap();
+        assert!(page_resources.is_empty());
+        let annots = page_dict.get(b"Annots").unwrap().as_array().unwrap();
+        assert_eq!(annots.len(), 1);
+        let annot = document
+            .get_dictionary(annots[0].as_reference().unwrap())
+            .unwrap();
+        assert_eq!(
+            annot.get(b"Subtype").unwrap().as_name().unwrap(),
+            b"Watermark"
+        );
+        assert_eq!(annot.get(b"F").unwrap().as_i64().unwrap(), 0);
+        assert!(annot.get(b"FixedPrint").unwrap().as_dict().is_ok());
+        let appearance_id = annot
+            .get(b"AP")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .get(b"N")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let form = document
+            .get_object(appearance_id)
+            .unwrap()
+            .as_stream()
+            .unwrap();
+        assert_eq!(form.dict.get(b"Subtype").unwrap().as_name().unwrap(), b"Form");
+        let resources = form.dict.get(b"Resources").unwrap().as_dict().unwrap();
+        let xobjects = resources.get(b"XObject").unwrap().as_dict().unwrap();
+        assert!(xobjects
+            .iter()
+            .any(|(name, _)| name.starts_with(b"TorcularWatermarkImage")));
+        assert!(resources
+            .get(b"ExtGState")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .has(b"TorcularWatermarkAlpha"));
+        let content = String::from_utf8(form.get_plain_content().unwrap()).unwrap();
+        assert!(content.contains("/TorcularWatermarkAlpha gs"));
+        assert!(content.contains(" Do\n"));
+        assert!(!content.contains("/OC "));
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        let file = torcular_syntax::PdfFile::from_bytes(bytes);
+        let saved = file.document().unwrap();
+        let saved_page_id = *saved.get_pages().get(&1).unwrap();
+        let saved_page = saved.get_dictionary(saved_page_id).unwrap();
+        assert!(saved_page
+            .get_deref(b"Annots", &saved)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| {
+                saved
+                    .get_dictionary(item.as_reference().unwrap())
+                    .ok()
+                    .and_then(|dict| dict.get(b"Subtype").ok())
+                    .and_then(|value| value.as_name().ok())
+                    == Some(b"Watermark".as_slice())
+            }));
+    }
 }
