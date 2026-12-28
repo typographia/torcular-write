@@ -375,6 +375,54 @@ pub fn set_page_tab_order(dst: &mut Document, page: u32, order: &str) -> Result<
     Ok(())
 }
 
+/// Sets `/MediaBox`, `/CropBox`, `/TrimBox`, `/BleedBox` or `/ArtBox` on the
+/// zero-based inclusive page range `start..=end`.
+pub fn set_page_box(
+    dst: &mut Document,
+    box_name: &str,
+    start: u32,
+    end: u32,
+    rect: [f64; 4],
+) -> Result<(), PageError> {
+    let key = match box_name.trim().to_ascii_lowercase().as_str() {
+        "media" | "mediabox" => "MediaBox",
+        "crop" | "cropbox" => "CropBox",
+        "trim" | "trimbox" => "TrimBox",
+        "bleed" | "bleedbox" => "BleedBox",
+        "art" | "artbox" => "ArtBox",
+        other => return Err(edit(format!("unknown page box {other:?}"))),
+    };
+    let [left, bottom, right, top] = rect;
+    if !left.is_finite()
+        || !bottom.is_finite()
+        || !right.is_finite()
+        || !top.is_finite()
+        || right <= left
+        || top <= bottom
+    {
+        return Err(edit(format!("invalid page box rectangle {rect:?}")));
+    }
+    if start > end {
+        return Ok(());
+    }
+    let order: Vec<ObjectId> = dst.get_pages().values().copied().collect();
+    let object = Object::Array(vec![
+        Object::Real(left as f32),
+        Object::Real(bottom as f32),
+        Object::Real(right as f32),
+        Object::Real(top as f32),
+    ]);
+    for page_index in start..=end {
+        let page_id = *order
+            .get(page_index as usize)
+            .ok_or(PageError::PageOutOfRange(page_index))?;
+        dst.get_dictionary_mut(page_id)
+            .map_err(edit)?
+            .set(key.as_bytes().to_vec(), object.clone());
+    }
+    Ok(())
+}
+
 /// Sets the page's effective `/Rotate` to `rotation`, modulo 360.
 pub fn set_page_rotation(dst: &mut Document, page: u32, rotation: i32) -> Result<(), PageError> {
     if rotation % 90 != 0 {
