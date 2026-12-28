@@ -155,11 +155,20 @@ fn page_content_entries(document: &Document, page: &Dictionary) -> Vec<Object> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TableCell {
+    table: u32,
+    row: u32,
+    column: u32,
+    header: bool,
+}
+
 #[derive(Clone, Debug)]
 struct TextBlockPlan {
     role: &'static [u8],
     mcid: u32,
     list_item: bool,
+    table: Option<TableCell>,
 }
 
 fn append_pdf_string(bytes: &[u8], out: &mut String) {
@@ -302,11 +311,16 @@ fn rewrite_text_blocks(
     let content = Content::decode(&data).ok()?;
     let operations = &content.operations;
     let mut current_size = 12.0f32;
+    let mut line_x = 0.0f32;
+    let mut line_y = 0.0f32;
+    let mut leading = 0.0f32;
     let mut in_bt = false;
     let mut block_start = 0usize;
     let mut block_has_show = false;
     let mut block_max_size = 0.0f32;
-    let mut blocks: Vec<(usize, usize, f32, String)> = Vec::new();
+    let mut block_x = 0.0f32;
+    let mut block_y = 0.0f32;
+    let mut blocks: Vec<(usize, usize, f32, String, f32, f32)> = Vec::new();
     let image_names = page_image_names(document, page_id);
     let mut image_ops: Vec<usize> = Vec::new();
     let mut show_sizes: Vec<(i32, usize)> = Vec::new();
@@ -317,14 +331,53 @@ fn rewrite_text_blocks(
                 block_start = index;
                 block_has_show = false;
                 block_max_size = 0.0;
+                line_x = 0.0;
+                line_y = 0.0;
+                leading = 0.0;
             }
             "ET" if in_bt => {
                 if block_has_show {
                     let text = text_block_content(&operations[block_start..=index]);
-                    blocks.push((block_start, index + 1, block_max_size, text));
+                    blocks.push((
+                        block_start,
+                        index + 1,
+                        block_max_size,
+                        text,
+                        block_x,
+                        block_y,
+                    ));
                 }
                 in_bt = false;
             }
+            "TL" => {
+                if let Some(value) = operation.operands.first().and_then(object_number) {
+                    leading = value;
+                }
+            }
+            "Td" | "TD" => {
+                if let (Some(tx), Some(ty)) = (
+                    operation.operands.first().and_then(object_number),
+                    operation.operands.get(1).and_then(object_number),
+                ) {
+                    line_x += tx;
+                    line_y += ty;
+                    if operation.operator.as_ref() == "TD" {
+                        leading = -(ty);
+                    }
+                }
+            }
+            "Tm" => {
+                if let (Some(e), Some(f)) = (
+                    operation.operands.get(4).and_then(object_number),
+                    operation.operands.get(5).and_then(object_number),
+                ) {
+                    line_x = e;
+                    line_y = f;
+                }
+            }
+            "T*" => line_y -= leading,
+            "'" => line_y -= leading,
+            "\"" => line_y -= leading,
             "Tf" => {
                 if let Some(size) = operation.operands.get(1).and_then(object_number) {
                     if size.is_finite() && size > 0.0 {
@@ -348,6 +401,10 @@ fn rewrite_text_blocks(
                 }
             }
             "Tj" | "TJ" | "'" | "\"" if in_bt => {
+                if !block_has_show {
+                    block_x = line_x;
+                    block_y = line_y;
+                }
                 block_has_show = true;
                 block_max_size = block_max_size.max(current_size);
                 let key = (current_size * 10.0).round() as i32;
@@ -369,16 +426,94 @@ fn rewrite_text_blocks(
         .map(|(size, _)| *size)
         .unwrap_or(120);
     let body_size = body_key as f32 / 10.0;
-    let mut segments: Vec<(usize, usize, &'static [u8], bool, String)> =
+    let mut table_marks: Vec<Option<TableCell>> = vec![None; blocks.len()];
+    let mut rows: Vec<(usize, usize, f32)> = Vec::new();
+    let mut row_start = 0usize;
+    while row_start < blocks.len() {
+        let y = blocks[row_start].5;
+        let mut row_end = row_start + 1;
+        while row_end < blocks.len() && (blocks[row_end].5 - y).abs() <= 2.5 {
+            row_end += 1;
+        }
+        rows.push((row_start, row_end, y));
+        row_start = row_end;
+    }
+    let row_columns = |row: &(usize, usize, f32),
+                       blocks: &[(usize, usize, f32, String, f32, f32)]|
+     -> Vec<usize> {
+        let mut indexes: Vec<usize> = (row.0..row.1).collect();
+        indexes.sort_by(|a, b| blocks[*a].4.total_cmp(&blocks[*b].4));
+        indexes
+    };
+    let rows_aligned = |left: &(usize, usize, f32),
+                        right: &(usize, usize, f32),
+                        blocks: &[(usize, usize, f32, String, f32, f32)]|
+     -> bool {
+        if left.1 - left.0 < 2 || right.1 - right.0 < 2 {
+            return false;
+        }
+        let left_columns = row_columns(left, blocks);
+        let right_columns = row_columns(right, blocks);
+        let mut matches = 0usize;
+        for left_index in &left_columns {
+            let left_x = blocks[*left_index].4;
+            if right_columns
+                .iter()
+                .any(|right_index| (blocks[*right_index].4 - left_x).abs() <= 8.0)
+            {
+                matches += 1;
+            }
+        }
+        matches >= 2
+    };
+    let mut table_count = 0u32;
+    let mut row_index = 0usize;
+    while row_index < rows.len() {
+        if rows[row_index].1 - rows[row_index].0 < 2 {
+            row_index += 1;
+            continue;
+        }
+        let mut run_end = row_index + 1;
+        while run_end < rows.len()
+            && rows[run_end].1 - rows[run_end].0 >= 2
+            && rows_aligned(&rows[run_end - 1], &rows[run_end], &blocks)
+        {
+            run_end += 1;
+        }
+        if run_end - row_index >= 2 {
+            let table = table_count;
+            table_count += 1;
+            for (run_row, row) in rows[row_index..run_end].iter().enumerate() {
+                let columns = row_columns(row, &blocks);
+                for (column, block_index) in columns.into_iter().enumerate() {
+                    table_marks[block_index] = Some(TableCell {
+                        table,
+                        row: run_row as u32,
+                        column: column as u32,
+                        header: run_row == 0,
+                    });
+                }
+            }
+        }
+        row_index = run_end.max(row_index + 1);
+    }
+    let mut segments: Vec<(usize, usize, &'static [u8], bool, Option<TableCell>)> =
         Vec::with_capacity(blocks.len() + image_ops.len());
-    for (start, end, size, text) in blocks {
-        let list_item = is_list_item_text(&text);
+    for (block_index, (start, end, size, text, _, _)) in blocks.into_iter().enumerate() {
+        let table = table_marks[block_index];
+        let list_item = table.is_none() && is_list_item_text(&text);
         let ratio = if body_size > 0.0 {
             size / body_size
         } else {
             1.0
         };
-        let role: &'static [u8] = if list_item {
+        let role: &'static [u8] = if let Some(cell) = table {
+            if cell.header {
+                b"TH"
+            } else {
+                b"TD"
+            }
+        } else if list_item {
             b"LBody"
         } else if ratio >= 1.8 {
             b"H1"
@@ -389,7 +524,7 @@ fn rewrite_text_blocks(
         } else {
             b"P"
         };
-        segments.push((start, end, role, list_item, text));
+        segments.push((start, end, role, list_item, table));
     }
     for index in image_ops {
         if segments
@@ -398,13 +533,13 @@ fn rewrite_text_blocks(
         {
             continue;
         }
-        segments.push((index, index + 1, b"Figure", false, String::new()));
+        segments.push((index, index + 1, b"Figure", false, None));
     }
     segments.sort_by_key(|(start, _, _, _, _)| *start);
     let mut plans = Vec::with_capacity(segments.len());
     let mut rewritten = Vec::with_capacity(operations.len() + segments.len() * 2);
     let mut cursor = 0usize;
-    for (start, end, role, list_item, _) in segments {
+    for (start, end, role, list_item, table) in segments {
         if start < cursor {
             continue;
         }
@@ -425,6 +560,7 @@ fn rewrite_text_blocks(
             role,
             mcid,
             list_item,
+            table,
         });
         cursor = end;
     }
@@ -617,6 +753,76 @@ pub fn apply_auto_tag(document: &mut Document) -> Result<AutoTagReport, String> 
             block_mcr.set("Type", Object::Name(b"MCR".to_vec().into()));
             block_mcr.set("Pg", Object::Reference(page_id));
             block_mcr.set("MCID", Object::Integer(i64::from(block.mcid)));
+            if let Some(cell) = block.table {
+                let table_number = cell.table;
+                let table_id = document.new_object_id();
+                structure_kids.push(Object::Reference(table_id));
+                let mut row_refs = Vec::new();
+                while index < blocks.len() {
+                    let Some(first_cell) = blocks[index].table else {
+                        break;
+                    };
+                    if first_cell.table != table_number {
+                        break;
+                    }
+                    let row_number = first_cell.row;
+                    let row_id = document.new_object_id();
+                    let mut cell_refs = Vec::new();
+                    while index < blocks.len() {
+                        let Some(current) = blocks[index].table else {
+                            break;
+                        };
+                        if current.table != table_number || current.row != row_number {
+                            break;
+                        }
+                        let cell = &blocks[index];
+                        let mut cell_mcr = Dictionary::new();
+                        cell_mcr.set("Type", Object::Name(b"MCR".to_vec().into()));
+                        cell_mcr.set("Pg", Object::Reference(page_id));
+                        cell_mcr.set("MCID", Object::Integer(i64::from(cell.mcid)));
+                        let cell_id = document.new_object_id();
+                        let mut cell_elem = Dictionary::new();
+                        cell_elem.set("Type", Object::Name(b"StructElem".to_vec().into()));
+                        cell_elem.set("S", Object::Name(cell.role.to_vec().into()));
+                        cell_elem.set("P", Object::Reference(row_id));
+                        cell_elem.set("Pg", Object::Reference(page_id));
+                        cell_elem.set("K", Object::Dictionary(cell_mcr));
+                        document
+                            .objects
+                            .insert(cell_id, Object::Dictionary(cell_elem));
+                        cell_refs.push(Object::Reference(cell_id));
+                        parent_entries.push(Object::Reference(cell_id));
+                        created_blocks += 1;
+                        index += 1;
+                    }
+                    let mut row_elem = Dictionary::new();
+                    row_elem.set("Type", Object::Name(b"StructElem".to_vec().into()));
+                    row_elem.set("S", Object::Name(b"TR".to_vec().into()));
+                    row_elem.set("P", Object::Reference(table_id));
+                    row_elem.set("Pg", Object::Reference(page_id));
+                    row_elem.set("K", Object::Array(cell_refs));
+                    document
+                        .objects
+                        .insert(row_id, Object::Dictionary(row_elem));
+                    row_refs.push(Object::Reference(row_id));
+                    created_blocks += 1;
+                }
+                let mut attributes = Dictionary::new();
+                attributes.set("O", Object::Name(b"Table".to_vec().into()));
+                attributes.set("Summary", crate::metadata::text_object("Auto-tagged table"));
+                let mut table_elem = Dictionary::new();
+                table_elem.set("Type", Object::Name(b"StructElem".to_vec().into()));
+                table_elem.set("S", Object::Name(b"Table".to_vec().into()));
+                table_elem.set("P", Object::Reference(p_id));
+                table_elem.set("Pg", Object::Reference(page_id));
+                table_elem.set("K", Object::Array(row_refs));
+                table_elem.set("A", Object::Dictionary(attributes));
+                document
+                    .objects
+                    .insert(table_id, Object::Dictionary(table_elem));
+                created_blocks += 1;
+                continue;
+            }
             if block.list_item {
                 let list_id = document.new_object_id();
                 structure_kids.push(Object::Reference(list_id));
@@ -1397,5 +1603,86 @@ mod tests {
         let text = String::from_utf8_lossy(&content);
         assert!(text.contains("Figure"), "{text}");
         assert!(text.contains("/P"), "{text}");
+    }
+    #[test]
+    fn auto_tag_marks_aligned_cells_as_table_structure() {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 10 Tf 1 0 0 1 72 700 Tm (Name) Tj ET\nBT /F1 10 Tf 1 0 0 1 220 700 Tm (Value) Tj ET\nBT /F1 10 Tf 1 0 0 1 72 680 Tm (One) Tj ET\nBT /F1 10 Tf 1 0 0 1 220 680 Tm (Two) Tj ET\n".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => Object::Reference(content_id),
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" } } },
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        let input = PdfFile::from_bytes(bytes);
+        let (output, report) = write_with_auto_tag(&input, false).unwrap();
+        assert_eq!(report.elements_created, 9);
+        let parsed = PdfFile::from_bytes(output).document().unwrap();
+        let tree = torcular_content::structure::document_structure(&parsed).expect("tree");
+        let page_entries = tree.parent_tree.get(&0).expect("page parent entry");
+        let roles: Vec<Vec<u8>> = page_entries
+            .iter()
+            .map(|entry| {
+                let torcular_content::structure::StructureRef::Element(id) =
+                    entry.as_ref().unwrap()
+                else {
+                    panic!("element");
+                };
+                parsed
+                    .get_dictionary(*id)
+                    .unwrap()
+                    .get(b"S")
+                    .unwrap()
+                    .as_name()
+                    .unwrap()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(
+            roles,
+            vec![
+                b"TH".to_vec(),
+                b"TH".to_vec(),
+                b"TD".to_vec(),
+                b"TD".to_vec()
+            ]
+        );
+        let report = torcular_content::a11y::accessibility_report(&parsed).expect("a11y");
+        for code in [
+            "a11y.table-no-headers",
+            "a11y.table-summary",
+            "a11y.table-no-rows",
+            "a11y.table-irregular",
+            "a11y.table-row-no-cells",
+            "a11y.table-row-placement",
+            "a11y.table-cell-placement",
+            "a11y.tagged-content",
+        ] {
+            assert!(
+                !report.issues.iter().any(|issue| issue.code == code),
+                "unexpected {code}: {:?}",
+                report.issues
+            );
+        }
     }
 }
