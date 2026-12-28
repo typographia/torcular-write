@@ -630,9 +630,7 @@ fn embed_jpeg(
     let color_space = match info.pixel_format {
         jpeg_decoder::PixelFormat::L8 => "DeviceGray",
         jpeg_decoder::PixelFormat::RGB24 => "DeviceRGB",
-        jpeg_decoder::PixelFormat::CMYK32 => {
-            return Err("JPEG is CMYK; only RGB/Gray are supported; image skipped".to_string())
-        }
+        jpeg_decoder::PixelFormat::CMYK32 => "DeviceCMYK",
         other => {
             return Err(format!(
                 "JPEG pixel format {other:?} is not supported; image skipped"
@@ -3549,6 +3547,47 @@ mod tests {
         let mut bytes = Vec::new();
         document.save_to(&mut bytes).expect("save fixture");
         PdfFile::from_bytes(bytes)
+    }
+
+    const CMYK_JPEG_B64: &str = "/9j/7gAOQWRvYmUAZAAAAAAA/9sAQwACAQEBAQECAQEBAgICAgIEAwICAgIFBAQDBAYFBgYGBQYGBgcJCAYHCQcGBggLCAkKCgoKCgYICwwLCgwJCgoK/8AAFAgAAgACBEMRAE0RAFkRAEsRAP/EAB8AAAEFAQEBAQEBAAAAAAAAAAABAgMEBQYHCAkKC//EALUQAAIBAwMCBAMFBQQEAAABfQECAwAEEQUSITFBBhNRYQcicRQygZGhCCNCscEVUtHwJDNicoIJChYXGBkaJSYnKCkqNDU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6g4SFhoeIiYqSk5SVlpeYmZqio6Slpqeoqaqys7S1tre4ubrCw8TFxsfIycrS09TV1tfY2drh4uPk5ebn6Onq8fLz9PX29/j5+v/aAA4EQwBNAFkASwAAPwD9Hf8Agnt/wT2/YF+Pf7AvwP8Ajp8dP2Hvg/408beNPg/4Z13xj4x8WfDTStR1XXdVvNKtri7v727uLd5rq5nmkkllmlZnkd2ZmLMTX6+/8Enf+UWX7NP/AGb/AODf/THZ1+vv/Dp3/gll/wBI0/2f/wDwzeh//Itfv5X/2Q==";
+
+    #[test]
+    fn cmyk_jpeg_is_embedded_as_device_cmyk_dct() {
+        let template = form_image_template();
+        let packet = format!(
+            r#"<form xmlns="http://www.xfa.org/schema/xfa-form/2.6/">
+    <form1><Photo><value><image contentType="image/jpeg" transferEncoding="base64">{}</image></value></Photo></form1>
+  </form>"#,
+            CMYK_JPEG_B64
+        );
+        let input = build_with_form_packet(&template, &packet);
+        let (output, report) = write(&input, XfaWriteOptions::default());
+        assert!(
+            !report.warnings.iter().any(|warning| warning.contains("image")),
+            "{:?}",
+            report.warnings
+        );
+        let document = output.document().expect("parse output");
+        let xobjects = page_xobjects(&document);
+        assert_eq!(xobjects.len(), 1, "exactly one image XObject: {xobjects:?}");
+        let image = xobjects
+            .iter()
+            .next()
+            .and_then(|(_, object)| object.as_reference().ok())
+            .and_then(|id| document.get_object(id).ok())
+            .and_then(|object| object.as_stream().ok())
+            .expect("image stream");
+        assert_eq!(
+            image.dict.get(b"ColorSpace").and_then(Object::as_name).ok(),
+            Some(&b"DeviceCMYK"[..])
+        );
+        assert_eq!(
+            image.dict.get(b"Filter").and_then(Object::as_name).ok(),
+            Some(&b"DCTDecode"[..])
+        );
+        assert_eq!(image.dict.get(b"Width").unwrap().as_i64().unwrap(), 2);
+        assert_eq!(image.dict.get(b"Height").unwrap().as_i64().unwrap(), 2);
+        assert_eq!(image.content, decode_b64(CMYK_JPEG_B64));
     }
 
     #[test]
