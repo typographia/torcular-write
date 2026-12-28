@@ -39,11 +39,12 @@ pub fn apply_field_mutations(
     Ok(())
 }
 
-#[derive(Clone, Copy, Debug)]
-struct EmbeddedIcon {
-    form_id: ObjectId,
-    width: f32,
-    height: f32,
+#[derive(Clone, Debug)]
+pub(crate) struct EmbeddedIcon {
+    pub(crate) form_id: ObjectId,
+    pub(crate) width: f32,
+    pub(crate) height: f32,
+    pub(crate) format: String,
 }
 
 fn validate_widget_rect(rect: [f64; 4]) -> Result<[f64; 4], String> {
@@ -713,7 +714,7 @@ fn detect_icon_format(
     Err("icon artwork format is missing or unsupported".to_string())
 }
 
-fn embed_icon_artwork(
+pub(crate) fn embed_icon_artwork(
     document: &mut Document,
     artwork: &IconArtwork,
 ) -> Result<Option<EmbeddedIcon>, String> {
@@ -763,6 +764,7 @@ fn embed_icon_artwork(
             form_id,
             width: width as f32,
             height: height as f32,
+            format: format.clone(),
         }));
     }
     let (image_id, width, height) = match format.as_str() {
@@ -863,6 +865,7 @@ fn embed_icon_artwork(
         form_id,
         width: width as f32,
         height: height as f32,
+        format,
     }))
 }
 

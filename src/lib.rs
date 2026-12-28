@@ -26,6 +26,7 @@ pub mod translate;
 pub mod form_mutate;
 pub mod form_ocg;
 pub mod formfill;
+pub mod icons;
 pub mod formula;
 pub mod xfa_datasets;
 pub mod xfa_image;
