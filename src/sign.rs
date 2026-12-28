@@ -1209,6 +1209,7 @@ mod tests {
         let result = signature.verify(&output);
         assert!(result.verified, "{:?}", result.error);
         assert_eq!(result.status, "verified");
+        assert_eq!(result.signature_timestamp_verified, None);
         assert!(result.signer_subject.as_deref().unwrap_or_default().contains(subject));
 
         // Recompute the digest over the two ranges and compare it with the
@@ -1261,7 +1262,11 @@ mod tests {
         let signatures = document_signatures(&document);
         assert_eq!(signatures.len(), 1);
         let signature = &signatures[0];
-        assert!(signature.verify(&output).verified);
+        let verification = signature.verify(&output);
+        assert!(verification.verified);
+        assert_eq!(verification.signature_timestamp_verified, Some(true), "{verification:?}");
+        assert!(verification.signature_timestamp_error.is_none());
+        assert!(verification.signature_timestamp_signer_sha256.is_some());
 
         let mut reader = der::SliceReader::new(&signature.contents).expect("reader");
         let info = cms::content_info::ContentInfo::decode(&mut reader).expect("CMS");
