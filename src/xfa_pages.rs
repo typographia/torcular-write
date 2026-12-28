@@ -627,15 +627,28 @@ fn embed_jpeg(
     let info = decoder
         .info()
         .ok_or_else(|| "JPEG header has no image info; image skipped".to_string())?;
-    let color_space = match info.pixel_format {
-        jpeg_decoder::PixelFormat::L8 => "DeviceGray",
-        jpeg_decoder::PixelFormat::RGB24 => "DeviceRGB",
-        jpeg_decoder::PixelFormat::CMYK32 => "DeviceCMYK",
+    let (components, device_space) = match info.pixel_format {
+        jpeg_decoder::PixelFormat::L8 => (1i64, "DeviceGray"),
+        jpeg_decoder::PixelFormat::RGB24 => (3, "DeviceRGB"),
+        jpeg_decoder::PixelFormat::CMYK32 => (4, "DeviceCMYK"),
         other => {
             return Err(format!(
                 "JPEG pixel format {other:?} is not supported; image skipped"
             ))
         }
+    };
+    let color_space = match decoder.icc_profile().filter(|profile| profile.len() >= 20) {
+        Some(profile) => {
+            let profile_id = document.add_object(Stream::new(
+                dictionary! { "N" => components },
+                profile,
+            ));
+            Object::Array(vec![
+                Object::Name(b"ICCBased".to_vec().into()),
+                Object::Reference(profile_id),
+            ])
+        }
+        None => Object::Name(device_space.as_bytes().to_vec().into()),
     };
     let name = unique_xobject_name(document, page_id, plan.index);
     let width = u32::from(info.width);
