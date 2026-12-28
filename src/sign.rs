@@ -18,7 +18,7 @@ use cms::signed_data::{
     SignerInfo, SignerInfos,
 };
 use der::asn1::{GeneralizedTime, ObjectIdentifier, OctetString, SetOfVec};
-use der::{Any, Encode};
+use der::{Any, Decode, Encode, Sequence};
 use rsa::pkcs8::DecodePrivateKey;
 use rsa::signature::{SignatureEncoding, Signer};
 use sha2::{Digest, Sha256, Sha384};
@@ -41,6 +41,9 @@ const ID_SIGNED_DATA: ObjectIdentifier = const_oid::db::rfc5911::ID_SIGNED_DATA;
 const ID_CONTENT_TYPE: ObjectIdentifier = const_oid::db::rfc5911::ID_CONTENT_TYPE;
 const ID_MESSAGE_DIGEST: ObjectIdentifier = const_oid::db::rfc5911::ID_MESSAGE_DIGEST;
 const ID_SIGNING_TIME: ObjectIdentifier = const_oid::db::rfc5911::ID_SIGNING_TIME;
+const ID_CT_TST_INFO: ObjectIdentifier = const_oid::db::rfc3161::ID_CT_TST_INFO;
+const ID_AA_TIME_STAMP_TOKEN: ObjectIdentifier = const_oid::db::rfc3161::ID_AA_TIME_STAMP_TOKEN;
+const TSA_POLICY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.3.4.1");
 
 /// The literal string embedded in the first-pass `/Contents` placeholder.  It
 /// is not hex (so it cannot collide with a real CMS blob) and is unique in the
@@ -186,6 +189,36 @@ pub fn sign(
     key: &SigningKey,
     options: &SignOptions,
 ) -> Result<Vec<u8>, SignError> {
+    sign_impl(document_bytes, key, options, None)
+}
+
+/// PAdES B-T: signs like [`sign`] and embeds an RFC 3161 signature timestamp
+/// in the CMS signer's unsigned attributes, produced locally by the supplied
+/// TSA key and certificate (the host remains responsible for trusting the TSA).
+pub fn sign_with_timestamp(
+    document_bytes: &[u8],
+    key: &SigningKey,
+    options: &SignOptions,
+    timestamp_key: &SigningKey,
+    timestamp_cert_pem: &str,
+) -> Result<Vec<u8>, SignError> {
+    let timestamp_material = KeyMaterial::parse(timestamp_key)?;
+    let timestamp_certificate = Certificate::from_pem(timestamp_cert_pem.as_bytes())
+        .map_err(|_| SignError::InvalidCertificate)?;
+    sign_impl(
+        document_bytes,
+        key,
+        options,
+        Some((&timestamp_material, &timestamp_certificate)),
+    )
+}
+
+fn sign_impl(
+    document_bytes: &[u8],
+    key: &SigningKey,
+    options: &SignOptions,
+    timestamp: Option<(&KeyMaterial, &Certificate)>,
+) -> Result<Vec<u8>, SignError> {
     let file = PdfFile::from_bytes(document_bytes.to_vec());
     let document = file.document().map_err(|_| SignError::Parse)?;
     if document.is_encrypted() || document.was_encrypted() {
@@ -193,6 +226,10 @@ pub fn sign(
     }
     let certificate = parse_certificate(options)?;
     let material = KeyMaterial::parse(key)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| SignError::Cms)?;
+    let gen_time = GeneralizedTime::from_unix_duration(now).map_err(|_| SignError::Cms)?;
 
     let mut capacity = INITIAL_CAPACITY;
     let mut shrunk = false;
@@ -204,7 +241,17 @@ pub fn sign(
         digest_input.extend_from_slice(&output[range[0] as usize..(range[0] + range[1]) as usize]);
         digest_input.extend_from_slice(&output[range[2] as usize..(range[2] + range[3]) as usize]);
         let digest = material.digest(&digest_input);
-        let cms = build_cms(&material, &certificate, &digest)?;
+        let cms = match timestamp {
+            Some((timestamp_material, timestamp_certificate)) => build_cms_with_timestamp(
+                &material,
+                &certificate,
+                &digest,
+                &gen_time,
+                timestamp_material,
+                timestamp_certificate,
+            )?,
+            None => build_cms(&material, &certificate, &digest, &gen_time)?,
+        };
 
         if cms.len() > capacity {
             capacity = cms.len();
@@ -550,15 +597,38 @@ fn find_last_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .rposition(|window| window == needle)
 }
 
-fn build_cms(
+#[derive(Clone, Debug, Sequence)]
+struct MessageImprint {
+    hash_algorithm: AlgorithmIdentifierOwned,
+    hashed_message: OctetString,
+}
+
+#[derive(Clone, Debug, Sequence)]
+struct TstInfo {
+    version: u32,
+    policy: ObjectIdentifier,
+    message_imprint: MessageImprint,
+    serial_number: u32,
+    gen_time: GeneralizedTime,
+}
+
+struct SignedParts {
+    digest_alg: AlgorithmIdentifierOwned,
+    signature_alg: AlgorithmIdentifierOwned,
+    signature: Vec<u8>,
+    signed_attrs: SetOfVec<Attribute>,
+}
+
+fn signer_parts(
     material: &KeyMaterial,
-    certificate: &Certificate,
+    content_type: ObjectIdentifier,
     digest: &[u8],
-) -> Result<Vec<u8>, SignError> {
-    let (digest_oid, signature_oid) = match material {
-        KeyMaterial::Rsa(_) => (ID_SHA_256, ID_RSA_ENCRYPTION),
-        KeyMaterial::P256(_) => (ID_SHA_256, ID_ECDSA_SHA256),
-        KeyMaterial::P384(_) => (ID_SHA_384, ID_ECDSA_SHA384),
+    gen_time: &GeneralizedTime,
+) -> Result<SignedParts, SignError> {
+    let (digest_oid, signature_oid, rsa) = match material {
+        KeyMaterial::Rsa(_) => (ID_SHA_256, ID_RSA_ENCRYPTION, true),
+        KeyMaterial::P256(_) => (ID_SHA_256, ID_ECDSA_SHA256, false),
+        KeyMaterial::P384(_) => (ID_SHA_384, ID_ECDSA_SHA384, false),
     };
     let digest_alg = AlgorithmIdentifierOwned {
         oid: digest_oid,
@@ -566,18 +636,14 @@ fn build_cms(
     };
     let signature_alg = AlgorithmIdentifierOwned {
         oid: signature_oid,
-        parameters: if matches!(material, KeyMaterial::Rsa(_)) {
-            Some(Any::null())
-        } else {
-            None
-        },
+        parameters: rsa.then(Any::null),
     };
 
     let mut attributes = SetOfVec::<Attribute>::default();
     attributes
         .insert(Attribute {
             oid: ID_CONTENT_TYPE,
-            values: single_value(Any::encode_from(&ID_DATA).map_err(|_| SignError::Cms)?)?,
+            values: single_value(Any::encode_from(&content_type).map_err(|_| SignError::Cms)?)?,
         })
         .map_err(|_| SignError::Cms)?;
     attributes
@@ -589,22 +655,32 @@ fn build_cms(
             )?,
         })
         .map_err(|_| SignError::Cms)?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| SignError::Cms)?;
-    let signing_time = GeneralizedTime::from_unix_duration(now).map_err(|_| SignError::Cms)?;
     attributes
         .insert(Attribute {
             oid: ID_SIGNING_TIME,
-            values: single_value(Any::encode_from(&signing_time).map_err(|_| SignError::Cms)?)?,
+            values: single_value(Any::encode_from(gen_time).map_err(|_| SignError::Cms)?)?,
         })
         .map_err(|_| SignError::Cms)?;
     let signed_attrs = attributes.to_der().map_err(|_| SignError::Cms)?;
     let signature = sign_attributes(material, &signed_attrs)?;
+    Ok(SignedParts {
+        digest_alg,
+        signature_alg,
+        signature,
+        signed_attrs: attributes,
+    })
+}
 
+fn assemble_cms(
+    certificate: &Certificate,
+    content_type: ObjectIdentifier,
+    econtent_der: Option<&[u8]>,
+    parts: SignedParts,
+    unsigned_attrs: Option<SetOfVec<Attribute>>,
+) -> Result<Vec<u8>, SignError> {
     let mut digest_algorithms = SetOfVec::<AlgorithmIdentifierOwned>::default();
     digest_algorithms
-        .insert(digest_alg.clone())
+        .insert(parts.digest_alg.clone())
         .map_err(|_| SignError::Cms)?;
 
     let mut certificate_set = SetOfVec::<CertificateChoices>::default();
@@ -618,21 +694,28 @@ fn build_cms(
             issuer: certificate.tbs_certificate().issuer().clone(),
             serial_number: certificate.tbs_certificate().serial_number().clone(),
         }),
-        digest_alg,
-        signed_attrs: Some(attributes),
-        signature_algorithm: signature_alg,
-        signature: OctetString::new(signature).map_err(|_| SignError::Cms)?,
-        unsigned_attrs: None,
+        digest_alg: parts.digest_alg,
+        signed_attrs: Some(parts.signed_attrs),
+        signature_algorithm: parts.signature_alg,
+        signature: OctetString::new(parts.signature).map_err(|_| SignError::Cms)?,
+        unsigned_attrs,
     };
     let mut signer_infos = SetOfVec::<SignerInfo>::default();
     signer_infos.insert(signer).map_err(|_| SignError::Cms)?;
 
+    let econtent = match econtent_der {
+        Some(der) => Some(
+            Any::encode_from(&OctetString::new(der.to_vec()).map_err(|_| SignError::Cms)?)
+                .map_err(|_| SignError::Cms)?,
+        ),
+        None => None,
+    };
     let signed_data = SignedData {
         version: CmsVersion::V1,
         digest_algorithms,
         encap_content_info: EncapsulatedContentInfo {
-            econtent_type: ID_DATA,
-            econtent: None,
+            econtent_type: content_type,
+            econtent,
         },
         certificates: Some(CertificateSet(certificate_set)),
         crls: None,
@@ -644,6 +727,68 @@ fn build_cms(
         content,
     };
     info.to_der().map_err(|_| SignError::Cms)
+}
+
+fn build_cms(
+    material: &KeyMaterial,
+    certificate: &Certificate,
+    digest: &[u8],
+    gen_time: &GeneralizedTime,
+) -> Result<Vec<u8>, SignError> {
+    let parts = signer_parts(material, ID_DATA, digest, gen_time)?;
+    assemble_cms(certificate, ID_DATA, None, parts, None)
+}
+
+fn build_cms_with_timestamp(
+    material: &KeyMaterial,
+    certificate: &Certificate,
+    digest: &[u8],
+    gen_time: &GeneralizedTime,
+    timestamp_material: &KeyMaterial,
+    timestamp_certificate: &Certificate,
+) -> Result<Vec<u8>, SignError> {
+    let parts = signer_parts(material, ID_DATA, digest, gen_time)?;
+    let token = build_timestamp_token(
+        timestamp_material,
+        timestamp_certificate,
+        &parts.signature,
+        gen_time,
+    )?;
+    let mut unsigned = SetOfVec::<Attribute>::default();
+    unsigned
+        .insert(Attribute {
+            oid: ID_AA_TIME_STAMP_TOKEN,
+            values: single_value(Any::from_der(&token).map_err(|_| SignError::Cms)?)?,
+        })
+        .map_err(|_| SignError::Cms)?;
+    assemble_cms(certificate, ID_DATA, None, parts, Some(unsigned))
+}
+
+fn build_timestamp_token(
+    material: &KeyMaterial,
+    certificate: &Certificate,
+    signature: &[u8],
+    gen_time: &GeneralizedTime,
+) -> Result<Vec<u8>, SignError> {
+    let message_imprint = MessageImprint {
+        hash_algorithm: AlgorithmIdentifierOwned {
+            oid: ID_SHA_256,
+            parameters: Some(Any::null()),
+        },
+        hashed_message: OctetString::new(Sha256::digest(signature).to_vec())
+            .map_err(|_| SignError::Cms)?,
+    };
+    let tst_info = TstInfo {
+        version: 1,
+        policy: TSA_POLICY,
+        message_imprint,
+        serial_number: 1,
+        gen_time: gen_time.clone(),
+    };
+    let tst_der = tst_info.to_der().map_err(|_| SignError::Cms)?;
+    let digest = material.digest(&tst_der);
+    let parts = signer_parts(material, ID_CT_TST_INFO, &digest, gen_time)?;
+    assemble_cms(certificate, ID_CT_TST_INFO, Some(&tst_der), parts, None)
 }
 
 fn single_value(value: Any) -> Result<SetOfVec<Any>, SignError> {
@@ -787,6 +932,62 @@ mod tests {
         tampered[gap] = if tampered[gap] == b'0' { b'1' } else { b'0' };
         let result = signature.verify(&tampered);
         assert!(!result.verified);
+    }
+
+    #[test]
+    fn signature_timestamp_token_is_embedded_and_verifies() {
+        let original = sample_pdf();
+        let key = SigningKey::from_pkcs8_pem(RSA_KEY).expect("signer key");
+        let tsa_key = SigningKey::from_pkcs8_pem(EC256_KEY).expect("TSA key");
+        let output = sign_with_timestamp(
+            &original,
+            &key,
+            &options(RSA_CERT, "timestamped"),
+            &tsa_key,
+            EC256_CERT,
+        )
+        .expect("sign with timestamp");
+        assert!(output.starts_with(&original), "incremental prefix changed");
+
+        let document = PdfFile::from_bytes(output.clone()).document().unwrap();
+        let signatures = document_signatures(&document);
+        assert_eq!(signatures.len(), 1);
+        let signature = &signatures[0];
+        assert!(signature.verify(&output).verified);
+
+        let mut reader = der::SliceReader::new(&signature.contents).expect("reader");
+        let info = cms::content_info::ContentInfo::decode(&mut reader).expect("CMS");
+        let encoded = info.content.to_der().expect("content DER");
+        let signed_data = cms::signed_data::SignedData::from_der(&encoded).expect("SignedData");
+        let signer = signed_data.signer_infos.0.iter().next().expect("signer");
+        let unsigned = signer.unsigned_attrs.as_ref().expect("unsigned attrs");
+        let attribute = unsigned
+            .iter()
+            .find(|attribute| attribute.oid == ID_AA_TIME_STAMP_TOKEN)
+            .expect("signature timestamp attribute");
+        let value = attribute.values.iter().next().expect("timestamp value");
+        let token = value.to_der().expect("token DER");
+        let signature_value = signer.signature.as_bytes().to_vec();
+
+        let field = torcular_content::SignatureField {
+            name: "Timestamp".to_string(),
+            signed: true,
+            sub_filter: Some("ETSI.RFC3161".to_string()),
+            byte_range: vec![
+                0,
+                signature_value.len() as i64,
+                signature_value.len() as i64,
+                0,
+            ],
+            contents_len: token.len(),
+            contents: token,
+            ..torcular_content::SignatureField::default()
+        };
+        let verified = field.verify(&signature_value);
+        assert!(verified.verified, "{:?}", verified.error);
+        let mut tampered = signature_value.clone();
+        tampered[0] ^= 1;
+        assert!(!field.verify(&tampered).verified);
     }
 
     fn message_digest(contents: &[u8]) -> Vec<u8> {
