@@ -789,6 +789,8 @@ pub struct NewAnnotation {
     /// `/Subj` subject.
     pub subject: Option<String>,
     pub uri: Option<String>,
+    /// 1-based destination page for Link (`/Dest [page /Fit]`).
+    pub dest_page: Option<u32>,
     /// `/Name` icon for Text (Comment, Note, ...).
     pub name: Option<String>,
 }
@@ -814,6 +816,7 @@ impl Default for NewAnnotation {
             nm: None,
             subject: None,
             uri: None,
+            dest_page: None,
             name: None,
         }
     }
@@ -1015,6 +1018,9 @@ pub fn create_annotation(
     if let Some(subject) = &spec.subject {
         annot.set("Subj", text_string(subject));
     }
+    if spec.uri.is_some() && spec.dest_page.is_some() {
+        return Err(AnnotError::InvalidGeometry("link /A or /Dest"));
+    }
     if let Some(uri) = &spec.uri {
         annot.set(
             "A",
@@ -1022,6 +1028,20 @@ pub fn create_annotation(
                 "S" => Object::Name(b"URI".to_vec().into()),
                 "URI" => text_string(uri),
             }),
+        );
+    }
+    if let Some(target) = spec.dest_page {
+        if spec.subtype != AnnotSubtype::Link {
+            return Err(AnnotError::InvalidGeometry("/Dest"));
+        }
+        let target_id = crate::annotation::page_object_id(document, target)
+            .map_err(AnnotError::Page)?;
+        annot.set(
+            "Dest",
+            Object::Array(vec![
+                Object::Reference(target_id),
+                Object::Name(b"Fit".to_vec().into()),
+            ]),
         );
     }
     let appearance = build_appearance_from_spec(document, spec, &model)?;
