@@ -36,6 +36,8 @@ pub mod metadata;
 #[cfg(feature = "edit")]
 pub mod optimize;
 #[cfg(feature = "edit")]
+pub mod outline;
+#[cfg(feature = "edit")]
 pub mod pages;
 #[cfg(feature = "edit")]
 pub mod preflight;
