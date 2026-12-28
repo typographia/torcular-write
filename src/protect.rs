@@ -18,7 +18,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use torcular_syntax::lopdf::encryption::crypt_filters::{Aes256CryptFilter, CryptFilter};
 use torcular_syntax::lopdf::{
-    EncryptionState, EncryptionVersion, Object, Permissions, StringFormat,
+    Document, EncryptionState, EncryptionVersion, Object, Permissions, StringFormat,
 };
 use torcular_syntax::PdfFile;
 
@@ -186,7 +186,7 @@ pub fn protect(
     if file.was_encrypted().unwrap_or(false) {
         return Err(ProtectError::AlreadyEncrypted);
     }
-    let mut document = file.document().map_err(|error| {
+    let document = file.document().map_err(|error| {
         let message = error.to_string();
         if message.to_ascii_lowercase().contains("password") {
             ProtectError::AlreadyEncrypted
@@ -195,6 +195,20 @@ pub fn protect(
         }
     })?;
     if document.is_encrypted() || document.was_encrypted() {
+        return Err(ProtectError::AlreadyEncrypted);
+    }
+    protect_document(document, file.bytes.len(), options)
+}
+
+/// Encrypts an already-decrypted document graph.  Used by hosts that opened
+/// an encrypted file with a password/key and want to re-protect it with new
+/// passwords or permissions without writing an intermediate clear PDF.
+pub fn protect_document(
+    mut document: Document,
+    input_bytes: usize,
+    options: &ProtectOptions,
+) -> Result<(Vec<u8>, ProtectReport), ProtectError> {
+    if document.is_encrypted() {
         return Err(ProtectError::AlreadyEncrypted);
     }
     let owner_password = options
@@ -246,7 +260,7 @@ pub fn protect(
         .save_to(&mut output)
         .map_err(|error| ProtectError::Serialize(error.to_string()))?;
     let report = ProtectReport {
-        input_bytes: file.bytes.len(),
+        input_bytes,
         output_bytes: output.len(),
         version,
         revision,
@@ -445,4 +459,46 @@ mod tests {
         .expect_err("already encrypted");
         assert_eq!(error, ProtectError::AlreadyEncrypted);
     }
+    #[test]
+    fn decrypt_then_protect_changes_the_password() {
+        let input = plain_fixture();
+        let first = ProtectOptions {
+            user_password: "old-user".to_string(),
+            owner_password: Some("old-owner".to_string()),
+            ..ProtectOptions::default()
+        };
+        let (encrypted, _) =
+            protect(&PdfFile::from_bytes(input.clone()), &first).expect("first protect");
+        let unlocked = PdfFile::from_bytes(encrypted.clone())
+            .document_with_password(Some("old-user"))
+            .expect("decrypt old");
+        assert!(!unlocked.is_encrypted());
+        let second = ProtectOptions {
+            user_password: "new-user".to_string(),
+            owner_password: Some("new-owner".to_string()),
+            permissions: ProtectPermissions {
+                allow_printing: false,
+                allow_copying: false,
+                ..ProtectPermissions::default()
+            },
+            encrypt_metadata: true,
+        };
+        let (reprotected, report) =
+            protect_document(unlocked, encrypted.len(), &second).expect("re-protect");
+        assert_eq!(report.input_bytes, encrypted.len());
+        let reopened = PdfFile::from_bytes(reprotected);
+        assert!(reopened.was_encrypted().unwrap());
+        assert!(reopened.document_with_password(Some("old-user")).is_err());
+        let new_unlocked = reopened
+            .document_with_password(Some("new-user"))
+            .expect("new user password");
+        let state = new_unlocked.encryption_state.as_ref().expect("state");
+        assert!(!state.permissions().contains(Permissions::PRINTABLE));
+        assert!(!state.permissions().contains(Permissions::COPYABLE));
+        let page_id = *new_unlocked.get_pages().get(&1).unwrap();
+        assert!(new_unlocked
+            .get_page_content(page_id)
+            .starts_with(b"BT 12 Tf 72 720 Td (secret text) Tj ET"));
+    }
+
 }
