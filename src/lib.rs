@@ -38,13 +38,19 @@ pub mod metadata;
 #[cfg(feature = "edit")]
 pub mod optimize;
 #[cfg(feature = "edit")]
+mod optimize_images;
+#[cfg(feature = "edit")]
 pub mod outline;
 #[cfg(feature = "edit")]
 pub mod pages;
 #[cfg(feature = "edit")]
 pub mod preflight;
 #[cfg(feature = "edit")]
+pub mod protect;
+#[cfg(feature = "edit")]
 pub mod redact;
+#[cfg(feature = "edit")]
+pub mod sanitize;
 mod select;
 pub mod shaping;
 #[cfg(feature = "edit")]

@@ -37,6 +37,12 @@ pub struct OptimizeOptions {
     pub linearize: bool,
     /// Return the original bytes if the rewritten candidate is larger.
     pub keep_original_if_larger: bool,
+    /// Re-encode embedded raster images as JPEG (off by default).
+    pub compress_images: bool,
+    /// JPEG quality (25..=95) used when `compress_images` is enabled.
+    pub image_quality: u8,
+    /// Longest-side pixel cap for recompressed images (`None` keeps size).
+    pub max_image_dimension: Option<u32>,
 }
 
 impl Default for OptimizeOptions {
@@ -48,6 +54,9 @@ impl Default for OptimizeOptions {
             object_streams: true,
             linearize: false,
             keep_original_if_larger: true,
+            compress_images: false,
+            image_quality: 75,
+            max_image_dimension: None,
         }
     }
 }
@@ -70,6 +79,8 @@ pub struct OptimizeReport {
     pub object_streams: bool,
     /// Whether the output is a linearized layout.
     pub linearized_output: bool,
+    /// Image streams re-encoded as smaller JPEGs when `compress_images` ran.
+    pub images_recompressed: usize,
 }
 
 /// Rewrites and compacts `file`, returning the chosen bytes and a report.
@@ -99,6 +110,15 @@ pub fn optimize(
     }
     let compressed_streams = if options.compress_streams {
         compress_unfiltered_streams(&mut document)
+    } else {
+        0
+    };
+    let images_recompressed = if options.compress_images {
+        crate::optimize_images::recompress_images(
+            &mut document,
+            options.image_quality,
+            options.max_image_dimension,
+        )
     } else {
         0
     };
@@ -138,6 +158,7 @@ pub fn optimize(
         linearized_input,
         object_streams: options.object_streams && !kept_original && !linearized_output,
         linearized_output,
+        images_recompressed,
     };
     Ok((output, report))
 }
@@ -416,6 +437,9 @@ mod tests {
             object_streams: true,
             linearize: false,
             keep_original_if_larger: true,
+            compress_images: false,
+            image_quality: 75,
+            max_image_dimension: None,
         };
         let (output, report) = optimize(&file, &options).expect("optimize");
         assert!(output.len() <= original.len(), "{report:?}");
@@ -437,6 +461,9 @@ mod tests {
             object_streams: false,
             linearize: false,
             keep_original_if_larger: false,
+            compress_images: false,
+            image_quality: 75,
+            max_image_dimension: None,
         };
         let (output, report) = optimize(&file, &options).expect("optimize");
         assert_eq!(report.removed_objects, 0);
@@ -456,6 +483,102 @@ mod tests {
         assert!(options.object_streams);
         assert!(!options.linearize);
         assert!(options.keep_original_if_larger);
+        assert!(!options.compress_images);
+        assert_eq!(options.image_quality, 75);
+        assert_eq!(options.max_image_dimension, None);
+    }
+
+    fn image_fixture() -> Vec<u8> {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let width = 200u32;
+        let height = 120u32;
+        let mut raw = Vec::with_capacity((width * height * 3) as usize);
+        for y in 0..height {
+            for x in 0..width {
+                raw.push((x * 255 / width) as u8);
+                raw.push((y * 255 / height) as u8);
+                raw.push(((x + y) % 256) as u8);
+            }
+        }
+        let mut image = Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => i64::from(width),
+                "Height" => i64::from(height),
+                "ColorSpace" => Object::Name(b"DeviceRGB".to_vec().into()),
+                "BitsPerComponent" => 8,
+            },
+            raw,
+        );
+        image.compress().expect("compress image");
+        let image_id = document.add_object(image);
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"q 200 0 0 120 72 600 cm /Im1 Do Q".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => dictionary! {
+                "XObject" => dictionary! { "Im1" => Object::Reference(image_id) },
+            },
+            "Contents" => Object::Reference(content_id),
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        document.trailer.set("Root", Object::Reference(catalog_id));
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("serialise fixture");
+        bytes
+    }
+
+    #[test]
+    fn image_compression_reencodes_and_downsamples_when_enabled() {
+        let original = image_fixture();
+        let file = PdfFile::from_bytes(original);
+        let options = OptimizeOptions {
+            compress_images: true,
+            image_quality: 70,
+            max_image_dimension: Some(100),
+            ..OptimizeOptions::default()
+        };
+        let (output, report) = optimize(&file, &options).expect("optimize images");
+        assert_eq!(report.images_recompressed, 1, "{report:?}");
+        let parsed = PdfFile::from_bytes(output).document().expect("parses");
+        let image = parsed
+            .objects
+            .values()
+            .find_map(|object| object.as_stream().ok())
+            .filter(|stream| stream.dict.has(b"Subtype"))
+            .expect("image stream");
+        assert_eq!(
+            image.dict.get(b"Filter").unwrap().as_name().unwrap(),
+            b"DCTDecode"
+        );
+        assert_eq!(image.dict.get(b"Width").unwrap().as_i64().unwrap(), 100);
+        assert_eq!(image.dict.get(b"Height").unwrap().as_i64().unwrap(), 60);
+        assert!(image::load_from_memory(&image.content).is_ok());
+    }
+
+    #[test]
+    fn image_compression_stays_off_by_default() {
+        let original = image_fixture();
+        let file = PdfFile::from_bytes(original);
+        let (_, report) = optimize(&file, &OptimizeOptions::default()).expect("optimize");
+        assert_eq!(report.images_recompressed, 0);
     }
 
     #[test]
