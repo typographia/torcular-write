@@ -250,6 +250,50 @@ fn object_number(value: &Object) -> Option<f32> {
 /// heading/paragraph role from the font size relative to the document body
 /// size, and rewrites the page content with one marked-content span per
 /// block.  Returns `None` when the page has no text blocks.
+/// Names of `/Resources /XObject` entries with `/Subtype /Image` on a page.
+fn page_image_names(document: &Document, page_id: ObjectId) -> Vec<Vec<u8>> {
+    let Some(page) = document.get_dictionary(page_id).ok() else {
+        return Vec::new();
+    };
+    let Some(resources) = page.get(b"Resources").ok().and_then(|value| match value {
+        Object::Reference(id) => document.get_dictionary(*id).ok(),
+        Object::Dictionary(dict) => Some(dict),
+        _ => None,
+    }) else {
+        return Vec::new();
+    };
+    let Some(xobjects) = resources
+        .get(b"XObject")
+        .ok()
+        .and_then(|value| match value {
+            Object::Reference(id) => document.get_dictionary(*id).ok(),
+            Object::Dictionary(dict) => Some(dict),
+            _ => None,
+        })
+    else {
+        return Vec::new();
+    };
+    let mut names = Vec::new();
+    for (name, value) in xobjects.iter() {
+        let subtype = match value {
+            Object::Reference(id) => document
+                .get_dictionary(*id)
+                .ok()
+                .and_then(|dict| dict.get(b"Subtype").ok())
+                .and_then(|value| value.as_name().ok()),
+            Object::Dictionary(dict) => dict
+                .get(b"Subtype")
+                .ok()
+                .and_then(|value| value.as_name().ok()),
+            _ => None,
+        };
+        if subtype == Some(b"Image".as_slice()) {
+            names.push(name.as_ref().to_vec());
+        }
+    }
+    names
+}
+
 fn rewrite_text_blocks(
     document: &Document,
     page_id: ObjectId,
@@ -263,6 +307,8 @@ fn rewrite_text_blocks(
     let mut block_has_show = false;
     let mut block_max_size = 0.0f32;
     let mut blocks: Vec<(usize, usize, f32, String)> = Vec::new();
+    let image_names = page_image_names(document, page_id);
+    let mut image_ops: Vec<usize> = Vec::new();
     let mut show_sizes: Vec<(i32, usize)> = Vec::new();
     for (index, operation) in operations.iter().enumerate() {
         match operation.operator.as_ref() {
@@ -283,6 +329,21 @@ fn rewrite_text_blocks(
                 if let Some(size) = operation.operands.get(1).and_then(object_number) {
                     if size.is_finite() && size > 0.0 {
                         current_size = size;
+                    }
+                }
+            }
+            "BI" => image_ops.push(index),
+            "Do" => {
+                if let Some(name) = operation
+                    .operands
+                    .first()
+                    .and_then(|value| value.as_name().ok())
+                {
+                    if image_names
+                        .iter()
+                        .any(|candidate| candidate.as_slice() == name)
+                    {
+                        image_ops.push(index);
                     }
                 }
             }
@@ -308,11 +369,9 @@ fn rewrite_text_blocks(
         .map(|(size, _)| *size)
         .unwrap_or(120);
     let body_size = body_key as f32 / 10.0;
-    let mut plans = Vec::with_capacity(blocks.len());
-    let mut rewritten = Vec::with_capacity(operations.len() + blocks.len() * 2);
-    let mut cursor = 0usize;
+    let mut segments: Vec<(usize, usize, &'static [u8], bool, String)> =
+        Vec::with_capacity(blocks.len() + image_ops.len());
     for (start, end, size, text) in blocks {
-        rewritten.extend_from_slice(&operations[cursor..start]);
         let list_item = is_list_item_text(&text);
         let ratio = if body_size > 0.0 {
             size / body_size
@@ -330,6 +389,26 @@ fn rewrite_text_blocks(
         } else {
             b"P"
         };
+        segments.push((start, end, role, list_item, text));
+    }
+    for index in image_ops {
+        if segments
+            .iter()
+            .any(|(start, end, _, _, _)| index >= *start && index < *end)
+        {
+            continue;
+        }
+        segments.push((index, index + 1, b"Figure", false, String::new()));
+    }
+    segments.sort_by_key(|(start, _, _, _, _)| *start);
+    let mut plans = Vec::with_capacity(segments.len());
+    let mut rewritten = Vec::with_capacity(operations.len() + segments.len() * 2);
+    let mut cursor = 0usize;
+    for (start, end, role, list_item, _) in segments {
+        if start < cursor {
+            continue;
+        }
+        rewritten.extend_from_slice(&operations[cursor..start]);
         let mcid = plans.len() as u32;
         let mut properties = Dictionary::new();
         properties.set("MCID", Object::Integer(i64::from(mcid)));
@@ -1243,5 +1322,80 @@ mod tests {
             "{:?}",
             report.issues
         );
+    }
+    #[test]
+    fn auto_tag_marks_image_xobjects_as_figures_on_text_pages() {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let image_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 1,
+                "Height" => 1,
+                "ColorSpace" => "DeviceGray",
+                "BitsPerComponent" => 8,
+            },
+            vec![0u8],
+        ));
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 10 Tf 72 700 Td (Caption) Tj ET\nq 10 0 0 10 10 10 cm /Im1 Do Q\n".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => Object::Reference(content_id),
+            "Resources" => dictionary! {
+                "Font" => dictionary! { "F1" => dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" } },
+                "XObject" => dictionary! { "Im1" => Object::Reference(image_id) },
+            },
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        let input = PdfFile::from_bytes(bytes);
+        let (output, report) = write_with_auto_tag(&input, false).unwrap();
+        assert_eq!(report.elements_created, 4);
+        let parsed = PdfFile::from_bytes(output).document().unwrap();
+        let tree = torcular_content::structure::document_structure(&parsed).expect("tree");
+        let page_entries = tree.parent_tree.get(&0).expect("page parent entry");
+        assert_eq!(page_entries.len(), 2);
+        let roles: Vec<Vec<u8>> = page_entries
+            .iter()
+            .map(|entry| {
+                let torcular_content::structure::StructureRef::Element(id) =
+                    entry.as_ref().unwrap()
+                else {
+                    panic!("element");
+                };
+                parsed
+                    .get_dictionary(*id)
+                    .unwrap()
+                    .get(b"S")
+                    .unwrap()
+                    .as_name()
+                    .unwrap()
+                    .to_vec()
+            })
+            .collect();
+        assert_eq!(roles, vec![b"P".to_vec(), b"Figure".to_vec()]);
+        let content = parsed.get_page_content(page_id);
+        let text = String::from_utf8_lossy(&content);
+        assert!(text.contains("Figure"), "{text}");
+        assert!(text.contains("/P"), "{text}");
     }
 }
