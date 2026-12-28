@@ -713,6 +713,12 @@ fn embed_png(
     let mut reader = decoder
         .read_info()
         .map_err(|error| format!("PNG header parse failed: {error}; image skipped"))?;
+    let icc_profile = reader
+        .info()
+        .icc_profile
+        .as_deref()
+        .filter(|profile| profile.len() >= 20)
+        .map(<[u8]>::to_vec);
     let size = reader
         .output_buffer_size()
         .ok_or_else(|| "PNG output buffer is too large; image skipped".to_string())?;
@@ -761,6 +767,7 @@ fn embed_png(
         color_space,
         base,
         alpha,
+        icc_profile,
     )
 }
 
@@ -782,6 +789,7 @@ fn embed_raw_image(
     color_space: &str,
     base: Vec<u8>,
     alpha: Option<Vec<u8>>,
+    icc_profile: Option<Vec<u8>>,
 ) -> Result<(u32, u32, String), String> {
     // A fully opaque mask carries no information; drop it so a plain RGB
     // source and an RGBA source that never uses transparency embed alike.
@@ -803,6 +811,20 @@ fn embed_raw_image(
             Some(document.add_object(smask))
         }
         None => None,
+    };
+    let color_space = match icc_profile.filter(|profile| profile.len() >= 20) {
+        Some(profile) => {
+            let components = if color_space == "DeviceGray" { 1i64 } else { 3 };
+            let profile_id = document.add_object(Stream::new(
+                dictionary! { "N" => components },
+                profile,
+            ));
+            Object::Array(vec![
+                Object::Name(b"ICCBased".to_vec().into()),
+                Object::Reference(profile_id),
+            ])
+        }
+        None => Object::Name(color_space.as_bytes().to_vec().into()),
     };
     let name = unique_xobject_name(document, page_id, plan.index);
     let mut dict = dictionary! {
@@ -849,6 +871,7 @@ fn embed_raster(
         color_space,
         raster.samples.clone(),
         raster.alpha.clone(),
+        None,
     )
 }
 
