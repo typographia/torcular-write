@@ -32,7 +32,11 @@ mod image_embed;
 pub mod llm;
 pub mod metadata;
 #[cfg(feature = "edit")]
+pub mod optimize;
+#[cfg(feature = "edit")]
 pub mod pages;
+#[cfg(feature = "edit")]
+pub mod preflight;
 #[cfg(feature = "edit")]
 pub mod redact;
 mod select;
