@@ -154,6 +154,39 @@ fn page_content_entries(document: &Document, page: &Dictionary) -> Vec<Object> {
     }
 }
 
+fn page_annotations(document: &Document, page: &Dictionary) -> Vec<(ObjectId, &'static [u8])> {
+    let array = match page.get(b"Annots") {
+        Ok(Object::Reference(id)) => document
+            .get_object(*id)
+            .ok()
+            .and_then(|object| object.as_array().ok()),
+        Ok(Object::Array(items)) => Some(items),
+        _ => None,
+    };
+    let Some(array) = array else {
+        return Vec::new();
+    };
+    let mut annotations = Vec::new();
+    for item in array {
+        let Object::Reference(id) = item else {
+            continue;
+        };
+        let Ok(dict) = document.get_dictionary(*id) else {
+            continue;
+        };
+        let Ok(subtype) = dict.get(b"Subtype").and_then(Object::as_name) else {
+            continue;
+        };
+        let role: &'static [u8] = match subtype {
+            b"Widget" => b"Form",
+            b"Link" => b"Link",
+            _ => b"Annot",
+        };
+        annotations.push((*id, role));
+    }
+    annotations
+}
+
 fn page_text_and_image(document: &Document, page_id: ObjectId) -> (bool, bool) {
     let data = document.get_page_content(page_id);
     let Ok(content) = Content::decode(&data) else {
@@ -234,6 +267,8 @@ pub fn apply_auto_tag(document: &mut Document) -> Result<AutoTagReport, String> 
     let mut p_elements = Vec::with_capacity(pages.len());
     let mut parent_nums: Vec<Object> = Vec::with_capacity(pages.len() * 2);
     let mut pages_tagged = 0usize;
+    let mut annotation_elements = 0usize;
+    let mut next_key = pages.keys().next_back().copied().unwrap_or(0) as i64;
     for (number, page_id) in pages {
         let key = (number - 1) as i64;
         let page = document
@@ -253,11 +288,13 @@ pub fn apply_auto_tag(document: &mut Document) -> Result<AutoTagReport, String> 
         contents.push(Object::Reference(prefix_id));
         contents.append(&mut entries);
         contents.push(Object::Reference(suffix_id));
-        let page = document
-            .get_dictionary_mut(page_id)
-            .map_err(|_| format!("page {number} is not a dictionary"))?;
-        page.set("Contents", Object::Array(contents));
-        page.set("StructParents", Object::Integer(key));
+        {
+            let page_dict = document
+                .get_dictionary_mut(page_id)
+                .map_err(|_| format!("page {number} is not a dictionary"))?;
+            page_dict.set("Contents", Object::Array(contents));
+            page_dict.set("StructParents", Object::Integer(key));
+        }
         let mcr = Dictionary::new();
         let mut mcr = mcr;
         mcr.set("Type", Object::Name(b"MCR".to_vec().into()));
@@ -269,15 +306,48 @@ pub fn apply_auto_tag(document: &mut Document) -> Result<AutoTagReport, String> 
         } else {
             b"P"
         };
-        let p_id = document.add_object({
-            let mut elem = Dictionary::new();
-            elem.set("Type", Object::Name(b"StructElem".to_vec().into()));
-            elem.set("S", Object::Name(role.to_vec().into()));
-            elem.set("P", Object::Reference(document_elem_id));
-            elem.set("Pg", Object::Reference(page_id));
-            elem.set("K", Object::Dictionary(mcr));
-            elem
-        });
+        let p_id = document.new_object_id();
+        let mut elem = Dictionary::new();
+        elem.set("Type", Object::Name(b"StructElem".to_vec().into()));
+        elem.set("S", Object::Name(role.to_vec().into()));
+        elem.set("P", Object::Reference(document_elem_id));
+        elem.set("Pg", Object::Reference(page_id));
+        elem.set("K", Object::Dictionary(mcr.clone()));
+        document.objects.insert(p_id, Object::Dictionary(elem));
+        let annotations = page_annotations(document, &page);
+        if !annotations.is_empty() {
+            let mut kids = vec![Object::Dictionary(mcr)];
+            for (annot_id, role) in annotations {
+                let key = next_key;
+                next_key += 1;
+                let annot_elem_id = document.new_object_id();
+                let mut objr = Dictionary::new();
+                objr.set("Type", Object::Name(b"OBJR".to_vec().into()));
+                objr.set("Obj", Object::Reference(annot_id));
+                objr.set("Pg", Object::Reference(page_id));
+                let mut annot_elem = Dictionary::new();
+                annot_elem.set("Type", Object::Name(b"StructElem".to_vec().into()));
+                annot_elem.set("S", Object::Name(role.to_vec().into()));
+                annot_elem.set("P", Object::Reference(p_id));
+                annot_elem.set("Pg", Object::Reference(page_id));
+                annot_elem.set("K", Object::Dictionary(objr));
+                document
+                    .objects
+                    .insert(annot_elem_id, Object::Dictionary(annot_elem));
+                document
+                    .get_dictionary_mut(annot_id)
+                    .map_err(|_| format!("annotation object {} is not a dictionary", annot_id.0))?
+                    .set("StructParent", Object::Integer(key));
+                parent_nums.push(Object::Integer(key));
+                parent_nums.push(Object::Reference(annot_elem_id));
+                kids.push(Object::Reference(annot_elem_id));
+                annotation_elements += 1;
+            }
+            document
+                .get_dictionary_mut(p_id)
+                .map_err(|_| "new page structure element is not a dictionary".to_string())?
+                .set("K", Object::Array(kids));
+        }
         p_elements.push(Object::Reference(p_id));
         parent_nums.push(Object::Integer(key));
         parent_nums.push(Object::Array(vec![Object::Reference(p_id)]));
@@ -297,6 +367,9 @@ pub fn apply_auto_tag(document: &mut Document) -> Result<AutoTagReport, String> 
     root.set("Type", Object::Name(b"StructTreeRoot".to_vec().into()));
     root.set("K", Object::Reference(document_elem_id));
     root.set("ParentTree", Object::Dictionary(parent_tree));
+    if annotation_elements > 0 {
+        root.set("ParentTreeNextKey", Object::Integer(next_key));
+    }
     document.objects.insert(root_id, Object::Dictionary(root));
     let catalog = document
         .catalog_mut()
@@ -310,7 +383,7 @@ pub fn apply_auto_tag(document: &mut Document) -> Result<AutoTagReport, String> 
     catalog.set("MarkInfo", Object::Dictionary(mark_info));
     Ok(AutoTagReport {
         pages_tagged,
-        elements_created: pages_tagged + 1,
+        elements_created: pages_tagged + 1 + annotation_elements,
     })
 }
 
@@ -621,6 +694,88 @@ mod tests {
                 .get_pages()
                 .len(),
             1
+        );
+    }
+    #[test]
+    fn auto_tag_references_page_annotations_from_the_structure_tree() {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let content_id = document.add_object(Stream::new(dictionary! {}, b"q Q\n".to_vec()));
+        let annot_id = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Link",
+            "Rect" => vec![10.into(), 10.into(), 40.into(), 40.into()],
+            "A" => dictionary! { "S" => "URI", "URI" => "https://example.invalid/" },
+        });
+        let widget_id = document.add_object(dictionary! {
+            "Type" => "Annot",
+            "Subtype" => "Widget",
+            "Rect" => vec![50.into(), 50.into(), 80.into(), 80.into()],
+        });
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            "Contents" => Object::Reference(content_id),
+            "Annots" => vec![
+                Object::Reference(annot_id),
+                Object::Reference(widget_id),
+            ],
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        let input = PdfFile::from_bytes(bytes);
+        let (output, report) = write_with_auto_tag(&input, false).unwrap();
+        assert_eq!(report.pages_tagged, 1);
+        assert_eq!(report.elements_created, 4);
+        let parsed = PdfFile::from_bytes(output).document().unwrap();
+        let link = parsed.get_dictionary(annot_id).unwrap();
+        assert_eq!(link.get(b"StructParent").unwrap().as_i64().unwrap(), 1);
+        let widget = parsed.get_dictionary(widget_id).unwrap();
+        assert_eq!(widget.get(b"StructParent").unwrap().as_i64().unwrap(), 2);
+        let tree =
+            torcular_content::structure::document_structure(&parsed).expect("structure tree");
+        let mut roles = Vec::new();
+        fn collect(kids: &[torcular_content::structure::StructureKid], roles: &mut Vec<String>) {
+            for kid in kids {
+                match kid {
+                    torcular_content::structure::StructureKid::Element(element) => {
+                        roles.push(element.structure_type.clone());
+                        collect(&element.kids, roles);
+                    }
+                    torcular_content::structure::StructureKid::ObjectReference { .. } => {
+                        roles.push("OBJR".to_string());
+                    }
+                    torcular_content::structure::StructureKid::MarkedContent { .. } => {}
+                }
+            }
+        }
+        collect(&tree.kids, &mut roles);
+        assert!(roles.contains(&"Link".to_string()), "{roles:?}");
+        assert!(roles.contains(&"Form".to_string()), "{roles:?}");
+        assert!(roles.iter().filter(|role| role.as_str() == "OBJR").count() >= 2);
+        let report = torcular_content::a11y::accessibility_report(&parsed).expect("a11y report");
+        assert!(
+            !report
+                .issues
+                .iter()
+                .any(|issue| issue.code == "a11y.annotation-untagged"
+                    || issue.code == "a11y.tagged-form-fields"),
+            "{:?}",
+            report.issues
         );
     }
 }
