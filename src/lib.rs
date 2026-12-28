@@ -55,6 +55,8 @@ mod select;
 pub mod shaping;
 #[cfg(feature = "edit")]
 pub mod sign;
+#[cfg(feature = "edit")]
+pub mod tagging;
 pub mod translate;
 pub mod xfa_datasets;
 pub mod xfa_image;
