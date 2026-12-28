@@ -270,6 +270,99 @@ fn sign_impl(
     Err(SignError::ContentsTooLarge)
 }
 
+/// Adds a PAdES document timestamp (`/Type /DocTimeStamp`,
+/// `/SubFilter /ETSI.RFC3161`) signed by the supplied local TSA key/cert as an
+/// incremental update over the whole current file.
+pub fn add_document_timestamp(
+    document_bytes: &[u8],
+    timestamp_key: &SigningKey,
+    timestamp_cert_pem: &str,
+) -> Result<Vec<u8>, SignError> {
+    let file = PdfFile::from_bytes(document_bytes.to_vec());
+    let document = file.document().map_err(|_| SignError::Parse)?;
+    if document.is_encrypted() || document.was_encrypted() {
+        return Err(SignError::EncryptedInput);
+    }
+    let material = KeyMaterial::parse(timestamp_key)?;
+    let certificate = Certificate::from_pem(timestamp_cert_pem.as_bytes())
+        .map_err(|_| SignError::InvalidCertificate)?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| SignError::Cms)?;
+    let gen_time = GeneralizedTime::from_unix_duration(now).map_err(|_| SignError::Cms)?;
+
+    let mut capacity = INITIAL_CAPACITY;
+    let mut shrunk = false;
+    for _ in 0..6 {
+        let mut output = write_timestamp_placeholder(document_bytes, capacity)?;
+        let (contents_start, contents_end) = locate_contents(&output, capacity)?;
+        let range = patch_byte_range(&mut output, contents_start, contents_end)?;
+        let mut digest_input = Vec::with_capacity(range[1] as usize + range[3] as usize);
+        digest_input.extend_from_slice(&output[range[0] as usize..(range[0] + range[1]) as usize]);
+        digest_input.extend_from_slice(&output[range[2] as usize..(range[2] + range[3]) as usize]);
+        let imprint = Sha256::digest(&digest_input).to_vec();
+        let token = build_timestamp_token(&material, &certificate, imprint, &gen_time)?;
+        if token.len() > capacity {
+            capacity = token.len();
+            continue;
+        }
+        if token.len() < capacity && !shrunk && token.len() >= MIN_CAPACITY {
+            capacity = token.len();
+            shrunk = true;
+            continue;
+        }
+        replace_contents(&mut output, contents_start, contents_end, &token, capacity)?;
+        return Ok(output);
+    }
+    Err(SignError::ContentsTooLarge)
+}
+
+fn timestamp_dictionary(capacity: usize) -> Dictionary {
+    let mut dict = Dictionary::new();
+    dict.set("Type", Object::Name(b"DocTimeStamp".to_vec().into()));
+    dict.set("Filter", Object::Name(b"Adobe.PPKLite".to_vec().into()));
+    dict.set("SubFilter", Object::Name(b"ETSI.RFC3161".to_vec().into()));
+    dict.set(
+        "ByteRange",
+        Object::Array(vec![Object::Integer(BYTE_RANGE_PLACEHOLDER); 4]),
+    );
+    dict.set("Contents", Object::string_literal(placeholder_contents(capacity)));
+    dict
+}
+
+fn write_timestamp_placeholder(
+    document_bytes: &[u8],
+    capacity: usize,
+) -> Result<Vec<u8>, SignError> {
+    let file = PdfFile::from_bytes(document_bytes.to_vec());
+    let mut document = file.document().map_err(|_| SignError::Parse)?;
+    let taken: Vec<String> = torcular_content::document_form_fields(&document)
+        .into_iter()
+        .map(|field| field.name)
+        .collect();
+    let name = (1..)
+        .map(|index| format!("DocumentTimestamp{index}"))
+        .find(|candidate| !taken.iter().any(|existing| existing == candidate))
+        .ok_or(SignError::Cms)?;
+    let options = SignOptions {
+        name: Some(name),
+        ..SignOptions::default()
+    };
+    let signature_id = document.new_object_id();
+    let mut edits = vec![Edit::SetObject {
+        id: signature_id,
+        value: Object::Dictionary(timestamp_dictionary(capacity)),
+    }];
+    edits.extend(field_edits(&mut document, &options, signature_id)?);
+    let mut transaction = EditTransaction::from_file(&mut document, &file);
+    for edit in edits {
+        transaction.apply(edit)?;
+    }
+    transaction
+        .save(SaveMode::Incremental)
+        .map_err(SignError::Edit)
+}
+
 fn parse_certificate(options: &SignOptions) -> Result<Certificate, SignError> {
     let pem = options.cert_pem.as_deref().ok_or(SignError::MissingCertificate)?;
     Certificate::from_pem(pem.as_bytes()).map_err(|_| SignError::InvalidCertificate)
@@ -753,7 +846,7 @@ fn build_cms_with_timestamp(
     let token = build_timestamp_token(
         timestamp_material,
         timestamp_certificate,
-        &parts.signature,
+        Sha256::digest(&parts.signature).to_vec(),
         gen_time,
     )?;
     let mut unsigned = SetOfVec::<Attribute>::default();
@@ -769,7 +862,7 @@ fn build_cms_with_timestamp(
 fn build_timestamp_token(
     material: &KeyMaterial,
     certificate: &Certificate,
-    signature: &[u8],
+    imprint_digest: Vec<u8>,
     gen_time: &GeneralizedTime,
 ) -> Result<Vec<u8>, SignError> {
     let message_imprint = MessageImprint {
@@ -777,8 +870,7 @@ fn build_timestamp_token(
             oid: ID_SHA_256,
             parameters: Some(Any::null()),
         },
-        hashed_message: OctetString::new(Sha256::digest(signature).to_vec())
-            .map_err(|_| SignError::Cms)?,
+        hashed_message: OctetString::new(imprint_digest).map_err(|_| SignError::Cms)?,
     };
     let tst_info = TstInfo {
         version: 1,
@@ -1253,6 +1345,45 @@ mod tests {
         assert_eq!(entry.get_deref(b"Cert", &document).unwrap().as_array().unwrap().len(), 1);
         assert_eq!(entry.get_deref(b"OCSP", &document).unwrap().as_array().unwrap().len(), 1);
         assert_eq!(entry.get_deref(b"CRL", &document).unwrap().as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn document_timestamp_is_verifiable_and_detects_tampering() {
+        let original = sample_pdf();
+        let tsa_key = SigningKey::from_pkcs8_pem(EC256_KEY).expect("TSA key");
+        let timestamped = add_document_timestamp(&original, &tsa_key, EC256_CERT)
+            .expect("document timestamp");
+        assert!(
+            timestamped.starts_with(&original),
+            "timestamp must be an incremental update"
+        );
+        let document = PdfFile::from_bytes(timestamped.clone()).document().unwrap();
+        let signatures = document_signatures(&document);
+        assert_eq!(signatures.len(), 1);
+        assert_eq!(signatures[0].name, "DocumentTimestamp1");
+        assert_eq!(signatures[0].sub_filter.as_deref(), Some("ETSI.RFC3161"));
+        let verified = signatures[0].verify(&timestamped);
+        assert!(verified.verified, "{:?}", verified.error);
+        let mut tampered = timestamped.clone();
+        tampered[10] ^= 1;
+        assert!(!signatures[0].verify(&tampered).verified);
+
+        let signed = sign_with_timestamp(
+            &original,
+            &SigningKey::from_pkcs8_pem(RSA_KEY).expect("signer key"),
+            &options(RSA_CERT, "lta"),
+            &tsa_key,
+            EC256_CERT,
+        )
+        .expect("sign");
+        let stamped = add_document_timestamp(&signed, &tsa_key, EC256_CERT).expect("stamp");
+        let document = PdfFile::from_bytes(stamped.clone()).document().unwrap();
+        let signatures = document_signatures(&document);
+        assert_eq!(signatures.len(), 2);
+        for signature in &signatures {
+            let verified = signature.verify(&stamped);
+            assert!(verified.verified, "{}: {:?}", signature.name, verified.error);
+        }
     }
 
     fn message_digest(contents: &[u8]) -> Vec<u8> {
