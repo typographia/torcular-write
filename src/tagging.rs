@@ -1,5 +1,6 @@
 //! Tagged-PDF structure element editing: alternative text (`/Alt`).
 
+use torcular_syntax::lopdf::content::Content;
 use torcular_syntax::lopdf::{Dictionary, ObjectId, Stream};
 use torcular_syntax::{Document, Object, PdfFile};
 
@@ -153,6 +154,65 @@ fn page_content_entries(document: &Document, page: &Dictionary) -> Vec<Object> {
     }
 }
 
+fn page_text_and_image(document: &Document, page_id: ObjectId) -> (bool, bool) {
+    let data = document.get_page_content(page_id);
+    let Ok(content) = Content::decode(&data) else {
+        return (false, false);
+    };
+    let xobjects: Option<Dictionary> = document
+        .get_dictionary(page_id)
+        .ok()
+        .and_then(|page| page.get(b"Resources").ok())
+        .and_then(|value| match value {
+            Object::Reference(id) => document.get_dictionary(*id).ok().cloned(),
+            Object::Dictionary(dict) => Some(dict.clone()),
+            _ => None,
+        })
+        .and_then(|resources| resources.get(b"XObject").ok().cloned())
+        .and_then(|value| match value {
+            Object::Reference(id) => document.get_dictionary(id).ok().cloned(),
+            Object::Dictionary(dict) => Some(dict),
+            _ => None,
+        });
+    let mut has_text = false;
+    let mut has_image = false;
+    for operation in &content.operations {
+        match operation.operator.as_ref() {
+            "Tj" | "TJ" | "'" | "\"" => has_text = true,
+            "BI" => has_image = true,
+            "Do" => {
+                let Some(name) = operation
+                    .operands
+                    .first()
+                    .and_then(|value| value.as_name().ok())
+                else {
+                    continue;
+                };
+                let Some(value) = xobjects.as_ref().and_then(|dict| dict.get(name).ok()) else {
+                    continue;
+                };
+                let subtype = match value {
+                    Object::Reference(id) => document
+                        .get_dictionary(*id)
+                        .ok()
+                        .and_then(|dict| dict.get(b"Subtype").ok())
+                        .and_then(|value| value.as_name().ok()),
+                    Object::Dictionary(dict) => dict
+                        .get(b"Subtype")
+                        .ok()
+                        .and_then(|value| value.as_name().ok()),
+                    _ => None,
+                };
+                if subtype == Some(b"Image".as_slice()) {
+                    has_image = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    (has_text, has_image)
+}
+
 /// Adds a coarse deterministic structure tree to an untagged document: one
 /// `/Document` element containing one `/P` per page, with the whole page
 /// content wrapped in a `/Document <</MCID 0>> BDC ... EMC` marked-content
@@ -203,10 +263,16 @@ pub fn apply_auto_tag(document: &mut Document) -> Result<AutoTagReport, String> 
         mcr.set("Type", Object::Name(b"MCR".to_vec().into()));
         mcr.set("Pg", Object::Reference(page_id));
         mcr.set("MCID", Object::Integer(0));
+        let (has_text, has_image) = page_text_and_image(document, page_id);
+        let role: &[u8] = if !has_text && has_image {
+            b"Figure"
+        } else {
+            b"P"
+        };
         let p_id = document.add_object({
             let mut elem = Dictionary::new();
             elem.set("Type", Object::Name(b"StructElem".to_vec().into()));
-            elem.set("S", Object::Name(b"P".to_vec().into()));
+            elem.set("S", Object::Name(role.to_vec().into()));
             elem.set("P", Object::Reference(document_elem_id));
             elem.set("Pg", Object::Reference(page_id));
             elem.set("K", Object::Dictionary(mcr));
@@ -442,6 +508,67 @@ mod tests {
         .unwrap_err();
         assert!(missing_mcid.to_string().contains("out of range"));
     }
+    #[test]
+    fn auto_tag_uses_figure_for_image_only_pages() {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let image_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 2,
+                "Height" => 2,
+                "ColorSpace" => "DeviceRGB",
+                "BitsPerComponent" => 8,
+            },
+            vec![0u8; 12],
+        ));
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"q 10 0 0 10 10 10 cm /Im1 Do Q\n".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            "Resources" => dictionary! { "XObject" => dictionary! { "Im1" => Object::Reference(image_id) } },
+            "Contents" => Object::Reference(content_id),
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        let input = PdfFile::from_bytes(bytes);
+        let (output, _) = write_with_auto_tag(&input, false).unwrap();
+        let parsed = PdfFile::from_bytes(output).document().unwrap();
+        let root_id = parsed
+            .catalog()
+            .unwrap()
+            .get(b"StructTreeRoot")
+            .unwrap()
+            .as_reference()
+            .unwrap();
+        let root = parsed.get_dictionary(root_id).unwrap();
+        let doc_elem_id = root.get(b"K").unwrap().as_reference().unwrap();
+        let doc_elem = parsed.get_dictionary(doc_elem_id).unwrap();
+        let page_elem = doc_elem.get(b"K").unwrap().as_array().unwrap()[0]
+            .as_reference()
+            .unwrap();
+        let page_elem = parsed.get_dictionary(page_elem).unwrap();
+        assert_eq!(page_elem.get(b"S").unwrap().as_name().unwrap(), b"Figure");
+    }
+
     #[test]
     fn auto_tag_wraps_each_page_and_is_idempotent() {
         let mut document = Document::new();
