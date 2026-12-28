@@ -2105,6 +2105,68 @@ mod tests {
         );
     }
 
+    fn code2of5_field(kind: &str, value: &str) -> String {
+        format!(
+            r#"<field name="Code25" x="100pt" y="100pt" w="200pt" h="40pt" access="readOnly">
+            <ui><barcode type="{kind}" moduleWidth="0.0167in"
+                        moduleHeight="0.0167in"/></ui>
+            <value><text>{value}</text></value>
+          </field>"#
+        )
+    }
+
+    #[test]
+    fn non_interleaved_2of5_bars_match_the_painter() {
+        let cases = [
+            (
+                "code2Of5Standard",
+                "1234",
+                torcular_content::xfa_code2of5::encode_standard("1234").expect("encode"),
+            ),
+            (
+                "code2Of5Industrial",
+                "12345",
+                torcular_content::xfa_code2of5::encode_industrial("12345").expect("encode"),
+            ),
+            (
+                "code2Of5Matrix",
+                "1234",
+                torcular_content::xfa_code2of5::encode_matrix("1234").expect("encode"),
+            ),
+        ];
+        for (kind, value, symbol) in cases {
+            let input = build(&widget_template(&code2of5_field(kind, value)), 1, 0);
+            let search = FontSearch::bundled();
+            let expected = sorted(painter_paths(&input, &search));
+            let (output, report) = write(&input, XfaWriteOptions::default());
+            assert_eq!(report.pages, 1, "{kind}");
+            let document = output.document().expect("parse output");
+
+            let actual = sorted(path_ops(&document, 1, &search));
+            let bars = bar_paths(&actual);
+            assert_eq!(
+                bars.len(),
+                (0..symbol.width())
+                    .filter(|index| symbol.is_dark(*index))
+                    .count(),
+                "{kind}: one bar path per dark module"
+            );
+            assert_eq!(
+                bars,
+                bar_paths(&expected),
+                "{kind}: writer and painter bars differ"
+            );
+            assert!(
+                !report
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("barcode")),
+                "{kind} warnings: {:?}",
+                report.warnings
+            );
+        }
+    }
+
     fn ean13_short_field() -> String {
         r#"<field name="EAN13Short" x="100pt" y="100pt" w="200pt" h="40pt" access="readOnly">
             <ui><barcode type="ean13" moduleWidth="0.0167in"
