@@ -21,6 +21,8 @@ mod errors;
 pub mod watermark;
 use crate::edit::EditTransaction;
 #[cfg(feature = "edit")]
+pub mod field_spec;
+#[cfg(feature = "edit")]
 pub mod form_mutate;
 #[cfg(feature = "edit")]
 pub mod form_ocg;
