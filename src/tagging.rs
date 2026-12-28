@@ -1,6 +1,6 @@
 //! Tagged-PDF structure element editing: alternative text (`/Alt`).
 
-use torcular_syntax::lopdf::content::Content;
+use torcular_syntax::lopdf::content::{Content, Operation};
 use torcular_syntax::lopdf::{Dictionary, ObjectId, Stream};
 use torcular_syntax::{Document, Object, PdfFile};
 
@@ -139,7 +139,8 @@ pub struct AutoTagReport {
     /// Pages wrapped in a marked-content span and linked to a structure
     /// element.
     pub pages_tagged: usize,
-    /// New structure elements created (one Document plus one P per page).
+    /// New structure elements created (Document, per-page elements, text
+    /// blocks and annotation elements).
     pub elements_created: usize,
 }
 
@@ -152,6 +153,124 @@ fn page_content_entries(document: &Document, page: &Dictionary) -> Vec<Object> {
         Ok(Object::Array(items)) => items.clone(),
         _ => Vec::new(),
     }
+}
+
+#[derive(Clone, Debug)]
+struct TextBlockPlan {
+    role: &'static [u8],
+    mcid: u32,
+}
+
+fn object_number(value: &Object) -> Option<f32> {
+    match value {
+        Object::Integer(number) => Some(*number as f32),
+        Object::Real(number) => Some(*number),
+        _ => None,
+    }
+}
+
+/// Finds `BT ... ET` text blocks with at least one show operator, assigns a
+/// heading/paragraph role from the font size relative to the document body
+/// size, and rewrites the page content with one marked-content span per
+/// block.  Returns `None` when the page has no text blocks.
+fn rewrite_text_blocks(
+    document: &Document,
+    page_id: ObjectId,
+) -> Option<(Vec<u8>, Vec<TextBlockPlan>)> {
+    let data = document.get_page_content(page_id);
+    let content = Content::decode(&data).ok()?;
+    let operations = &content.operations;
+    let mut current_size = 12.0f32;
+    let mut in_bt = false;
+    let mut block_start = 0usize;
+    let mut block_has_show = false;
+    let mut block_max_size = 0.0f32;
+    let mut blocks: Vec<(usize, usize, f32)> = Vec::new();
+    let mut show_sizes: Vec<(i32, usize)> = Vec::new();
+    for (index, operation) in operations.iter().enumerate() {
+        match operation.operator.as_ref() {
+            "BT" => {
+                in_bt = true;
+                block_start = index;
+                block_has_show = false;
+                block_max_size = 0.0;
+            }
+            "ET" if in_bt => {
+                if block_has_show {
+                    blocks.push((block_start, index + 1, block_max_size));
+                }
+                in_bt = false;
+            }
+            "Tf" => {
+                if let Some(size) = operation.operands.get(1).and_then(object_number) {
+                    if size.is_finite() && size > 0.0 {
+                        current_size = size;
+                    }
+                }
+            }
+            "Tj" | "TJ" | "'" | "\"" if in_bt => {
+                block_has_show = true;
+                block_max_size = block_max_size.max(current_size);
+                let key = (current_size * 10.0).round() as i32;
+                if let Some(entry) = show_sizes.iter_mut().find(|(size, _)| *size == key) {
+                    entry.1 += 1;
+                } else {
+                    show_sizes.push((key, 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    if blocks.is_empty() {
+        return None;
+    }
+    let body_key = show_sizes
+        .iter()
+        .max_by_key(|(size, count)| (*count, std::cmp::Reverse(*size)))
+        .map(|(size, _)| *size)
+        .unwrap_or(120);
+    let body_size = body_key as f32 / 10.0;
+    let mut plans = Vec::with_capacity(blocks.len());
+    let mut rewritten = Vec::with_capacity(operations.len() + blocks.len() * 2);
+    let mut cursor = 0usize;
+    for (start, end, size) in blocks {
+        rewritten.extend_from_slice(&operations[cursor..start]);
+        let ratio = if body_size > 0.0 {
+            size / body_size
+        } else {
+            1.0
+        };
+        let role: &'static [u8] = if ratio >= 1.8 {
+            b"H1"
+        } else if ratio >= 1.5 {
+            b"H2"
+        } else if ratio >= 1.25 {
+            b"H3"
+        } else {
+            b"P"
+        };
+        let mcid = plans.len() as u32;
+        let mut properties = Dictionary::new();
+        properties.set("MCID", Object::Integer(i64::from(mcid)));
+        rewritten.push(Operation::new(
+            "BDC",
+            vec![
+                Object::Name(role.to_vec().into()),
+                Object::Dictionary(properties),
+            ],
+        ));
+        rewritten.extend_from_slice(&operations[start..end]);
+        rewritten.push(Operation::new("EMC", Vec::new()));
+        plans.push(TextBlockPlan { role, mcid });
+        cursor = end;
+    }
+    rewritten.extend_from_slice(&operations[cursor..]);
+    let encoded = Content {
+        operations: rewritten,
+    }
+    .encode()
+    .ok()?;
+    Some((encoded, plans))
 }
 
 fn page_annotations(document: &Document, page: &Dictionary) -> Vec<(ObjectId, &'static [u8])> {
@@ -268,6 +387,7 @@ pub fn apply_auto_tag(document: &mut Document) -> Result<AutoTagReport, String> 
     let mut parent_nums: Vec<Object> = Vec::with_capacity(pages.len() * 2);
     let mut pages_tagged = 0usize;
     let mut annotation_elements = 0usize;
+    let mut blocks_total = 0usize;
     let mut next_key = pages.keys().next_back().copied().unwrap_or(0) as i64;
     for (number, page_id) in pages {
         let key = (number - 1) as i64;
@@ -279,15 +399,23 @@ pub fn apply_auto_tag(document: &mut Document) -> Result<AutoTagReport, String> 
             return Err(format!("page {number} already has /StructParents"));
         }
         let mut entries = page_content_entries(document, &page);
-        let mut contents = Vec::with_capacity(entries.len() + 2);
-        let prefix_id = document.add_object(Stream::new(
-            Dictionary::new(),
-            b"/Document <</MCID 0>> BDC\n".to_vec(),
-        ));
-        let suffix_id = document.add_object(Stream::new(Dictionary::new(), b"\nEMC\n".to_vec()));
-        contents.push(Object::Reference(prefix_id));
-        contents.append(&mut entries);
-        contents.push(Object::Reference(suffix_id));
+        let text_blocks = rewrite_text_blocks(document, page_id);
+        let contents = if let Some((rewritten, _)) = &text_blocks {
+            let stream_id = document.add_object(Stream::new(Dictionary::new(), rewritten.clone()));
+            vec![Object::Reference(stream_id)]
+        } else {
+            let mut contents = Vec::with_capacity(entries.len() + 2);
+            let prefix_id = document.add_object(Stream::new(
+                Dictionary::new(),
+                b"/Document <</MCID 0>> BDC\n".to_vec(),
+            ));
+            let suffix_id =
+                document.add_object(Stream::new(Dictionary::new(), b"\nEMC\n".to_vec()));
+            contents.push(Object::Reference(prefix_id));
+            contents.append(&mut entries);
+            contents.push(Object::Reference(suffix_id));
+            contents
+        };
         {
             let page_dict = document
                 .get_dictionary_mut(page_id)
@@ -314,9 +442,36 @@ pub fn apply_auto_tag(document: &mut Document) -> Result<AutoTagReport, String> 
         elem.set("Pg", Object::Reference(page_id));
         elem.set("K", Object::Dictionary(mcr.clone()));
         document.objects.insert(p_id, Object::Dictionary(elem));
+        let mut blocks = text_blocks.map(|(_, plans)| plans).unwrap_or_default();
+        blocks_total += blocks.len();
+        let mut block_elements = Vec::with_capacity(blocks.len());
+        for block in &mut blocks {
+            let block_id = document.new_object_id();
+            let mut block_mcr = Dictionary::new();
+            block_mcr.set("Type", Object::Name(b"MCR".to_vec().into()));
+            block_mcr.set("Pg", Object::Reference(page_id));
+            block_mcr.set("MCID", Object::Integer(i64::from(block.mcid)));
+            let mut block_elem = Dictionary::new();
+            block_elem.set("Type", Object::Name(b"StructElem".to_vec().into()));
+            block_elem.set("S", Object::Name(block.role.to_vec().into()));
+            block_elem.set("P", Object::Reference(p_id));
+            block_elem.set("Pg", Object::Reference(page_id));
+            block_elem.set("K", Object::Dictionary(block_mcr));
+            document
+                .objects
+                .insert(block_id, Object::Dictionary(block_elem));
+            block_elements.push((block_id, block.role));
+        }
         let annotations = page_annotations(document, &page);
-        if !annotations.is_empty() {
-            let mut kids = vec![Object::Dictionary(mcr)];
+        if !annotations.is_empty() || !block_elements.is_empty() {
+            let mut kids = if blocks.is_empty() {
+                vec![Object::Dictionary(mcr)]
+            } else {
+                block_elements
+                    .iter()
+                    .map(|(id, _)| Object::Reference(*id))
+                    .collect()
+            };
             for (annot_id, role) in annotations {
                 let key = next_key;
                 next_key += 1;
@@ -347,10 +502,32 @@ pub fn apply_auto_tag(document: &mut Document) -> Result<AutoTagReport, String> 
                 .get_dictionary_mut(p_id)
                 .map_err(|_| "new page structure element is not a dictionary".to_string())?
                 .set("K", Object::Array(kids));
+        } else if !block_elements.is_empty() {
+            document
+                .get_dictionary_mut(p_id)
+                .map_err(|_| "new page structure element is not a dictionary".to_string())?
+                .set(
+                    "K",
+                    Object::Array(
+                        block_elements
+                            .iter()
+                            .map(|(id, _)| Object::Reference(*id))
+                            .collect(),
+                    ),
+                );
         }
         p_elements.push(Object::Reference(p_id));
         parent_nums.push(Object::Integer(key));
-        parent_nums.push(Object::Array(vec![Object::Reference(p_id)]));
+        if blocks.is_empty() {
+            parent_nums.push(Object::Array(vec![Object::Reference(p_id)]));
+        } else {
+            parent_nums.push(Object::Array(
+                block_elements
+                    .iter()
+                    .map(|(id, _)| Object::Reference(*id))
+                    .collect(),
+            ));
+        }
         pages_tagged += 1;
     }
     let mut document_elem = Dictionary::new();
@@ -381,9 +558,10 @@ pub fn apply_auto_tag(document: &mut Document) -> Result<AutoTagReport, String> 
     };
     mark_info.set("Marked", Object::Boolean(true));
     catalog.set("MarkInfo", Object::Dictionary(mark_info));
+    let block_elements_created: usize = blocks_total;
     Ok(AutoTagReport {
         pages_tagged,
-        elements_created: pages_tagged + 1 + annotation_elements,
+        elements_created: pages_tagged + 1 + annotation_elements + block_elements_created,
     })
 }
 
@@ -774,6 +952,77 @@ mod tests {
                 .iter()
                 .any(|issue| issue.code == "a11y.annotation-untagged"
                     || issue.code == "a11y.tagged-form-fields"),
+            "{:?}",
+            report.issues
+        );
+    }
+    #[test]
+    fn auto_tag_marks_headings_and_paragraphs_as_semantic_elements() {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 24 Tf 72 700 Td (Title) Tj ET\nBT /F1 10 Tf 72 650 Td (Body) Tj ET\n".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => Object::Reference(content_id),
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" } } },
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        let input = PdfFile::from_bytes(bytes);
+        let (output, report) = write_with_auto_tag(&input, false).unwrap();
+        assert_eq!(report.pages_tagged, 1);
+        assert_eq!(report.elements_created, 4);
+        let parsed = PdfFile::from_bytes(output).document().unwrap();
+        let tree = torcular_content::structure::document_structure(&parsed).expect("tree");
+        let page_entries = tree.parent_tree.get(&0).expect("page parent entry");
+        assert_eq!(page_entries.len(), 2);
+        let mut roles = Vec::new();
+        for entry in page_entries {
+            let Some(torcular_content::structure::StructureRef::Element(id)) = entry else {
+                panic!("expected structure element");
+            };
+            roles.push(
+                parsed
+                    .get_dictionary(*id)
+                    .unwrap()
+                    .get(b"S")
+                    .unwrap()
+                    .as_name()
+                    .unwrap()
+                    .to_vec(),
+            );
+        }
+        assert_eq!(roles, vec![b"H1".to_vec(), b"P".to_vec()]);
+        let content = parsed.get_page_content(page_id);
+        let text = String::from_utf8_lossy(&content);
+        assert!(text.contains("H1"), "{text}");
+        assert!(text.contains("MCID 0"), "{text}");
+        assert!(text.contains("MCID 1"), "{text}");
+        assert!(text.contains("EMC"), "{text}");
+        let report = torcular_content::a11y::accessibility_report(&parsed).expect("a11y");
+        assert!(
+            !report
+                .issues
+                .iter()
+                .any(|issue| issue.code == "a11y.tagged-content"),
             "{:?}",
             report.issues
         );
