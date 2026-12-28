@@ -31,6 +31,9 @@ pub struct Attachment {
     pub mime_type: Option<String>,
     pub created: Option<String>,
     pub modified: Option<String>,
+    /// PDF 2.0 `/AFRelationship` (`Source`, `Data`, `Alternative`,
+    /// `Supplement`, `EncryptedPayload`, `FormData`, `Schema`, `Unspecified`).
+    pub af_relationship: Option<String>,
     pub data: Vec<u8>,
 }
 
@@ -42,6 +45,51 @@ pub struct AttachmentSummary {
     pub size: Option<u64>,
     pub created: Option<String>,
     pub modified: Option<String>,
+}
+
+/// Result of a batch attachment edit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentEditReport {
+    pub added: usize,
+    pub removed: usize,
+    /// Entries present after the edit.
+    pub total: usize,
+    /// Display names of the attachments added in this batch.
+    pub names: Vec<String>,
+}
+
+const AF_RELATIONSHIPS: [&str; 8] = [
+    "Source",
+    "Data",
+    "Alternative",
+    "Supplement",
+    "EncryptedPayload",
+    "FormData",
+    "Schema",
+    "Unspecified",
+];
+
+/// Applies removals first, then adds/replacements, inside one caller-owned
+/// graph transaction (so incremental saves include the whole batch).
+pub fn apply_attachment_edits(
+    document: &mut Document,
+    remove: &[String],
+    add: &[Attachment],
+) -> Result<AttachmentEditReport, WriteError> {
+    let mut report = AttachmentEditReport::default();
+    for name in remove {
+        if remove_attachment(document, name)? {
+            report.removed += 1;
+        }
+    }
+    for attachment in add {
+        add_attachment(document, attachment)?;
+        report.added += 1;
+        report.names.push(attachment.name.clone());
+    }
+    report.total = list_attachments(document)?.len();
+    Ok(report)
 }
 
 fn edit(error: impl std::fmt::Display) -> WriteError {
@@ -153,6 +201,18 @@ fn filespec_edits(
     spec.set("UF", text_object(&attachment.name));
     if let Some(description) = &attachment.description {
         spec.set("Desc", text_object(description));
+    }
+    if let Some(relationship) = &attachment.af_relationship {
+        if !AF_RELATIONSHIPS.contains(&relationship.as_str()) {
+            return Err(edit(format!(
+                "invalid AFRelationship {relationship:?}; expected one of {}",
+                AF_RELATIONSHIPS.join(", ")
+            )));
+        }
+        spec.set(
+            "AFRelationship",
+            Object::Name(relationship.as_bytes().to_vec().into()),
+        );
     }
     spec.set("EF", Object::Dictionary(ef));
     spec.set("Params", Object::Dictionary(params));
@@ -524,6 +584,7 @@ mod tests {
             mime_type: Some("text/plain".to_string()),
             created: None,
             modified: None,
+            af_relationship: None,
             data: data.to_vec(),
         }
     }
@@ -899,5 +960,49 @@ mod tests {
             .as_stream()
             .unwrap();
         assert_eq!(stream.get_plain_content().unwrap(), payload);
+    }
+
+    #[test]
+    fn af_relationship_is_written_and_validated() {
+        let mut document = sample();
+        let mut with_relationship = attachment("data.json", b"{}");
+        with_relationship.af_relationship = Some("Data".to_string());
+        add_attachment(&mut document, &with_relationship).unwrap();
+        let file = saved(&mut document);
+        let reopened = file.document().unwrap();
+        let tree = embedded_tree(&reopened);
+        let spec = match tree.get(b"Names").unwrap().as_array().unwrap()[1].clone() {
+            Object::Reference(id) => reopened.get_dictionary(id).unwrap().clone(),
+            Object::Dictionary(dict) => dict,
+            other => panic!("filespec is not a dictionary: {other:?}"),
+        };
+        assert_eq!(
+            spec.get(b"AFRelationship").unwrap().as_name().unwrap(),
+            b"Data"
+        );
+
+        let mut invalid = attachment("bad.bin", b"x");
+        invalid.af_relationship = Some("data".to_string());
+        assert!(add_attachment(&mut document, &invalid).is_err());
+    }
+
+    #[test]
+    fn batch_edits_remove_then_add_and_report_counts() {
+        let mut document = sample();
+        add_attachment(&mut document, &attachment("old.txt", b"old")).unwrap();
+        let replacement = attachment("new.txt", b"new");
+        let report = apply_attachment_edits(
+            &mut document,
+            &["old.txt".to_string(), "missing.txt".to_string()],
+            std::slice::from_ref(&replacement),
+        )
+        .unwrap();
+        assert_eq!(report.removed, 1);
+        assert_eq!(report.added, 1);
+        assert_eq!(report.total, 1);
+        assert_eq!(report.names, vec!["new.txt".to_string()]);
+        let file = saved(&mut document);
+        let reopened = file.document().unwrap();
+        assert_eq!(list_attachments(&reopened).unwrap()[0].name, "new.txt");
     }
 }
