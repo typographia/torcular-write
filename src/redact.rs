@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use torcular_content::substitute::FontSearch;
 use torcular_layout::Rect;
 use torcular_syntax::lopdf::content::Content;
-use torcular_syntax::lopdf::{Dictionary, ObjectId};
+use torcular_syntax::lopdf::{Dictionary, ObjectId, Stream};
 use torcular_syntax::{Document, Object, PdfFile};
 
 use crate::content_edit::append_content_stream;
@@ -71,6 +71,8 @@ pub struct RedactionReport {
     /// Page `/Thumb` streams dropped from redacted pages (they can retain the
     /// unredacted appearance).
     pub thumbnails_removed: usize,
+    /// Painted vector paths wholly inside a region (removed from page content).
+    pub vector_paths_removed: usize,
     /// Objects removed because the edit made them unreachable.
     pub objects_removed: usize,
     /// `true` when the output kept the original bytes as a prefix.  Redaction
@@ -165,6 +167,8 @@ pub fn apply_redactions(
 
     for (page, rects) in &by_page {
         let page_id = pages[page];
+        report.vector_paths_removed +=
+            scrub_vector_paths_in_place(&mut document, page_id, rects)?;
         let selection: Vec<Rect> = rects.iter().map(|rect| rect_micro(*rect)).collect();
         let stats = strip_text_spans_in_place(&mut document, page_id, &selection, &search)?;
         report.operations_removed += stats.selected_show_ops;
@@ -218,6 +222,168 @@ pub fn apply_redactions(
     let bytes = transaction.save(SaveMode::Full)?;
     report.saved_incrementally = false;
     Ok((bytes, report))
+}
+
+fn scrub_vector_paths_in_place(
+    document: &mut Document,
+    page_id: ObjectId,
+    regions: &[[f64; 4]],
+) -> Result<usize, RedactionError> {
+    if regions.is_empty() {
+        return Ok(0);
+    }
+    let data = document.get_page_content(page_id);
+    let Ok(content) = Content::decode(&data) else {
+        return Ok(0);
+    };
+    let mut output = Vec::with_capacity(content.operations.len());
+    let mut ctm = Matrix::IDENTITY;
+    let mut saved: Vec<Matrix> = Vec::new();
+    let mut path_start: Option<(usize, Option<[f64; 4]>)> = None;
+    let mut clip_used = false;
+    let mut removed = 0usize;
+    for operation in content.operations {
+        match operation.operator.as_ref() {
+            "q" => {
+                saved.push(ctm);
+                output.push(operation);
+            }
+            "Q" => {
+                if let Some(matrix) = saved.pop() {
+                    ctm = matrix;
+                }
+                output.push(operation);
+            }
+            "cm" => {
+                if let Some(matrix) = matrix_from_numbers(&operation.operands) {
+                    ctm = matrix.then(ctm);
+                }
+                output.push(operation);
+            }
+            "m" | "l" => {
+                start_path(&mut path_start, output.len());
+                for point in number_chunks(&operation.operands, 2) {
+                    grow_path(path_start.as_mut().expect("path started"), point_pair(point), ctm);
+                }
+                output.push(operation);
+            }
+            "c" => {
+                start_path(&mut path_start, output.len());
+                for point in number_chunks(&operation.operands, 6) {
+                    for offset in [0, 2, 4] {
+                        grow_path(
+                            path_start.as_mut().expect("path started"),
+                            (point[offset], point[offset + 1]),
+                            ctm,
+                        );
+                    }
+                }
+                output.push(operation);
+            }
+            "v" | "y" => {
+                start_path(&mut path_start, output.len());
+                for point in number_chunks(&operation.operands, 4) {
+                    for offset in [0, 2] {
+                        grow_path(
+                            path_start.as_mut().expect("path started"),
+                            (point[offset], point[offset + 1]),
+                            ctm,
+                        );
+                    }
+                }
+                output.push(operation);
+            }
+            "re" => {
+                start_path(&mut path_start, output.len());
+                for rect in number_chunks(&operation.operands, 4) {
+                    let [x, y, w, h] = [rect[0], rect[1], rect[2], rect[3]];
+                    for (px, py) in [(x, y), (x + w, y), (x, y + h), (x + w, y + h)] {
+                        grow_path(
+                            path_start.as_mut().expect("path started"),
+                            (px, py),
+                            ctm,
+                        );
+                    }
+                }
+                output.push(operation);
+            }
+            "h" => {
+                start_path(&mut path_start, output.len());
+                output.push(operation);
+            }
+            "W" | "W*" => {
+                clip_used = true;
+                output.push(operation);
+            }
+            "n" => {
+                path_start = None;
+                clip_used = false;
+                output.push(operation);
+            }
+            "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" => {
+                let span = path_start.take();
+                let clipped = std::mem::replace(&mut clip_used, false);
+                if !clipped {
+                    if let Some((start, Some(bbox))) = span {
+                        if wholly_inside(bbox, regions) && !matches_region(bbox, regions) {
+                            output.truncate(start);
+                            removed += 1;
+                            continue;
+                        }
+                    }
+                }
+                output.push(operation);
+            }
+            _ => output.push(operation),
+        }
+    }
+    if removed == 0 {
+        return Ok(0);
+    }
+    let encoded = Content { operations: output }
+        .encode()
+        .map_err(|_| RedactionError::Parse)?;
+    let stream_id = document.add_object(Stream::new(Dictionary::new(), encoded));
+    let page = document
+        .get_dictionary_mut(page_id)
+        .map_err(|_| RedactionError::PageNotFound(0))?;
+    page.set("Contents", Object::Reference(stream_id));
+    Ok(removed)
+}
+
+fn start_path(path: &mut Option<(usize, Option<[f64; 4]>)>, start: usize) {
+    if path.is_none() {
+        *path = Some((start, None));
+    }
+}
+
+fn grow_path(path: &mut (usize, Option<[f64; 4]>), point: (f64, f64), ctm: Matrix) {
+    let (x, y) = ctm.apply(point.0, point.1);
+    match &mut path.1 {
+        Some(bbox) => {
+            bbox[0] = bbox[0].min(x);
+            bbox[1] = bbox[1].min(y);
+            bbox[2] = bbox[2].max(x);
+            bbox[3] = bbox[3].max(y);
+        }
+        None => path.1 = Some([x, y, x, y]),
+    }
+}
+
+fn number_chunks(operands: &[Object], width: usize) -> Vec<Vec<f64>> {
+    let values: Vec<f64> = operands
+        .iter()
+        .filter_map(|value| match value {
+            Object::Integer(number) => Some(*number as f64),
+            Object::Real(number) => Some(f64::from(*number)),
+            _ => None,
+        })
+        .collect();
+    values.chunks_exact(width).map(|chunk| chunk.to_vec()).collect()
+}
+
+fn point_pair(values: Vec<f64>) -> (f64, f64) {
+    (values[0], values[1])
 }
 
 fn normalize(rect: [f64; 4]) -> [f64; 4] {
@@ -591,6 +757,17 @@ fn unit_square(matrix: Matrix) -> [f64; 4] {
         out[3] = out[3].max(y);
     }
     out
+}
+
+fn matches_region(box_: [f64; 4], regions: &[[f64; 4]]) -> bool {
+    const EPSILON: f64 = 0.5;
+    regions.iter().any(|region| {
+        let region = normalize(*region);
+        (box_[0] - region[0]).abs() <= EPSILON
+            && (box_[1] - region[1]).abs() <= EPSILON
+            && (box_[2] - region[2]).abs() <= EPSILON
+            && (box_[3] - region[3]).abs() <= EPSILON
+    })
 }
 
 fn wholly_inside(box_: [f64; 4], regions: &[[f64; 4]]) -> bool {
@@ -1021,6 +1198,29 @@ q 100 0 0 100 100 170 cm /Im1 Do Q"
             })
         });
         assert!(!survives, "thumbnail stream survived redaction");
+    }
+
+    #[test]
+    fn vector_paths_wholly_inside_a_region_are_removed() {
+        let mut document = Document::load_mem(&sample_pdf()).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let content = document.get_page_content(page_id);
+        let mut updated = content.clone();
+        updated.extend_from_slice(b"\n0.8 0.1 0.1 rg 120 200 40 40 re f\n0.1 0.8 0.1 rg 300 600 20 20 re f\n");
+        let stream_id = document.add_object(Stream::new(dictionary! {}, updated));
+        document
+            .get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Contents", Object::Reference(stream_id));
+        let mut input = Vec::new();
+        document.save_to(&mut input).unwrap();
+        let (output, report) = apply_redactions(&input, &plan()).unwrap();
+        assert_eq!(report.vector_paths_removed, 1, "{report:?}");
+        let parsed = Document::load_mem(&output).unwrap();
+        let page_id = *parsed.get_pages().get(&1).unwrap();
+        let page_content = String::from_utf8_lossy(&parsed.get_page_content(page_id)).to_string();
+        assert!(page_content.contains("300 600 20 20 re"), "{page_content}");
+        assert!(!page_content.contains("120 200 40 40 re"), "{page_content}");
     }
 
     #[test]
