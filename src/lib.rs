@@ -3,34 +3,47 @@
 //! The writer edits the object graph and serialises it.  It deliberately does
 //! not consume the renderer's display list: incremental updates, signatures,
 //! annotations and metadata all need the original object structure.
-#[cfg(feature = "docmodel")]
-pub mod docmodel_overlay;
-pub mod annotation;
+#[cfg(feature = "edit")]
 pub mod annot_model;
+#[cfg(feature = "edit")]
 pub mod annot_spec;
+pub mod annotation;
+#[cfg(feature = "edit")]
 pub mod attachments;
 mod content_edit;
+#[cfg(feature = "docmodel")]
+pub mod docmodel_overlay;
+#[cfg(feature = "edit")]
 pub mod document_edit;
-pub mod watermark;
 pub mod edit;
 mod errors;
+#[cfg(feature = "edit")]
+pub mod watermark;
 use crate::edit::EditTransaction;
-pub mod llm;
-pub mod metadata;
-pub mod pages;
-pub mod redact;
-pub mod shaping;
-pub mod sign;
-mod select;
-pub mod translate;
+#[cfg(feature = "edit")]
 pub mod form_mutate;
+#[cfg(feature = "edit")]
 pub mod form_ocg;
 pub mod formfill;
-pub mod icons;
 pub mod formula;
+#[cfg(feature = "edit")]
+pub mod icons;
+mod image_embed;
+pub mod llm;
+pub mod metadata;
+#[cfg(feature = "edit")]
+pub mod pages;
+#[cfg(feature = "edit")]
+pub mod redact;
+mod select;
+pub mod shaping;
+#[cfg(feature = "edit")]
+pub mod sign;
+pub mod translate;
 pub mod xfa_datasets;
 pub mod xfa_image;
 pub mod xfa_pages;
+#[cfg(feature = "edit")]
 pub mod xfdf;
 
 use skrifa::instance::{LocationRef, Size};
@@ -393,9 +406,7 @@ impl PdfWriter {
         font_data: Option<&[u8]>,
         mode: WriteMode,
     ) -> Result<Vec<u8>, WriteError> {
-        Self::append_text_overlay_with_options_and_annotations(
-            input, items, font_data, mode, &[],
-        )
+        Self::append_text_overlay_with_options_and_annotations(input, items, font_data, mode, &[])
     }
 
     /// Overlay plus annotation text edits in one serialisation pass.  Empty
@@ -466,7 +477,13 @@ impl PdfWriter {
         mode: WriteMode,
     ) -> Result<SurgicalWrite, WriteError> {
         Self::append_text_overlay_surgical_selected_and_annotations(
-            input, items, selection, search, font_data, mode, &[],
+            input,
+            items,
+            selection,
+            search,
+            font_data,
+            mode,
+            &[],
         )
     }
 
@@ -527,7 +544,8 @@ impl PdfWriter {
             search,
             font_data,
         )?;
-        let bytes = EditTransaction::save_document(document, input, original).map_err(WriteError::from)?;
+        let bytes =
+            EditTransaction::save_document(document, input, original).map_err(WriteError::from)?;
         Ok(SurgicalWrite {
             bytes,
             pages: stripped,
@@ -625,14 +643,7 @@ impl PdfWriter {
         mode: WriteMode,
         annotations: &[annotation::AnnotationTextEdit],
     ) -> Result<Vec<u8>, WriteError> {
-        Self::replace_text_in_place_impl(
-            input,
-            replacements,
-            search,
-            font_data,
-            mode,
-            annotations,
-        )
+        Self::replace_text_in_place_impl(input, replacements, search, font_data, mode, annotations)
     }
 
     fn replace_text_in_place_impl(
@@ -1734,7 +1745,10 @@ fn replace_operation_with_bytes(
     if chunks.len() > 1 {
         let per_gap = adjustment / (chunks.len() - 1) as f64;
         for (index, chunk) in chunks.iter().enumerate() {
-            items.push(Object::String(chunk.to_vec().into(), StringFormat::Hexadecimal));
+            items.push(Object::String(
+                chunk.to_vec().into(),
+                StringFormat::Hexadecimal,
+            ));
             if index + 1 < chunks.len() && per_gap.abs() > 1e-4 {
                 items.push(Object::Real(per_gap as f32));
             }
@@ -3945,7 +3959,11 @@ mod tests {
         let show = appended_show(&shaped);
         let close = show.find('>').expect("hex show");
         let code = &show[1..close];
-        assert_eq!(code.len(), 5 * 4, "one shaped glyph per cluster (lam-alef ligates): {show:?}");
+        assert_eq!(
+            code.len(),
+            5 * 4,
+            "one shaped glyph per cluster (lam-alef ligates): {show:?}"
+        );
         // Extraction keeps six characters (the lam-alef ligature publishes
         // both code points); line-level bidi may still order the cluster
         // pair, so pin length and non-regression of the unshaped fallback.

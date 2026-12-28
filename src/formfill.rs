@@ -8,12 +8,15 @@
 //! parity rule `AcroFormFieldsAreReadableAndFillable`
 //! (`spec/reference-parity.allium`).
 
+#![cfg_attr(not(feature = "edit"), allow(dead_code, unused_imports))]
+
 use torcular_syntax::lopdf::{dictionary, Dictionary, Object, Stream, StringFormat};
 use torcular_syntax::{Document, ObjectId, PdfFile};
 
 use crate::edit::EditTransaction;
 use crate::WriteError;
 
+#[cfg(feature = "edit")]
 /// One text-field assignment: fully qualified field name → value.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FieldValue {
@@ -46,6 +49,7 @@ pub struct CalculationReport {
 /// the stored value first and the flag is cleared
 /// (`EPDF_FORM_REPAIR_BAKE_APPEARANCES`, fpdfsdk/epdf_form.cpp:2090-2158).
 // The mutation owns its walk; `EditTransaction::save_document` owns the save path (A3).
+#[cfg(feature = "edit")]
 pub fn write_with_filled_form(
     input: &PdfFile,
     assignments: &[FieldValue],
@@ -396,6 +400,7 @@ fn fill_button_field(
 }
 
 /// Sets `/V` on the named text field and regenerates its widget `/AP /N`.
+#[cfg(feature = "edit")]
 pub fn fill_text_field(
     document: &mut Document,
     name: &str,
@@ -426,6 +431,7 @@ pub fn fill_text_field(
 
 /// Removes /V (and a stale /RV) from a text field and regenerates empty
 /// widget appearances, which is how a reader clears a filled field.
+#[cfg(feature = "edit")]
 pub fn clear_text_field(document: &mut Document, name: &str) -> Result<ObjectId, String> {
     let (field_id, widget_ids) = find_fillable_field(document, name)?;
     if inherited_read_only(document, field_id) {
@@ -518,6 +524,7 @@ struct AppearanceTarget {
 /// `/V`; the regenerated stream is generated from the value and the merged
 /// `/DA` + `/DR`.  If any widget cannot be encoded the flag stays set
 /// (pdfium `EPDF_FORM_REPAIR_BAKE_APPEARANCES`, fpdfsdk/epdf_form.cpp:2090-2158).
+#[cfg(feature = "edit")]
 pub fn bake_form_appearances(document: &mut Document) -> Result<usize, String> {
     if !torcular_content::forms::document_needs_appearances(document) {
         return Ok(0);
@@ -811,6 +818,7 @@ fn choice_selected_indices(document: &Document, field_id: ObjectId, count: usize
 /// restores the value that was stored before the calculation
 /// (pdfium fpdfsdk/cpdfsdk_interactiveform.cpp:261-313; pdf.js
 /// scripting_api/event.js:313-366).
+#[cfg(feature = "edit")]
 pub fn calculate_form_fields(
     document: &mut Document,
     provider: &mut dyn torcular_js::JsProvider,
@@ -1188,11 +1196,13 @@ pub(crate) fn regenerate_choice_appearance(
 
 /// Composites every widget appearance into its page content and removes the
 /// widget annotations.
+#[cfg(feature = "edit")]
 pub fn flatten_fields(document: &mut Document) -> Result<usize, String> {
     flatten_fields_in_range(document, 0, u32::MAX)
 }
 
 /// Flattens widgets on the zero-based inclusive page range `start..=end`.
+#[cfg(feature = "edit")]
 pub fn flatten_fields_in_range(
     document: &mut Document,
     start: u32,
@@ -1203,6 +1213,7 @@ pub fn flatten_fields_in_range(
 
 /// Flattens every annotation with a normal appearance on the zero-based
 /// inclusive page range, removing both markup and widget annotations.
+#[cfg(feature = "edit")]
 pub fn flatten_annotations_in_range(
     document: &mut Document,
     start: u32,
@@ -2470,7 +2481,7 @@ fn prune_field_array(
     keep
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "edit"))]
 mod tests {
     use super::*;
     use torcular_syntax::lopdf::dictionary;

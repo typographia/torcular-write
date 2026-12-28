@@ -64,6 +64,7 @@ impl Default for FreeTextAnnotation {
 
 /// A created annotation: its object id and the page it was attached to.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg(feature = "edit")]
 pub struct CreatedAnnotation {
     pub annotation: ObjectId,
     pub appearance: ObjectId,
@@ -76,6 +77,7 @@ pub struct CreatedAnnotation {
 /// The appearance uses the standard-14 Helvetica under the resource name
 /// `/Helv` — viewers substitute it, which keeps the annotation text
 /// selectable and restyleable instead of baked into the page ink.
+#[cfg(feature = "edit")]
 pub fn create_free_text_annotation(
     document: &mut Document,
     spec: &FreeTextAnnotation,
@@ -510,6 +512,7 @@ fn appearance_background(spec: &FreeTextAnnotation, width: f32, height: f32) -> 
 /// One Ink annotation to create.  Stroke points are in page-space points;
 /// the generated appearance translates them into the /BBox.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg(feature = "edit")]
 pub struct InkAnnotation {
     pub page: u32,
     pub rect: [f32; 4],
@@ -519,6 +522,7 @@ pub struct InkAnnotation {
     pub opacity: f32,
 }
 
+#[cfg(feature = "edit")]
 impl Default for InkAnnotation {
     fn default() -> Self {
         Self {
@@ -534,6 +538,7 @@ impl Default for InkAnnotation {
 
 /// One Caret annotation to create.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg(feature = "edit")]
 pub struct CaretAnnotation {
     pub page: u32,
     pub rect: [f32; 4],
@@ -542,6 +547,7 @@ pub struct CaretAnnotation {
     pub contents: Option<String>,
 }
 
+#[cfg(feature = "edit")]
 impl Default for CaretAnnotation {
     fn default() -> Self {
         Self {
@@ -558,6 +564,7 @@ impl Default for CaretAnnotation {
 /// content in /BBox space (0..width, 0..height); predefined Acrobat stamps
 /// are artwork, not a generated shape.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg(feature = "edit")]
 pub struct StampAnnotation {
     pub page: u32,
     pub rect: [f32; 4],
@@ -570,6 +577,7 @@ pub struct StampAnnotation {
 /// One text stamp: a bordered label ("DRAFT", "APPROVED") drawn with a
 /// standard Helvetica face inside the annotation appearance.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg(feature = "edit")]
 pub struct TextStampAnnotation {
     pub page: u32,
     pub rect: [f32; 4],
@@ -583,6 +591,7 @@ pub struct TextStampAnnotation {
     pub contents: Option<String>,
 }
 
+#[cfg(feature = "edit")]
 impl Default for TextStampAnnotation {
     fn default() -> Self {
         Self {
@@ -673,6 +682,7 @@ fn add_text_stamp_font(document: &mut Document, resources: &mut Dictionary) {
 
 /// Creates a /Stamp annotation whose appearance is a bordered label with the
 /// given text, using /Helvetica as /F1.
+#[cfg(feature = "edit")]
 pub fn create_text_stamp_annotation(
     document: &mut Document,
     spec: &TextStampAnnotation,
@@ -754,6 +764,7 @@ fn colour_objects(color: &[f32; 3]) -> Vec<Object> {
 }
 
 /// Creates an /Ink annotation with a stroked polyline appearance.
+#[cfg(feature = "edit")]
 pub fn create_ink_annotation(
     document: &mut Document,
     spec: &InkAnnotation,
@@ -841,6 +852,7 @@ pub fn create_ink_annotation(
 /// page-space points (x0, y0, x1, y1 with y up); the writer expands it into
 /// the /QuadPoints quad the specification expects.
 #[derive(Clone, Debug, PartialEq)]
+#[cfg(feature = "edit")]
 pub struct HighlightAnnotation {
     pub page: u32,
     pub rects: Vec<[f32; 4]>,
@@ -849,6 +861,7 @@ pub struct HighlightAnnotation {
     pub contents: Option<String>,
 }
 
+#[cfg(feature = "edit")]
 impl Default for HighlightAnnotation {
     fn default() -> Self {
         Self {
@@ -877,6 +890,7 @@ fn highlight_appearance_resources(opacity: f32) -> Dictionary {
 /// Creates a /Highlight annotation covering the given line rects.  The
 /// appearance fills every rect with the highlight colour using Multiply so the
 /// text underneath stays readable.
+#[cfg(feature = "edit")]
 pub fn create_highlight_annotation(
     document: &mut Document,
     spec: &HighlightAnnotation,
@@ -1017,6 +1031,7 @@ B*
 }
 
 /// Creates a /Caret annotation with pdfium's two-bezier caret appearance.
+#[cfg(feature = "edit")]
 pub fn create_caret_annotation(
     document: &mut Document,
     spec: &CaretAnnotation,
@@ -1058,6 +1073,7 @@ pub fn create_caret_annotation(
 
 /// Rewrites an existing `/Caret` annotation's geometry/style and rebuilds its
 /// `/AP /N` appearance.  Omitted fields keep the current values.
+#[cfg(feature = "edit")]
 pub fn update_caret_annotation(
     document: &mut Document,
     annot_id: ObjectId,
@@ -1160,6 +1176,7 @@ pub fn update_caret_annotation(
 /// Result of a stamp edit: `appearance_regenerated` is true only for a
 /// generated text stamp; arbitrary raw stamp artwork is preserved untouched.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(feature = "edit")]
 pub struct StampUpdateOutcome {
     pub appearance_regenerated: bool,
     pub text_stamp: bool,
@@ -1308,6 +1325,7 @@ fn annotation_rect_from_dict(document: &Document, dict: &Dictionary) -> Option<[
 /// Rewrites a `/Stamp` annotation's rectangle, contents and style.  A generated
 /// text stamp rebuilds `/AP /N`; a raw stamp preserves its supplied artwork
 /// and only updates the annotation dictionary keys.
+#[cfg(feature = "edit")]
 pub fn update_stamp_annotation(
     document: &mut Document,
     annot_id: ObjectId,
@@ -1374,6 +1392,7 @@ pub fn update_stamp_annotation(
 }
 
 /// Creates a /Stamp annotation from caller-supplied appearance content.
+#[cfg(feature = "edit")]
 pub fn create_stamp_annotation(
     document: &mut Document,
     spec: &StampAnnotation,
@@ -1421,6 +1440,7 @@ pub fn create_stamp_annotation(
 /// when it opens the document.  This is the writer-side equivalent: the
 /// standard Helvetica family is referenced (never embedded) and the field's
 /// inherited /DA size and /Q alignment select the base style.
+#[cfg(feature = "edit")]
 pub fn refresh_rich_text_appearances(document: &mut Document) -> Result<usize, String> {
     let pages: Vec<ObjectId> = document.get_pages().values().copied().collect();
     let mut refreshed = 0;
@@ -1618,6 +1638,7 @@ pub(crate) fn attach_to_page(
 /// and refuses signature-bearing inputs).
 // The closure mutates the object graph directly; `EditTransaction::save_document`
 // owns the save path (A3).
+#[cfg(feature = "edit")]
 pub fn write_with_edit(
     input: &PdfFile,
     incremental: bool,
@@ -1635,6 +1656,7 @@ pub fn write_with_edit(
         .map_err(crate::WriteError::from)
 }
 
+#[cfg(feature = "edit")]
 pub fn write_with_annotations(
     input: &PdfFile,
     specs: &[FreeTextAnnotation],
@@ -2434,6 +2456,7 @@ fn pdf_text_string(text: &str) -> Object {
 
 /// Optional style and content edits for one existing `/FreeText` annotation.
 #[derive(Clone, Debug, Default, PartialEq)]
+#[cfg(feature = "edit")]
 pub struct FreeTextStyleEdit {
     pub text: Option<String>,
     pub rect: Option<[f32; 4]>,
@@ -2455,6 +2478,7 @@ pub struct FreeTextStyleEdit {
 /// annotation's current values from `/Rect`, `/Contents`, `/DA`, `/C`, `/BS`
 /// and `/MK`; `/Contents` is kept in sync with the generated appearance so a
 /// viewer can re-open and edit the annotation later.
+#[cfg(feature = "edit")]
 pub fn update_free_text_annotation(
     document: &mut Document,
     annot_id: ObjectId,
@@ -2478,6 +2502,7 @@ pub fn update_free_text_annotation(
 
 /// Rewrites a FreeText annotation with any combination of content and style
 /// changes, rebuilding `/AP /N` from the merged style (ISO 32000-1 §12.5.5).
+#[cfg(feature = "edit")]
 pub fn update_free_text_annotation_with_style(
     document: &mut Document,
     annot_id: ObjectId,
@@ -2674,6 +2699,7 @@ pub fn update_free_text_annotation_with_style(
 }
 
 /// Alias for [`update_free_text_annotation_with_style`].
+#[cfg(feature = "edit")]
 pub fn update_free_text_annotation_styled(
     document: &mut Document,
     annot_id: ObjectId,
@@ -3979,6 +4005,7 @@ mod tests {
     }
 
     /// The pre-A3 implementation, kept for one commit to prove byte identity.
+    #[cfg(feature = "edit")]
     fn legacy_write_with_annotations(
         input: &PdfFile,
         specs: &[FreeTextAnnotation],
@@ -3998,6 +4025,7 @@ mod tests {
             .map_err(crate::WriteError::from)
     }
 
+    #[cfg(feature = "edit")]
     #[test]
     fn transaction_output_matches_the_legacy_annotation_writer() {
         let input = sample_pdf();
@@ -4008,6 +4036,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "edit")]
     #[test]
     fn regenerates_rich_text_appearances_from_rv() {
         let mut document = sample_pdf().document().unwrap();
@@ -4036,6 +4065,7 @@ mod tests {
         assert!(content.contains("(Bold) Tj"), "{content}");
     }
 
+    #[cfg(feature = "edit")]
     #[test]
     fn creates_ink_caret_and_stamp_annotations() {
         let mut document = sample_pdf().document().unwrap();
@@ -4103,6 +4133,7 @@ mod tests {
         assert_eq!(annot.get(b"Name").unwrap().as_name().unwrap(), b"Draft");
     }
 
+    #[cfg(feature = "edit")]
     #[test]
     fn creates_the_annot_appearance_and_annots_entry() {
         let mut document = sample_pdf().document().unwrap();
@@ -4145,6 +4176,7 @@ mod tests {
         assert_eq!(annots.len(), 1);
     }
 
+    #[cfg(feature = "edit")]
     #[test]
     fn free_text_creation_stores_contents_and_da_text_colour() {
         let mut document = sample_pdf().document().unwrap();
@@ -4170,6 +4202,7 @@ mod tests {
         assert!(da.contains("0 0.5 1 rg"), "{da}");
     }
 
+    #[cfg(feature = "edit")]
     #[test]
     fn update_free_text_rewrites_contents_rect_colour_and_appearance() {
         let mut document = sample_pdf().document().unwrap();
@@ -4226,6 +4259,7 @@ mod tests {
         assert!(content.contains("/Helv 14.00 Tf"), "{content}");
     }
 
+    #[cfg(feature = "edit")]
     #[test]
     fn the_written_document_round_trips_the_annotation() {
         let input = sample_pdf();
@@ -4241,6 +4275,7 @@ mod tests {
         assert!(annots.is_some(), "written doc lost /Annots");
     }
 
+    #[cfg(feature = "edit")]
     #[test]
     fn incremental_annotation_keeps_the_original_prefix() {
         let input = sample_pdf();
@@ -4250,6 +4285,7 @@ mod tests {
         assert_eq!(&output[..prefix_len], input.bytes.as_slice());
     }
 
+    #[cfg(feature = "edit")]
     #[test]
     fn invalid_rects_are_rejected() {
         let mut document = sample_pdf().document().unwrap();
@@ -4680,6 +4716,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "edit")]
     #[test]
     fn caret_update_rebuilds_the_appearance_and_style() {
         let mut document = sample_pdf().document().unwrap();
@@ -4743,6 +4780,7 @@ mod tests {
         assert_eq!(gs.get(b"CA").unwrap().as_float().unwrap(), 0.25);
     }
 
+    #[cfg(feature = "edit")]
     #[test]
     fn text_stamp_update_regenerates_its_label_appearance() {
         let mut document = sample_pdf().document().unwrap();
@@ -4804,6 +4842,7 @@ mod tests {
         assert_eq!(bbox[3].as_i64().unwrap(), 50);
     }
 
+    #[cfg(feature = "edit")]
     #[test]
     fn raw_stamp_update_preserves_supplied_appearance() {
         let mut document = sample_pdf().document().unwrap();
@@ -4856,6 +4895,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "edit")]
     #[test]
     fn freetext_creation_and_edit_honor_every_style() {
         let mut document = sample_pdf().document().unwrap();

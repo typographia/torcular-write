@@ -6,6 +6,8 @@
 //! anything else.  Dates follow §7.9.4: `D:YYYYMMDDHHmmSSOHH'mm'`, with `Z`
 //! for UTC.
 
+#![cfg_attr(not(feature = "edit"), allow(dead_code))]
+
 use std::collections::BTreeMap;
 
 use torcular_syntax::lopdf::{dictionary, Dictionary, Object, PdfString, Stream, StringFormat};
@@ -13,6 +15,7 @@ use torcular_syntax::{Document, PdfFile};
 
 use crate::WriteError;
 
+#[cfg(feature = "edit")]
 /// One editable `/Info` key set.  Only `Some` fields and the `custom` map are
 /// written; every other existing key is left untouched.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -28,6 +31,7 @@ pub struct InfoEdits {
     pub custom: BTreeMap<String, String>,
 }
 
+#[cfg(feature = "edit")]
 impl InfoEdits {
     pub fn is_empty(&self) -> bool {
         self.title.is_none()
@@ -54,12 +58,11 @@ pub struct PdfDate {
     pub offset_minutes: i32,
 }
 
+#[cfg(feature = "edit")]
 /// Applies `edits` to the document information dictionary.  The dictionary is
 /// created on first use; absent edits never touch it.
-pub fn set_document_info(
-    document: &mut Document,
-    edits: &InfoEdits,
-) -> Result<(), WriteError> {
+#[cfg(feature = "edit")]
+pub fn set_document_info(document: &mut Document, edits: &InfoEdits) -> Result<(), WriteError> {
     if edits.is_empty() {
         return Ok(());
     }
@@ -109,7 +112,9 @@ pub(crate) fn info_dictionary_mut(document: &mut Document) -> &mut Dictionary {
         Slot::Reference(id) => {
             let valid = matches!(document.objects.get(&id), Some(Object::Dictionary(_)));
             if !valid {
-                document.objects.insert(id, Object::Dictionary(Dictionary::new()));
+                document
+                    .objects
+                    .insert(id, Object::Dictionary(Dictionary::new()));
             }
             document
                 .objects
@@ -161,9 +166,11 @@ fn set_date(dict: &mut Dictionary, key: &str, value: &str) -> Result<(), WriteEr
     Ok(())
 }
 
+#[cfg(feature = "edit")]
 /// Replaces (or creates) the catalog `/Metadata` stream.  The packet is stored
 /// uncompressed (no `/Filter`) and the stream keeps its required
 /// `/Type /Metadata /Subtype /XML`.
+#[cfg(feature = "edit")]
 pub fn set_xmp_packet(document: &mut Document, packet: &str) -> Result<(), WriteError> {
     let existing = {
         let catalog = document
@@ -206,8 +213,10 @@ pub fn set_xmp_packet(document: &mut Document, packet: &str) -> Result<(), Write
     Ok(())
 }
 
+#[cfg(feature = "edit")]
 /// Rebuilds the XMP packet from the current `/Info` values so the two sources
 /// cannot disagree.
+#[cfg(feature = "edit")]
 pub fn sync_xmp_from_info(document: &mut Document) -> Result<(), WriteError> {
     let metadata = torcular_content::document_metadata(document);
     let packet = minimal_xmp(&metadata);
@@ -266,9 +275,7 @@ fn minimal_xmp(metadata: &torcular_content::DocumentMetadata) -> String {
             escape_xml(&iso_date(date))
         ));
     }
-    packet.push_str(
-        "  </rdf:Description>\n</rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>",
-    );
+    packet.push_str("  </rdf:Description>\n</rdf:RDF>\n</x:xmpmeta>\n<?xpacket end=\"w\"?>");
     packet
 }
 
@@ -296,8 +303,10 @@ fn iso_date(value: &str) -> String {
     }
 }
 
+#[cfg(feature = "edit")]
 /// Runs `edit` against the parsed object graph and saves through the shared
 /// edit transaction (full rewrite, no incremental update).
+#[cfg(feature = "edit")]
 pub fn write_with_metadata(
     input: &PdfFile,
     edit: impl FnOnce(&mut Document) -> Result<(), WriteError>,
@@ -326,11 +335,7 @@ pub fn format_pdf_date(date: &PdfDate) -> String {
     }
     let sign = if date.offset_minutes < 0 { '-' } else { '+' };
     let minutes = date.offset_minutes.unsigned_abs();
-    format!(
-        "{base}{sign}{:02}'{:02}'",
-        minutes / 60,
-        minutes % 60
-    )
+    format!("{base}{sign}{:02}'{:02}'", minutes / 60, minutes % 60)
 }
 
 fn format_iso_date(date: &PdfDate) -> String {
@@ -362,7 +367,11 @@ pub fn parse_pdf_date(text: &str) -> Option<PdfDate> {
             return None;
         }
         index = end;
-        Some(digits.iter().fold(0u32, |acc, d| acc * 10 + u32::from(d - b'0')))
+        Some(
+            digits
+                .iter()
+                .fold(0u32, |acc, d| acc * 10 + u32::from(d - b'0')),
+        )
     };
     let year = next(4)? as i32;
     let month = next(2).unwrap_or(0) as u8;
@@ -375,12 +384,7 @@ pub fn parse_pdf_date(text: &str) -> Option<PdfDate> {
         Some(b'+' | b'-') => parse_offset(&rest[index..])?,
         Some(_) => return None,
     };
-    if !(1..=12).contains(&month.max(1))
-        || day > 31
-        || hour > 23
-        || minute > 59
-        || second > 60
-    {
+    if !(1..=12).contains(&month.max(1)) || day > 31 || hour > 23 || minute > 59 || second > 60 {
         return None;
     }
     Some(PdfDate {
@@ -497,7 +501,7 @@ fn split_iso_offset(rest: &str) -> Option<(&str, i32)> {
     Some((rest, 0))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "edit"))]
 mod tests {
     use super::*;
     use torcular_content::{document_metadata, xmp_packet};
@@ -516,7 +520,8 @@ mod tests {
             .document()
             .map_err(|error| WriteError::Parse(error.to_string()))?;
         edit(&mut document)?;
-        crate::edit::EditTransaction::save_document(document, input, None).map_err(crate::WriteError::from)
+        crate::edit::EditTransaction::save_document(document, input, None)
+            .map_err(crate::WriteError::from)
     }
 
     fn empty_catalog(document: &mut Document) {
@@ -604,14 +609,11 @@ mod tests {
             author: Some("Author".to_string()),
             ..InfoEdits::default()
         };
-        let legacy = legacy_write_with_metadata(&file, |document| {
-            set_document_info(document, &edits)
-        })
-        .unwrap();
-        let migrated = write_with_metadata(&file, |document| {
-            set_document_info(document, &edits)
-        })
-        .unwrap();
+        let legacy =
+            legacy_write_with_metadata(&file, |document| set_document_info(document, &edits))
+                .unwrap();
+        let migrated =
+            write_with_metadata(&file, |document| set_document_info(document, &edits)).unwrap();
         assert_eq!(legacy, migrated);
     }
 
@@ -626,18 +628,13 @@ mod tests {
             title: Some("New title".to_string()),
             ..InfoEdits::default()
         };
-        let written = write_with_metadata(&file, |document| {
-            set_document_info(document, &edits)
-        })
-        .unwrap();
+        let written =
+            write_with_metadata(&file, |document| set_document_info(document, &edits)).unwrap();
         let reopened = PdfFile::from_bytes(written);
         let document = reopened.document().unwrap();
 
         let after = info_dict(&document);
-        assert_eq!(
-            after.get(b"Title").unwrap().as_str().unwrap(),
-            b"New title"
-        );
+        assert_eq!(after.get(b"Title").unwrap().as_str().unwrap(), b"New title");
         assert_eq!(
             after.get(b"Author").unwrap().as_str().unwrap(),
             before.get(b"Author").unwrap().as_str().unwrap()
@@ -664,10 +661,8 @@ mod tests {
             title: Some("标题".to_string()),
             ..InfoEdits::default()
         };
-        let written = write_with_metadata(&file, |document| {
-            set_document_info(document, &edits)
-        })
-        .unwrap();
+        let written =
+            write_with_metadata(&file, |document| set_document_info(document, &edits)).unwrap();
         let reopened = PdfFile::from_bytes(written);
         let document = reopened.document().unwrap();
 
@@ -705,18 +700,13 @@ mod tests {
             creation_date: Some("2024-01-02T03:04:05Z".to_string()),
             ..InfoEdits::default()
         };
-        let written = write_with_metadata(&file, |document| {
-            set_document_info(document, &edits)
-        })
-        .unwrap();
+        let written =
+            write_with_metadata(&file, |document| set_document_info(document, &edits)).unwrap();
         let reopened = PdfFile::from_bytes(written);
         let document = reopened.document().unwrap();
 
         let metadata = document_metadata(&document);
-        assert_eq!(
-            metadata.creation_date.as_deref(),
-            Some("D:20240102030405Z")
-        );
+        assert_eq!(metadata.creation_date.as_deref(), Some("D:20240102030405Z"));
         assert_eq!(xmp_packet(&document).unwrap(), before_xmp);
     }
 
@@ -732,8 +722,14 @@ mod tests {
             Object::Stream(stream) => stream,
             other => panic!("Metadata is {other:?}"),
         };
-        assert_eq!(stream.dict.get(b"Type").unwrap().as_name().unwrap(), b"Metadata");
-        assert_eq!(stream.dict.get(b"Subtype").unwrap().as_name().unwrap(), b"XML");
+        assert_eq!(
+            stream.dict.get(b"Type").unwrap().as_name().unwrap(),
+            b"Metadata"
+        );
+        assert_eq!(
+            stream.dict.get(b"Subtype").unwrap().as_name().unwrap(),
+            b"XML"
+        );
         assert!(stream.dict.get(b"Filter").is_err());
         assert_eq!(stream.get_plain_content().unwrap(), packet.as_bytes());
 

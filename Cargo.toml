@@ -15,26 +15,39 @@ torcular-layout = { git = "https://github.com/typographia/torcular-layout.git", 
 torcular-js = { git = "https://github.com/typographia/torcular-js.git", rev = "6b4b4bc8e927eb969c9350b2c48a6b8a4ee078d8" }
 torcular-xfa = { git = "https://github.com/typographia/torcular-xfa.git", rev = "31297c4738c6ac03f93a17e99756b639b22ce967" }
 torcular-docmodel = { git = "https://github.com/typographia/torcular-docmodel.git", rev = "6cf4023f5ee5abb9ae877a2b635477d61cec5ca2", optional = true }
-cms = { version = "0.3.0-rc.2", default-features = false, features = ["std"] }
-der = { version = "0.8", features = ["std", "derive", "oid", "alloc"] }
-x509-cert = { version = "0.3", default-features = false, features = ["pem", "std"] }
-rsa = { version = "0.10", default-features = false, features = ["std", "pkcs1v15", "encoding"] }
-sha2 = "0.11"
-const-oid = { version = "0.10", features = ["db"] }
-p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
-p384 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+cms = { version = "0.3.0-rc.2", default-features = false, features = ["std"], optional = true }
+der = { version = "0.8", features = ["std", "derive", "oid", "alloc"], optional = true }
+x509-cert = { version = "0.3", default-features = false, features = ["pem", "std"], optional = true }
+rsa = { version = "0.10", default-features = false, features = ["std", "pkcs1v15", "encoding"], optional = true }
+sha2 = { version = "0.11", optional = true }
+const-oid = { version = "0.10", features = ["db"], optional = true }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"], optional = true }
+p384 = { version = "0.14", default-features = false, features = ["ecdsa", "pkcs8", "std"], optional = true }
 skrifa = "0.45"
 rustybuzz = "0.20.1"
 subsetter = "0.2"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
-quick-xml = "0.42"
+quick-xml = { version = "0.42", optional = true }
 jpeg-decoder = "0.3"
 png = { version = "0.18.1", optional = true }
 flate2 = "1.1"
 
 [features]
 default = []
+# PdfCraft-aligned editing surface: annotation/form authoring, page-tree ops,
+# redaction, metadata/attachments/XFDF writes, signing, watermarks and icons.
+edit = [
+    "dep:cms",
+    "dep:der",
+    "dep:x509-cert",
+    "dep:rsa",
+    "dep:sha2",
+    "dep:const-oid",
+    "dep:p256",
+    "dep:p384",
+    "dep:quick-xml",
+]
 image-png = ["dep:png"]
 image-bmp = ["torcular-content/image-bmp"]
 image-gif = ["torcular-content/image-gif"]

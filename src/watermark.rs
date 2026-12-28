@@ -24,9 +24,7 @@ fn create_watermark_ocg(
 ) -> Result<(ObjectId, String), String> {
     let serial = WATERMARK_OCG_COUNTER.fetch_add(1, Ordering::Relaxed);
     let resource_name = format!("TorcularWatermarkOCG{serial}");
-    let state = |on: bool| {
-        Object::Name(if on { b"ON".to_vec() } else { b"OFF".to_vec() }.into())
-    };
+    let state = |on: bool| Object::Name(if on { b"ON".to_vec() } else { b"OFF".to_vec() }.into());
     let ocg_id = document.add_object(dictionary! {
         "Type" => "OCG",
         "Name" => Object::string_literal(format!("Watermark {serial}")),
@@ -85,17 +83,26 @@ fn register_ocg_in_catalog(
         .clone();
     let (properties_id, mut properties) = dictionary_from(document, &catalog, b"OCProperties");
     let mut ocgs = array_objects(document, &properties, b"OCGs");
-    if !ocgs.iter().any(|item| item.as_reference().ok() == Some(ocg_id)) {
+    if !ocgs
+        .iter()
+        .any(|item| item.as_reference().ok() == Some(ocg_id))
+    {
         ocgs.push(Object::Reference(ocg_id));
     }
     properties.set("OCGs", Object::Array(ocgs));
     let (config_id, mut config) = dictionary_from(document, &properties, b"D");
     let mut order = array_objects(document, &config, b"Order");
-    if !order.iter().any(|item| item.as_reference().ok() == Some(ocg_id)) {
+    if !order
+        .iter()
+        .any(|item| item.as_reference().ok() == Some(ocg_id))
+    {
         order.push(Object::Reference(ocg_id));
     }
     config.set("Order", Object::Array(order));
-    for (key, enabled) in [(b"ON".as_slice(), on_screen), (b"OFF".as_slice(), !on_screen)] {
+    for (key, enabled) in [
+        (b"ON".as_slice(), on_screen),
+        (b"OFF".as_slice(), !on_screen),
+    ] {
         let mut items = array_objects(document, &config, key);
         items.retain(|item| item.as_reference().ok() != Some(ocg_id));
         if enabled {
@@ -178,15 +185,7 @@ pub fn apply_text_watermarks(
             let Some(page_id) = pages.get(&(index as u32 + 1)).copied() else {
                 continue;
             };
-            apply_page_watermark(
-                document,
-                page_id,
-                edit,
-                font_id,
-                gs_id,
-                ocg_id,
-                &ocg_name,
-            )?;
+            apply_page_watermark(document, page_id, edit, font_id, gs_id, ocg_id, &ocg_name)?;
         }
     }
     Ok(())
@@ -270,16 +269,18 @@ fn apply_page_watermark(
             center_y - page_box[1]
         ));
         content.push_str("BT\n");
-        content.push_str(&format!("/TorcularWatermark {:.6} Tf\n", edit.font_size * scale));
+        content.push_str(&format!(
+            "/TorcularWatermark {:.6} Tf\n",
+            edit.font_size * scale
+        ));
         for (index, (line_width, bytes)) in lines.iter().enumerate() {
             let local_x = match edit.text_align.as_str() {
                 "center" => -(line_width * scale) / 2.0,
                 "right" => -line_width * scale,
                 _ => -width / 2.0,
             };
-            let baseline = height / 2.0
-                - index as f64 * line_height * scale
-                - edit.font_size * scale * 0.8;
+            let baseline =
+                height / 2.0 - index as f64 * line_height * scale - edit.font_size * scale * 0.8;
             content.push_str(&format!(
                 "1 0 0 1 {local_x:.6} {baseline:.6} Tm\n({}) Tj\n",
                 escape_pdf_literal(bytes)
@@ -335,16 +336,18 @@ fn apply_page_watermark(
         -sin
     ));
     content.push_str("BT\n");
-    content.push_str(&format!("/TorcularWatermark {:.6} Tf\n", edit.font_size * scale));
+    content.push_str(&format!(
+        "/TorcularWatermark {:.6} Tf\n",
+        edit.font_size * scale
+    ));
     for (index, (line_width, bytes)) in lines.iter().enumerate() {
         let local_x = match edit.text_align.as_str() {
             "center" => -(line_width * scale) / 2.0,
             "right" => -line_width * scale,
             _ => -width / 2.0,
         };
-        let baseline = height / 2.0
-            - index as f64 * line_height * scale
-            - edit.font_size * scale * 0.8;
+        let baseline =
+            height / 2.0 - index as f64 * line_height * scale - edit.font_size * scale * 0.8;
         content.push_str(&format!(
             "1 0 0 1 {local_x:.6} {baseline:.6} Tm\n({}) Tj\n",
             escape_pdf_literal(bytes)
@@ -448,7 +451,10 @@ fn inherited_resources(document: &Document, page_id: ObjectId) -> Result<Diction
         if let Ok(Object::Dictionary(resources)) = dict.get_deref(b"Resources", document) {
             return Ok(resources.clone());
         }
-        current = dict.get(b"Parent").ok().and_then(|value| value.as_reference().ok());
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|value| value.as_reference().ok());
     }
     Ok(Dictionary::new())
 }
@@ -489,15 +495,15 @@ fn page_media_box(document: &Document, page_id: ObjectId) -> Result<[f64; 4], St
                 }
             }
         }
-        current = dict.get(b"Parent").ok().and_then(|value| value.as_reference().ok());
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|value| value.as_reference().ok());
     }
     Ok([0.0, 0.0, 612.0, 792.0])
 }
 
-fn encode_watermark_lines(
-    text: &str,
-    font_size: f64,
-) -> Result<Vec<(f64, Vec<u8>)>, String> {
+fn encode_watermark_lines(text: &str, font_size: f64) -> Result<Vec<(f64, Vec<u8>)>, String> {
     let mut lines = Vec::new();
     for line in text.split(['\r', '\n']) {
         let mut encoded = Vec::with_capacity(line.len());
@@ -562,9 +568,15 @@ fn add_page_content(
         Some(Object::Stream(stream)) => {
             let existing_id = document.add_object(Object::Stream(stream));
             if on_top {
-                Object::Array(vec![Object::Reference(existing_id), Object::Reference(stream_id)])
+                Object::Array(vec![
+                    Object::Reference(existing_id),
+                    Object::Reference(stream_id),
+                ])
             } else {
-                Object::Array(vec![Object::Reference(stream_id), Object::Reference(existing_id)])
+                Object::Array(vec![
+                    Object::Reference(stream_id),
+                    Object::Reference(existing_id),
+                ])
             }
         }
         _ => Object::Reference(stream_id),
@@ -603,9 +615,9 @@ pub fn apply_image_watermark(
         return Err("document has no pages for image watermark".to_string());
     }
     let (image_id, pixel_width, pixel_height) = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        crate::form_mutate::embed_png_bytes(document, bytes)?
+        crate::image_embed::embed_png_bytes(document, bytes)?
     } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        crate::form_mutate::embed_jpeg_image(document, bytes)?
+        crate::image_embed::embed_jpeg_image(document, bytes)?
     } else if bytes.starts_with(b"%PDF-") {
         embed_pdf_watermark_page(document, bytes, edit.source_page)?
     } else {
@@ -702,7 +714,10 @@ pub fn apply_image_watermark(
             ));
             content.push_str(&format!("/{resource_name} Do\nQ\n"));
             let mut xobjects = Dictionary::new();
-            xobjects.set(resource_name.as_bytes().to_vec(), Object::Reference(image_id));
+            xobjects.set(
+                resource_name.as_bytes().to_vec(),
+                Object::Reference(image_id),
+            );
             let mut form_resources = Dictionary::new();
             form_resources.set(b"XObject".to_vec(), Object::Dictionary(xobjects));
             if let Some(gs_id) = gs_id {
@@ -817,7 +832,11 @@ fn embed_pdf_watermark_page(
         },
         form_content,
     ));
-    Ok((form_id, width.ceil().max(1.0) as u32, height.ceil().max(1.0) as u32))
+    Ok((
+        form_id,
+        width.ceil().max(1.0) as u32,
+        height.ceil().max(1.0) as u32,
+    ))
 }
 
 fn inherited_value(document: &Document, page_id: ObjectId, key: &[u8]) -> Option<Object> {
@@ -831,7 +850,10 @@ fn inherited_value(document: &Document, page_id: ObjectId, key: &[u8]) -> Option
                 other => Some(other.clone()),
             };
         }
-        current = dict.get(b"Parent").ok().and_then(|value| value.as_reference().ok());
+        current = dict
+            .get(b"Parent")
+            .ok()
+            .and_then(|value| value.as_reference().ok());
     }
     None
 }
@@ -918,7 +940,10 @@ mod tests {
             "Resources" => dictionary! {},
             "Contents" => content,
         });
-        document.get_dictionary_mut(pages).unwrap().set("Kids", vec![Object::Reference(page)]);
+        document
+            .get_dictionary_mut(pages)
+            .unwrap()
+            .set("Kids", vec![Object::Reference(page)]);
         document.get_dictionary_mut(pages).unwrap().set("Count", 1);
         let catalog = document.add_object(dictionary! {
             "Type" => "Catalog",
@@ -959,7 +984,12 @@ mod tests {
         let resources = page_dict.get(b"Resources").unwrap().as_dict().unwrap();
         let fonts = resources.get(b"Font").unwrap().as_dict().unwrap();
         assert!(fonts.has(b"TorcularWatermark"));
-        assert!(resources.get(b"ExtGState").unwrap().as_dict().unwrap().has(b"TorcularWatermarkAlpha"));
+        assert!(resources
+            .get(b"ExtGState")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .has(b"TorcularWatermarkAlpha"));
         let contents = page_dict.get(b"Contents").unwrap().as_array().unwrap();
         assert_eq!(contents.len(), 2);
         let body = document
@@ -997,7 +1027,10 @@ mod tests {
             "Parent" => pages,
             "Contents" => content,
         });
-        document.get_dictionary_mut(pages).unwrap().set("Kids", vec![Object::Reference(page)]);
+        document
+            .get_dictionary_mut(pages)
+            .unwrap()
+            .set("Kids", vec![Object::Reference(page)]);
         document.get_dictionary_mut(pages).unwrap().set("Count", 1);
         let catalog = document.add_object(dictionary! {
             "Type" => "Catalog",
@@ -1011,7 +1044,12 @@ mod tests {
         apply_text_watermarks(&mut document, &[edit]).unwrap();
         let page_dict = document.get_dictionary(page).unwrap();
         let resources = page_dict.get(b"Resources").unwrap().as_dict().unwrap();
-        assert!(resources.get(b"Font").unwrap().as_dict().unwrap().has(b"F1"));
+        assert!(resources
+            .get(b"Font")
+            .unwrap()
+            .as_dict()
+            .unwrap()
+            .has(b"F1"));
         let contents = page_dict.get(b"Contents").unwrap().as_array().unwrap();
         let first = document
             .get_object(contents[0].as_reference().unwrap())
@@ -1059,7 +1097,9 @@ mod tests {
         let page_dict = document.get_dictionary(page).unwrap();
         let resources = page_dict.get(b"Resources").unwrap().as_dict().unwrap();
         let xobjects = resources.get(b"XObject").unwrap().as_dict().unwrap();
-        assert!(xobjects.iter().any(|(name, _)| name.starts_with(b"TorcularWatermarkImage")));
+        assert!(xobjects
+            .iter()
+            .any(|(name, _)| name.starts_with(b"TorcularWatermarkImage")));
         assert!(resources
             .get(b"ExtGState")
             .unwrap()
@@ -1147,7 +1187,10 @@ mod tests {
             "Kids" => vec![Object::Reference(source_page)],
             "Count" => 1,
         });
-        source.get_dictionary_mut(source_page).unwrap().set("Parent", source_pages);
+        source
+            .get_dictionary_mut(source_page)
+            .unwrap()
+            .set("Parent", source_pages);
         let source_catalog = source.add_object(dictionary! {
             "Type" => "Catalog",
             "Pages" => source_pages,
@@ -1189,19 +1232,15 @@ mod tests {
             .unwrap()
             .as_stream()
             .unwrap();
-        assert_eq!(form.dict.get(b"Subtype").unwrap().as_name().unwrap(), b"Form");
-        assert_eq!(form.dict.get(b"FormType").unwrap().as_i64().unwrap(), 1);
         assert_eq!(
-            form.dict.get(b"BBox").unwrap().as_array().unwrap().len(),
-            4
+            form.dict.get(b"Subtype").unwrap().as_name().unwrap(),
+            b"Form"
         );
+        assert_eq!(form.dict.get(b"FormType").unwrap().as_i64().unwrap(), 1);
+        assert_eq!(form.dict.get(b"BBox").unwrap().as_array().unwrap().len(), 4);
         let copied_resources = form.dict.get(b"Resources").unwrap().as_dict().unwrap();
         let copied_fonts = copied_resources.get(b"Font").unwrap().as_dict().unwrap();
-        let copied_font = copied_fonts
-            .get(b"F1")
-            .unwrap()
-            .as_reference()
-            .unwrap();
+        let copied_font = copied_fonts.get(b"F1").unwrap().as_reference().unwrap();
         assert!(document.get_dictionary(copied_font).is_ok());
         let content = String::from_utf8(form.get_plain_content().unwrap()).unwrap();
         assert!(content.starts_with("q\n"));
@@ -1223,7 +1262,6 @@ mod tests {
         let error = apply_image_watermark(&mut document, &missing, &bytes).unwrap_err();
         assert!(error.contains("out of range"));
     }
-
 
     #[test]
     fn fixed_print_text_watermark_writes_annotation_ap_fixed_print_and_survives_save() {
@@ -1286,7 +1324,10 @@ mod tests {
             .unwrap()
             .as_stream()
             .unwrap();
-        assert_eq!(form.dict.get(b"Subtype").unwrap().as_name().unwrap(), b"Form");
+        assert_eq!(
+            form.dict.get(b"Subtype").unwrap().as_name().unwrap(),
+            b"Form"
+        );
         assert_eq!(form.dict.get(b"FormType").unwrap().as_i64().unwrap(), 1);
         let bbox = form.dict.get(b"BBox").unwrap().as_array().unwrap();
         let bbox: Vec<f32> = bbox.iter().map(|value| value.as_float().unwrap()).collect();
@@ -1418,7 +1459,10 @@ mod tests {
             .unwrap()
             .as_stream()
             .unwrap();
-        assert_eq!(form.dict.get(b"Subtype").unwrap().as_name().unwrap(), b"Form");
+        assert_eq!(
+            form.dict.get(b"Subtype").unwrap().as_name().unwrap(),
+            b"Form"
+        );
         let resources = form.dict.get(b"Resources").unwrap().as_dict().unwrap();
         let xobjects = resources.get(b"XObject").unwrap().as_dict().unwrap();
         assert!(xobjects

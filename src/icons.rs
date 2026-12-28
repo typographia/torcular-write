@@ -39,7 +39,7 @@ pub fn apply_icon_edits(document: &mut Document, edits: &[DocumentIconEdit]) -> 
             continue;
         }
         if let Some(artwork) = &edit.artwork {
-            let embedded = crate::form_mutate::embed_icon_artwork(document, artwork)?
+            let embedded = crate::image_embed::embed_icon_artwork(document, artwork)?
                 .ok_or_else(|| format!("icon {:?} has no artwork bytes", edit.name))?;
             annotate_icon_stream(
                 document,
@@ -84,14 +84,8 @@ fn annotate_icon_stream(
     };
     let mut meta = Dictionary::new();
     meta.set("Format", Object::string_literal(format.as_bytes().to_vec()));
-    meta.set(
-        "Width",
-        Object::Integer(width.round().max(0.0) as i64),
-    );
-    meta.set(
-        "Height",
-        Object::Integer(height.round().max(0.0) as i64),
-    );
+    meta.set("Width", Object::Integer(width.round().max(0.0) as i64));
+    meta.set("Height", Object::Integer(height.round().max(0.0) as i64));
     stream.dict.set("TorcularIcon", Object::Dictionary(meta));
     Ok(())
 }
@@ -168,7 +162,11 @@ fn rebuild_icon_tree(
     let (names_id, mut names) = match names_value {
         Some(Object::Reference(id)) => (
             Some(id),
-            document.get_dictionary(id).ok().cloned().unwrap_or_default(),
+            document
+                .get_dictionary(id)
+                .ok()
+                .cloned()
+                .unwrap_or_default(),
         ),
         Some(Object::Dictionary(dict)) => (None, dict),
         _ => (None, Dictionary::new()),
@@ -284,11 +282,7 @@ mod tests {
                 .as_dict()
                 .unwrap();
             assert!(names.get(b"Dests").is_ok());
-            let tree = names
-                .get(b"TorcularIcons")
-                .unwrap()
-                .as_dict()
-                .unwrap();
+            let tree = names.get(b"TorcularIcons").unwrap().as_dict().unwrap();
             let pairs = tree.get(b"Names").unwrap().as_array().unwrap().to_vec();
             assert_eq!(pairs.len(), 4);
             assert_eq!(pairs[0].as_str().unwrap(), b"logo");
@@ -328,7 +322,10 @@ mod tests {
 
         let _ = pairs;
         let form = saved.get_object(form_ref).unwrap().as_stream().unwrap();
-        assert_eq!(form.dict.get(b"Subtype").unwrap().as_name().unwrap(), b"Form");
+        assert_eq!(
+            form.dict.get(b"Subtype").unwrap().as_name().unwrap(),
+            b"Form"
+        );
         let meta = form.dict.get(b"TorcularIcon").unwrap().as_dict().unwrap();
         assert_eq!(meta.get(b"Format").unwrap().as_str().unwrap(), b"png");
         assert_eq!(meta.get(b"Width").unwrap().as_i64().unwrap(), 1);
