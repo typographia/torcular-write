@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use torcular_content::substitute::FontSearch;
 use torcular_layout::Rect;
-use torcular_syntax::lopdf::content::Content;
+use torcular_syntax::lopdf::content::{Content, Operation};
 use torcular_syntax::lopdf::{Dictionary, ObjectId, Stream};
 use torcular_syntax::{Document, Object, PdfFile};
 
@@ -73,6 +73,9 @@ pub struct RedactionReport {
     pub thumbnails_removed: usize,
     /// Painted vector paths wholly inside a region (removed from page content).
     pub vector_paths_removed: usize,
+    /// Painted vector paths partially intersecting a region (clipped to keep
+    /// only the part outside the redaction regions).
+    pub vector_paths_clipped: usize,
     /// Objects removed because the edit made them unreachable.
     pub objects_removed: usize,
     /// `true` when the output kept the original bytes as a prefix.  Redaction
@@ -167,8 +170,10 @@ pub fn apply_redactions(
 
     for (page, rects) in &by_page {
         let page_id = pages[page];
-        report.vector_paths_removed +=
+        let (paths_removed, paths_clipped) =
             scrub_vector_paths_in_place(&mut document, page_id, rects)?;
+        report.vector_paths_removed += paths_removed;
+        report.vector_paths_clipped += paths_clipped;
         let selection: Vec<Rect> = rects.iter().map(|rect| rect_micro(*rect)).collect();
         let stats = strip_text_spans_in_place(&mut document, page_id, &selection, &search)?;
         report.operations_removed += stats.selected_show_ops;
@@ -228,21 +233,42 @@ fn scrub_vector_paths_in_place(
     document: &mut Document,
     page_id: ObjectId,
     regions: &[[f64; 4]],
-) -> Result<usize, RedactionError> {
+) -> Result<(usize, usize), RedactionError> {
     if regions.is_empty() {
-        return Ok(0);
+        return Ok((0, 0));
     }
     let data = document.get_page_content(page_id);
     let Ok(content) = Content::decode(&data) else {
-        return Ok(0);
+        return Ok((0, 0));
     };
     let mut output = Vec::with_capacity(content.operations.len());
     let mut ctm = Matrix::IDENTITY;
     let mut saved: Vec<Matrix> = Vec::new();
-    let mut path_start: Option<(usize, Option<[f64; 4]>)> = None;
+    let mut path_start: Option<(usize, Option<[f64; 4]>, Matrix)> = None;
     let mut clip_used = false;
+    let mut marker_depth = 0usize;
     let mut removed = 0usize;
+    let mut clipped_paths = 0usize;
     for operation in content.operations {
+        match operation.operator.as_ref() {
+            "BDC"
+                if operation
+                    .operands
+                    .first()
+                    .and_then(|value| value.as_name().ok())
+                    == Some(b"TorcularRedactionClip".as_slice()) =>
+            {
+                marker_depth += 1;
+                output.push(operation);
+                continue;
+            }
+            "EMC" if marker_depth > 0 => {
+                marker_depth -= 1;
+                output.push(operation);
+                continue;
+            }
+            _ => {}
+        }
         match operation.operator.as_ref() {
             "q" => {
                 saved.push(ctm);
@@ -260,15 +286,19 @@ fn scrub_vector_paths_in_place(
                 }
                 output.push(operation);
             }
-            "m" | "l" => {
-                start_path(&mut path_start, output.len());
+            "m" | "l" if marker_depth == 0 => {
+                start_path(&mut path_start, output.len(), ctm);
                 for point in number_chunks(&operation.operands, 2) {
-                    grow_path(path_start.as_mut().expect("path started"), point_pair(point), ctm);
+                    grow_path(
+                        path_start.as_mut().expect("path started"),
+                        point_pair(point),
+                        ctm,
+                    );
                 }
                 output.push(operation);
             }
-            "c" => {
-                start_path(&mut path_start, output.len());
+            "c" if marker_depth == 0 => {
+                start_path(&mut path_start, output.len(), ctm);
                 for point in number_chunks(&operation.operands, 6) {
                     for offset in [0, 2, 4] {
                         grow_path(
@@ -280,8 +310,8 @@ fn scrub_vector_paths_in_place(
                 }
                 output.push(operation);
             }
-            "v" | "y" => {
-                start_path(&mut path_start, output.len());
+            "v" | "y" if marker_depth == 0 => {
+                start_path(&mut path_start, output.len(), ctm);
                 for point in number_chunks(&operation.operands, 4) {
                     for offset in [0, 2] {
                         grow_path(
@@ -293,42 +323,51 @@ fn scrub_vector_paths_in_place(
                 }
                 output.push(operation);
             }
-            "re" => {
-                start_path(&mut path_start, output.len());
+            "re" if marker_depth == 0 => {
+                start_path(&mut path_start, output.len(), ctm);
                 for rect in number_chunks(&operation.operands, 4) {
                     let [x, y, w, h] = [rect[0], rect[1], rect[2], rect[3]];
                     for (px, py) in [(x, y), (x + w, y), (x, y + h), (x + w, y + h)] {
-                        grow_path(
-                            path_start.as_mut().expect("path started"),
-                            (px, py),
-                            ctm,
-                        );
+                        grow_path(path_start.as_mut().expect("path started"), (px, py), ctm);
                     }
                 }
                 output.push(operation);
             }
-            "h" => {
-                start_path(&mut path_start, output.len());
+            "h" if marker_depth == 0 => {
+                start_path(&mut path_start, output.len(), ctm);
                 output.push(operation);
             }
-            "W" | "W*" => {
+            "W" | "W*" if marker_depth == 0 => {
                 clip_used = true;
                 output.push(operation);
             }
-            "n" => {
+            "n" if marker_depth == 0 => {
                 path_start = None;
                 clip_used = false;
                 output.push(operation);
             }
-            "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" => {
+            "S" | "s" | "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" if marker_depth == 0 => {
                 let span = path_start.take();
                 let clipped = std::mem::replace(&mut clip_used, false);
                 if !clipped {
-                    if let Some((start, Some(bbox))) = span {
+                    if let Some((start, Some(bbox), start_ctm)) = span {
                         if wholly_inside(bbox, regions) && !matches_region(bbox, regions) {
                             output.truncate(start);
                             removed += 1;
                             continue;
+                        }
+                        if !wholly_inside(bbox, regions)
+                            && !matches_region(bbox, regions)
+                            && path_intersects(bbox, regions)
+                        {
+                            if let Some(prefix) = clip_excluding_prefix(bbox, regions, start_ctm) {
+                                output.splice(start..start, prefix);
+                                output.push(operation);
+                                output.push(Operation::new("EMC", Vec::new()));
+                                output.push(Operation::new("Q", Vec::new()));
+                                clipped_paths += 1;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -337,8 +376,8 @@ fn scrub_vector_paths_in_place(
             _ => output.push(operation),
         }
     }
-    if removed == 0 {
-        return Ok(0);
+    if removed == 0 && clipped_paths == 0 {
+        return Ok((0, 0));
     }
     let encoded = Content { operations: output }
         .encode()
@@ -348,16 +387,16 @@ fn scrub_vector_paths_in_place(
         .get_dictionary_mut(page_id)
         .map_err(|_| RedactionError::PageNotFound(0))?;
     page.set("Contents", Object::Reference(stream_id));
-    Ok(removed)
+    Ok((removed, clipped_paths))
 }
 
-fn start_path(path: &mut Option<(usize, Option<[f64; 4]>)>, start: usize) {
+fn start_path(path: &mut Option<(usize, Option<[f64; 4]>, Matrix)>, start: usize, ctm: Matrix) {
     if path.is_none() {
-        *path = Some((start, None));
+        *path = Some((start, None, ctm));
     }
 }
 
-fn grow_path(path: &mut (usize, Option<[f64; 4]>), point: (f64, f64), ctm: Matrix) {
+fn grow_path(path: &mut (usize, Option<[f64; 4]>, Matrix), point: (f64, f64), ctm: Matrix) {
     let (x, y) = ctm.apply(point.0, point.1);
     match &mut path.1 {
         Some(bbox) => {
@@ -370,6 +409,84 @@ fn grow_path(path: &mut (usize, Option<[f64; 4]>), point: (f64, f64), ctm: Matri
     }
 }
 
+fn path_intersects(bbox: [f64; 4], regions: &[[f64; 4]]) -> bool {
+    let bbox = normalize(bbox);
+    regions.iter().any(|region| {
+        let region = normalize(*region);
+        bbox[0] < region[2] && region[0] < bbox[2] && bbox[1] < region[3] && region[1] < bbox[3]
+    })
+}
+
+/// Builds a clipping prefix that excludes every redaction region intersecting
+/// `bbox` from subsequent painting, using even-odd clip of an outer rectangle
+/// minus each region rectangle in the path's user space.  The caller closes
+/// the wrapper after the painting operator with `EMC Q`.
+fn clip_excluding_prefix(
+    bbox: [f64; 4],
+    regions: &[[f64; 4]],
+    ctm: Matrix,
+) -> Option<Vec<Operation>> {
+    let inverse = ctm.inverse()?;
+    let bbox = normalize(bbox);
+    let margin = (bbox[2] - bbox[0]).max(bbox[3] - bbox[1]).max(1.0) * 0.1 + 1.0;
+    let outer = [
+        bbox[0] - margin,
+        bbox[1] - margin,
+        bbox[2] + margin,
+        bbox[3] + margin,
+    ];
+    let mut operations = Vec::new();
+    operations.push(Operation::new("q", Vec::new()));
+    operations.push(Operation::new(
+        "BDC",
+        vec![
+            Object::Name(b"TorcularRedactionClip".to_vec().into()),
+            Object::Dictionary(Dictionary::new()),
+        ],
+    ));
+    let mut any = false;
+    for region in regions {
+        let region = normalize(*region);
+        if !(bbox[0] < region[2]
+            && region[0] < bbox[2]
+            && bbox[1] < region[3]
+            && region[1] < bbox[3])
+        {
+            continue;
+        }
+        any = true;
+        emit_polygon(&mut operations, outer, inverse);
+        emit_polygon(&mut operations, region, inverse);
+        operations.push(Operation::new("W*", Vec::new()));
+        operations.push(Operation::new("n", Vec::new()));
+    }
+    if !any {
+        return None;
+    }
+    Some(operations)
+}
+
+fn emit_polygon(operations: &mut Vec<Operation>, rect: [f64; 4], inverse: Matrix) {
+    let corners = [
+        (rect[0], rect[1]),
+        (rect[2], rect[1]),
+        (rect[2], rect[3]),
+        (rect[0], rect[3]),
+    ];
+    for (index, (x, y)) in corners.into_iter().enumerate() {
+        let (px, py) = inverse.apply(x, y);
+        operations.push(Operation::new(
+            if index == 0 { "m" } else { "l" },
+            vec![number(px), number(py)],
+        ));
+    }
+    operations.push(Operation::new("h", Vec::new()));
+}
+
+fn number(value: f64) -> Object {
+    Object::Real(value as f32)
+}
+
 fn number_chunks(operands: &[Object], width: usize) -> Vec<Vec<f64>> {
     let values: Vec<f64> = operands
         .iter()
@@ -379,7 +496,10 @@ fn number_chunks(operands: &[Object], width: usize) -> Vec<Vec<f64>> {
             _ => None,
         })
         .collect();
-    values.chunks_exact(width).map(|chunk| chunk.to_vec()).collect()
+    values
+        .chunks_exact(width)
+        .map(|chunk| chunk.to_vec())
+        .collect()
 }
 
 fn point_pair(values: Vec<f64>) -> (f64, f64) {
@@ -506,7 +626,10 @@ fn filter_annotations(
     Ok(removed)
 }
 
-fn resolve_annotation_dict<'a>(document: &'a Document, entry: &'a Object) -> Option<&'a Dictionary> {
+fn resolve_annotation_dict<'a>(
+    document: &'a Document,
+    entry: &'a Object,
+) -> Option<&'a Dictionary> {
     match entry {
         Object::Reference(id) => document.get_dictionary(*id).ok(),
         Object::Dictionary(dict) => Some(dict),
@@ -577,6 +700,22 @@ impl Matrix {
     fn apply(self, x: f64, y: f64) -> (f64, f64) {
         let [a, b, c, d, e, f] = self.0;
         (a * x + c * y + e, b * x + d * y + f)
+    }
+
+    fn inverse(self) -> Option<Self> {
+        let [a, b, c, d, e, f] = self.0;
+        let determinant = a * d - b * c;
+        if determinant.abs() < 1e-12 || !determinant.is_finite() {
+            return None;
+        }
+        Some(Self([
+            d / determinant,
+            -b / determinant,
+            -c / determinant,
+            a / determinant,
+            (c * f - d * e) / determinant,
+            (b * e - a * f) / determinant,
+        ]))
     }
 }
 
@@ -723,7 +862,9 @@ fn resolve_xobject<'a>(
     let xobjects = resolve_dict_ref(document, xobjects)?;
     let value = xobjects.get(name).ok()?;
     match value {
-        Object::Reference(id) => Some((Some(*id), document.get_object(*id).ok()?.as_stream().ok()?)),
+        Object::Reference(id) => {
+            Some((Some(*id), document.get_object(*id).ok()?.as_stream().ok()?))
+        }
         Object::Stream(stream) => Some((None, stream)),
         _ => None,
     }
@@ -1099,10 +1240,8 @@ q 100 0 0 100 100 170 cm /Im1 Do Q"
         );
         interpreter.run_page(&document, page.object_id).unwrap();
         let (_, display) = interpreter.finish_page();
-        let viewport = torcular_render::Viewport::from_page_box(
-            &torcular_layout::PageBox::default(),
-            72.0,
-        );
+        let viewport =
+            torcular_render::Viewport::from_page_box(&torcular_layout::PageBox::default(), 72.0);
         let pixmap = torcular_render::render(&display, &viewport).unwrap();
         (
             pixmap.data().to_vec(),
@@ -1121,7 +1260,10 @@ q 100 0 0 100 100 170 cm /Im1 Do Q"
     fn text_under_the_region_is_removed_from_the_text_layer() {
         let (output, report) = apply_redactions(&sample_pdf(), &plan()).unwrap();
         let text = page_text(&output);
-        assert!(!text.contains("SECRET"), "text layer still holds SECRET: {text}");
+        assert!(
+            !text.contains("SECRET"),
+            "text layer still holds SECRET: {text}"
+        );
         assert!(text.contains("PUBLIC"), "text layer lost PUBLIC: {text}");
         assert!(report.operations_removed >= 1);
     }
@@ -1137,7 +1279,10 @@ q 100 0 0 100 100 170 cm /Im1 Do Q"
         let kept = document
             .get_dictionary(annots[0].as_reference().unwrap())
             .unwrap();
-        assert_eq!(kept.get(b"Subtype").unwrap().as_name().unwrap(), b"Highlight");
+        assert_eq!(
+            kept.get(b"Subtype").unwrap().as_name().unwrap(),
+            b"Highlight"
+        );
         assert_eq!(report.annotations_removed, 2);
     }
 
@@ -1148,7 +1293,11 @@ q 100 0 0 100 100 170 cm /Im1 Do Q"
         let inside = pixel(&data, width, height, 170, 240.0);
         assert_eq!(inside, [255, 255, 255], "redacted box is not paper-white");
         let outside = pixel(&data, width, height, 500, 700.0);
-        assert_ne!(outside, [255, 255, 255], "background outside the box lost its colour");
+        assert_ne!(
+            outside,
+            [255, 255, 255],
+            "background outside the box lost its colour"
+        );
     }
 
     #[test]
@@ -1182,7 +1331,10 @@ q 100 0 0 100 100 170 cm /Im1 Do Q"
             },
             vec![10, 20, 30],
         ));
-        document.get_dictionary_mut(page_id).unwrap().set("Thumb", Object::Reference(thumb_id));
+        document
+            .get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Thumb", Object::Reference(thumb_id));
         let mut input = Vec::new();
         document.save_to(&mut input).unwrap();
 
@@ -1190,7 +1342,11 @@ q 100 0 0 100 100 170 cm /Im1 Do Q"
         assert_eq!(report.thumbnails_removed, 1, "{report:?}");
         let parsed = Document::load_mem(&output).unwrap();
         let page_id = *parsed.get_pages().get(&1).unwrap();
-        assert!(parsed.get_dictionary(page_id).unwrap().get(b"Thumb").is_err());
+        assert!(parsed
+            .get_dictionary(page_id)
+            .unwrap()
+            .get(b"Thumb")
+            .is_err());
         let survives = parsed.objects.values().any(|object| {
             object.as_stream().ok().is_some_and(|stream| {
                 stream.dict.get(b"Width").and_then(Object::as_i64).ok() == Some(7)
@@ -1206,7 +1362,9 @@ q 100 0 0 100 100 170 cm /Im1 Do Q"
         let page_id = *document.get_pages().get(&1).unwrap();
         let content = document.get_page_content(page_id);
         let mut updated = content.clone();
-        updated.extend_from_slice(b"\n0.8 0.1 0.1 rg 120 200 40 40 re f\n0.1 0.8 0.1 rg 300 600 20 20 re f\n");
+        updated.extend_from_slice(
+            b"\n0.8 0.1 0.1 rg 120 200 40 40 re f\n0.1 0.8 0.1 rg 300 600 20 20 re f\n",
+        );
         let stream_id = document.add_object(Stream::new(dictionary! {}, updated));
         document
             .get_dictionary_mut(page_id)
@@ -1221,6 +1379,49 @@ q 100 0 0 100 100 170 cm /Im1 Do Q"
         let page_content = String::from_utf8_lossy(&parsed.get_page_content(page_id)).to_string();
         assert!(page_content.contains("300 600 20 20 re"), "{page_content}");
         assert!(!page_content.contains("120 200 40 40 re"), "{page_content}");
+    }
+
+    #[test]
+    fn vector_paths_crossing_a_region_boundary_are_clipped_outside_it() {
+        let mut document = Document::load_mem(&sample_pdf()).unwrap();
+        let page_id = *document.get_pages().get(&1).unwrap();
+        let content = document.get_page_content(page_id);
+        let mut updated = content.clone();
+        updated.extend_from_slice(b"\n0.9 0.1 0.1 rg 220 200 80 40 re f\n");
+        let stream_id = document.add_object(Stream::new(dictionary! {}, updated));
+        document
+            .get_dictionary_mut(page_id)
+            .unwrap()
+            .set("Contents", Object::Reference(stream_id));
+        let mut input = Vec::new();
+        document.save_to(&mut input).unwrap();
+        let (output, report) = apply_redactions(&input, &plan()).unwrap();
+        assert_eq!(report.vector_paths_clipped, 2, "{report:?}");
+        assert_eq!(report.vector_paths_removed, 0, "{report:?}");
+        let parsed = Document::load_mem(&output).unwrap();
+        let page_id = *parsed.get_pages().get(&1).unwrap();
+        let page_content = String::from_utf8_lossy(&parsed.get_page_content(page_id)).to_string();
+        assert!(page_content.contains("220 200 80 40 re"), "{page_content}");
+        assert!(
+            page_content.contains("TorcularRedactionClip"),
+            "{page_content}"
+        );
+        let (data, width, height) = raster(&output);
+        let outside = pixel(&data, width, height, 280, 220.0);
+        assert!(
+            outside[0] > 180 && outside[1] < 80 && outside[2] < 80,
+            "outside half lost its red fill: {outside:?}"
+        );
+        let inside = pixel(&data, width, height, 240, 220.0);
+        assert_eq!(inside, [255, 255, 255]);
+        let (second, second_report) = apply_redactions(&output, &plan()).unwrap();
+        assert_eq!(second_report.vector_paths_clipped, 0, "{second_report:?}");
+        assert_eq!(second_report.vector_paths_removed, 0, "{second_report:?}");
+        let (second_data, second_width, second_height) = raster(&second);
+        assert_eq!(
+            pixel(&second_data, second_width, second_height, 280, 220.0),
+            outside
+        );
     }
 
     #[test]
