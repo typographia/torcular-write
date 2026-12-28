@@ -1,6 +1,6 @@
 //! Tagged-PDF structure element editing: alternative text (`/Alt`).
 
-use torcular_syntax::lopdf::{Dictionary, ObjectId};
+use torcular_syntax::lopdf::{Dictionary, ObjectId, Stream};
 use torcular_syntax::{Document, Object, PdfFile};
 
 use crate::WriteError;
@@ -130,6 +130,137 @@ pub fn apply_alt_text_edits(
         report.updated += 1;
     }
     Ok(report)
+}
+
+/// What [`apply_auto_tag`] added to an untagged document.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AutoTagReport {
+    /// Pages wrapped in a marked-content span and linked to a structure
+    /// element.
+    pub pages_tagged: usize,
+    /// New structure elements created (one Document plus one P per page).
+    pub elements_created: usize,
+}
+
+fn page_content_entries(document: &Document, page: &Dictionary) -> Vec<Object> {
+    match page.get(b"Contents") {
+        Ok(Object::Reference(id)) => match document.get_object(*id) {
+            Ok(Object::Array(items)) => items.clone(),
+            _ => vec![Object::Reference(*id)],
+        },
+        Ok(Object::Array(items)) => items.clone(),
+        _ => Vec::new(),
+    }
+}
+
+/// Adds a coarse deterministic structure tree to an untagged document: one
+/// `/Document` element containing one `/P` per page, with the whole page
+/// content wrapped in a `/Document <</MCID 0>> BDC ... EMC` marked-content
+/// span (prefix/suffix streams keep every original content stream intact).
+/// Documents that already have a `/StructTreeRoot` are left unchanged.
+pub fn apply_auto_tag(document: &mut Document) -> Result<AutoTagReport, String> {
+    let catalog = document
+        .catalog()
+        .map_err(|error| format!("document has no catalog: {error}"))?;
+    if catalog.get(b"StructTreeRoot").is_ok() {
+        return Ok(AutoTagReport::default());
+    }
+    let pages = document.get_pages();
+    if pages.is_empty() {
+        return Err("document has no pages to tag".to_string());
+    }
+    let root_id = document.new_object_id();
+    let document_elem_id = document.new_object_id();
+    let mut p_elements = Vec::with_capacity(pages.len());
+    let mut parent_nums: Vec<Object> = Vec::with_capacity(pages.len() * 2);
+    let mut pages_tagged = 0usize;
+    for (number, page_id) in pages {
+        let key = (number - 1) as i64;
+        let page = document
+            .get_dictionary(page_id)
+            .map_err(|_| format!("page {number} is not a dictionary"))?
+            .clone();
+        if page.get(b"StructParents").is_ok() {
+            return Err(format!("page {number} already has /StructParents"));
+        }
+        let mut entries = page_content_entries(document, &page);
+        let mut contents = Vec::with_capacity(entries.len() + 2);
+        let prefix_id = document.add_object(Stream::new(
+            Dictionary::new(),
+            b"/Document <</MCID 0>> BDC\n".to_vec(),
+        ));
+        let suffix_id = document.add_object(Stream::new(Dictionary::new(), b"\nEMC\n".to_vec()));
+        contents.push(Object::Reference(prefix_id));
+        contents.append(&mut entries);
+        contents.push(Object::Reference(suffix_id));
+        let page = document
+            .get_dictionary_mut(page_id)
+            .map_err(|_| format!("page {number} is not a dictionary"))?;
+        page.set("Contents", Object::Array(contents));
+        page.set("StructParents", Object::Integer(key));
+        let mcr = Dictionary::new();
+        let mut mcr = mcr;
+        mcr.set("Type", Object::Name(b"MCR".to_vec().into()));
+        mcr.set("Pg", Object::Reference(page_id));
+        mcr.set("MCID", Object::Integer(0));
+        let p_id = document.add_object({
+            let mut elem = Dictionary::new();
+            elem.set("Type", Object::Name(b"StructElem".to_vec().into()));
+            elem.set("S", Object::Name(b"P".to_vec().into()));
+            elem.set("P", Object::Reference(document_elem_id));
+            elem.set("Pg", Object::Reference(page_id));
+            elem.set("K", Object::Dictionary(mcr));
+            elem
+        });
+        p_elements.push(Object::Reference(p_id));
+        parent_nums.push(Object::Integer(key));
+        parent_nums.push(Object::Array(vec![Object::Reference(p_id)]));
+        pages_tagged += 1;
+    }
+    let mut document_elem = Dictionary::new();
+    document_elem.set("Type", Object::Name(b"StructElem".to_vec().into()));
+    document_elem.set("S", Object::Name(b"Document".to_vec().into()));
+    document_elem.set("P", Object::Reference(root_id));
+    document_elem.set("K", Object::Array(p_elements));
+    document
+        .objects
+        .insert(document_elem_id, Object::Dictionary(document_elem));
+    let mut parent_tree = Dictionary::new();
+    parent_tree.set("Nums", Object::Array(parent_nums));
+    let mut root = Dictionary::new();
+    root.set("Type", Object::Name(b"StructTreeRoot".to_vec().into()));
+    root.set("K", Object::Reference(document_elem_id));
+    root.set("ParentTree", Object::Dictionary(parent_tree));
+    document.objects.insert(root_id, Object::Dictionary(root));
+    let catalog = document
+        .catalog_mut()
+        .map_err(|error| format!("document has no catalog: {error}"))?;
+    catalog.set("StructTreeRoot", Object::Reference(root_id));
+    let mut mark_info = match catalog.get(b"MarkInfo").ok() {
+        Some(Object::Dictionary(dict)) => dict.clone(),
+        _ => Dictionary::new(),
+    };
+    mark_info.set("Marked", Object::Boolean(true));
+    catalog.set("MarkInfo", Object::Dictionary(mark_info));
+    Ok(AutoTagReport {
+        pages_tagged,
+        elements_created: pages_tagged + 1,
+    })
+}
+
+/// Adds the coarse structure tree when missing and saves the result.
+pub fn write_with_auto_tag(
+    input: &PdfFile,
+    incremental: bool,
+) -> Result<(Vec<u8>, AutoTagReport), WriteError> {
+    let mut document = input
+        .document()
+        .map_err(|error| WriteError::Parse(error.to_string()))?;
+    let base = incremental.then(|| document.clone());
+    let report = apply_auto_tag(&mut document).map_err(WriteError::Edit)?;
+    let bytes = crate::edit::EditTransaction::save_document(document, input, base)
+        .map_err(WriteError::from)?;
+    Ok((bytes, report))
 }
 
 /// Applies `/Alt` edits and saves the result (optionally as an incremental
@@ -310,5 +441,59 @@ mod tests {
         )
         .unwrap_err();
         assert!(missing_mcid.to_string().contains("out of range"));
+    }
+    #[test]
+    fn auto_tag_wraps_each_page_and_is_idempotent() {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let content_id = document.add_object(Stream::new(dictionary! {}, b"q Q\n".to_vec()));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            "Contents" => Object::Reference(content_id),
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        let input = PdfFile::from_bytes(bytes.clone());
+        let (output, report) = write_with_auto_tag(&input, true).unwrap();
+        assert_eq!(report.pages_tagged, 1);
+        assert_eq!(report.elements_created, 2);
+        assert!(output.starts_with(&bytes));
+        let parsed = PdfFile::from_bytes(output.clone()).document().unwrap();
+        assert!(parsed.catalog().unwrap().get(b"StructTreeRoot").is_ok());
+        let page_id = *parsed.get_pages().get(&1).unwrap();
+        let page = parsed.get_dictionary(page_id).unwrap();
+        assert_eq!(page.get(b"StructParents").unwrap().as_i64().unwrap(), 0);
+        let contents = page.get(b"Contents").unwrap().as_array().unwrap();
+        assert_eq!(contents.len(), 3, "prefix + original + suffix");
+        let content = parsed.get_page_content(page_id);
+        let text = String::from_utf8_lossy(&content);
+        assert!(text.contains("/Document <</MCID 0>> BDC"), "{text}");
+        assert!(text.trim_end().ends_with("EMC"), "{text}");
+        let again = PdfFile::from_bytes(output.clone());
+        let (output_again, report_again) = write_with_auto_tag(&again, false).unwrap();
+        assert_eq!(report_again.pages_tagged, 0);
+        assert_eq!(
+            PdfFile::from_bytes(output_again.clone())
+                .document()
+                .unwrap()
+                .get_pages()
+                .len(),
+            1
+        );
     }
 }
