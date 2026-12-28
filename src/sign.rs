@@ -1382,13 +1382,28 @@ mod tests {
         )
         .expect("sign");
         let stamped = add_document_timestamp(&signed, &tsa_key, EC256_CERT).expect("stamp");
-        let document = PdfFile::from_bytes(stamped.clone()).document().unwrap();
+        let stamped_twice =
+            add_document_timestamp(&stamped, &tsa_key, EC256_CERT).expect("second stamp");
+        let document = PdfFile::from_bytes(stamped_twice.clone()).document().unwrap();
         let signatures = document_signatures(&document);
-        assert_eq!(signatures.len(), 2);
+        assert_eq!(signatures.len(), 3);
         for signature in &signatures {
-            let verified = signature.verify(&stamped);
-            assert!(verified.verified, "{}: {:?}", signature.name, verified.error);
+            let verified = signature.verify(&stamped_twice);
+            assert!(
+                verified.verified,
+                "{}: {:?}",
+                signature.name, verified.error
+            );
         }
+        let chain = torcular_content::archive_timestamp_chain(
+            &document,
+            &stamped_twice,
+            &torcular_content::NoTrust,
+        );
+        assert!(chain.valid, "{:?}", chain.error);
+        assert_eq!(chain.timestamps.len(), 2);
+        assert!(chain.timestamps[0].coverage_end < chain.timestamps[1].coverage_end);
+        assert!(chain.timestamps[0].time.is_some());
     }
 
     fn message_digest(contents: &[u8]) -> Vec<u8> {
