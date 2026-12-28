@@ -32,6 +32,9 @@ pub struct OptimizeOptions {
     pub compress_streams: bool,
     /// Write the rewrite with object streams and cross-reference streams.
     pub object_streams: bool,
+    /// Emit a linearized (fast-web-view) layout (ISO 32000-1 Annex F) instead
+    /// of the normal full rewrite.
+    pub linearize: bool,
     /// Return the original bytes if the rewritten candidate is larger.
     pub keep_original_if_larger: bool,
 }
@@ -43,6 +46,7 @@ impl Default for OptimizeOptions {
             deduplicate_streams: true,
             compress_streams: true,
             object_streams: true,
+            linearize: false,
             keep_original_if_larger: true,
         }
     }
@@ -62,8 +66,10 @@ pub struct OptimizeReport {
     /// The input carried linearization hints, which a full rewrite drops.
     pub linearized_input: bool,
     /// Whether the candidate used object/xref streams (false when kept
-    /// original).
+    /// original or linearized).
     pub object_streams: bool,
+    /// Whether the output is a linearized layout.
+    pub linearized_output: bool,
 }
 
 /// Rewrites and compacts `file`, returning the chosen bytes and a report.
@@ -97,22 +103,30 @@ pub fn optimize(
         0
     };
 
-    let mut candidate = Vec::new();
-    let save_options = SaveOptions {
-        use_object_streams: options.object_streams,
-        use_xref_streams: options.object_streams,
-        ..SaveOptions::default()
+    let mut linearized_output = false;
+    let mut candidate = if options.linearize {
+        linearized_output = true;
+        crate::linearize::linearize_document(&mut document, &file.bytes)?
+    } else {
+        let mut candidate = Vec::new();
+        let save_options = SaveOptions {
+            use_object_streams: options.object_streams,
+            use_xref_streams: options.object_streams,
+            ..SaveOptions::default()
+        };
+        document
+            .save_with_options(&mut candidate, save_options)
+            .map_err(|error| WriteError::Serialize(error.to_string()))?;
+        candidate
     };
-    document
-        .save_with_options(&mut candidate, save_options)
-        .map_err(|error| WriteError::Serialize(error.to_string()))?;
 
     let mut kept_original = false;
     let output = if options.keep_original_if_larger && candidate.len() > input_bytes {
         kept_original = true;
+        linearized_output = false;
         file.bytes.clone()
     } else {
-        candidate
+        std::mem::take(&mut candidate)
     };
     let report = OptimizeReport {
         input_bytes,
@@ -122,7 +136,8 @@ pub fn optimize(
         deduplicated_objects,
         compressed_streams,
         linearized_input,
-        object_streams: options.object_streams && !kept_original,
+        object_streams: options.object_streams && !kept_original && !linearized_output,
+        linearized_output,
     };
     Ok((output, report))
 }
@@ -399,6 +414,7 @@ mod tests {
             deduplicate_streams: false,
             compress_streams: false,
             object_streams: true,
+            linearize: false,
             keep_original_if_larger: true,
         };
         let (output, report) = optimize(&file, &options).expect("optimize");
@@ -419,6 +435,7 @@ mod tests {
             deduplicate_streams: false,
             compress_streams: false,
             object_streams: false,
+            linearize: false,
             keep_original_if_larger: false,
         };
         let (output, report) = optimize(&file, &options).expect("optimize");
@@ -437,6 +454,32 @@ mod tests {
         assert!(options.deduplicate_streams);
         assert!(options.compress_streams);
         assert!(options.object_streams);
+        assert!(!options.linearize);
         assert!(options.keep_original_if_larger);
+    }
+
+    #[test]
+    fn linearize_option_emits_a_linearized_document() {
+        let original = fixture();
+        let file = PdfFile::from_bytes(original.clone());
+        let options = OptimizeOptions {
+            linearize: true,
+            keep_original_if_larger: false,
+            ..OptimizeOptions::default()
+        };
+        let (output, report) = optimize(&file, &options).expect("optimize linearized");
+        assert!(report.linearized_output, "{report:?}");
+        assert!(!report.kept_original);
+        assert!(!report.object_streams);
+        assert_eq!(report.output_bytes, output.len());
+        let linearization =
+            torcular_syntax::linearization(&output).expect("linearization hints");
+        assert_eq!(linearization.page_count, 1);
+        assert_eq!(linearization.file_length, output.len() as u64);
+        assert!(!linearization.needed_ranges().is_empty());
+        let parsed = PdfFile::from_bytes(output).document().expect("parsed");
+        assert_eq!(parsed.get_pages().len(), 1);
+        let page_id = *parsed.get_pages().get(&1).unwrap();
+        assert!(parsed.get_page_content(page_id).starts_with(b"BT 12 Tf"));
     }
 }

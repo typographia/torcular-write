@@ -29,6 +29,8 @@ pub mod formula;
 #[cfg(feature = "edit")]
 pub mod icons;
 mod image_embed;
+#[cfg(feature = "edit")]
+pub mod linearize;
 pub mod llm;
 pub mod metadata;
 #[cfg(feature = "edit")]
