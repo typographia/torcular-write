@@ -663,6 +663,7 @@ pub fn apply_annotation_spec(
                 strokes,
                 regenerate_appearance: explicit_regenerate
                     || (appearance_supported && styled),
+                ..crate::annot_model::AnnotEdit::default()
             };
             crate::annot_model::update_annotation(document, annot_id, edit)
                 .map_err(|error| error.to_string())?;

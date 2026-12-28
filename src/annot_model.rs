@@ -176,18 +176,34 @@ pub struct Annotation {
     pub rect: [f32; 4],
     /// One quad per markup line, each as `[x0, y0, x1, y1]`.
     pub quad_points: Vec<[f32; 4]>,
+    /// Raw `/QuadPoints` corner pairs in PDF user space.
+    pub raw_quad_points: Vec<[f32; 2]>,
     pub flags: u32,
     pub colour: Option<[f32; 3]>,
+    /// `/IC` interior/fill colour.
+    pub fill_colour: Option<[f32; 3]>,
     pub opacity: Option<f32>,
     pub border: Border,
     pub contents: Option<String>,
+    /// `/NM` unique name.
+    pub name: Option<String>,
     pub author: Option<String>,
+    /// `/Subj` subject.
+    pub subject: Option<String>,
+    /// `/Name` icon for Text/Stamp.
+    pub icon: Option<String>,
     pub uri: Option<String>,
     /// `/AP /N` when it is a single form stream.
     pub appearance: Option<ObjectId>,
     /// `/InkList` strokes in page space, kept so appearance regeneration
     /// repaints an Ink annotation from its original geometry.
     pub strokes: Vec<Vec<[f32; 2]>>,
+    /// `/L` line endpoints for Line annotations.
+    pub line: Option<[f32; 4]>,
+    /// `/Vertices` for Polygon/PolyLine annotations.
+    pub vertices: Vec<[f32; 2]>,
+    /// `/LE` line endings for Line/PolyLine annotations.
+    pub line_endings: Option<[String; 2]>,
     /// `/DA` text colour when the annotation carries a default appearance.
     pub text_color: Option<[f32; 3]>,
     /// `/DA` font size when present.
@@ -204,15 +220,23 @@ impl Default for Annotation {
             subtype: String::new(),
             rect: [0.0; 4],
             quad_points: Vec::new(),
+            raw_quad_points: Vec::new(),
             flags: 0,
             colour: None,
+            fill_colour: None,
             opacity: None,
             border: Border::default(),
             contents: None,
+            name: None,
             author: None,
+            subject: None,
+            icon: None,
             uri: None,
             appearance: None,
             strokes: Vec::new(),
+            line: None,
+            vertices: Vec::new(),
+            line_endings: None,
             text_color: None,
             font_size: None,
             align: None,
@@ -241,6 +265,18 @@ pub struct AnnotEdit {
     pub rect: Option<[f32; 4]>,
     /// Replacement `/InkList` strokes in PDF page space (Ink only).
     pub strokes: Option<Vec<Vec<[f32; 2]>>>,
+    /// Replacement raw `/QuadPoints` corner pairs in PDF user space.
+    pub quad_points: Option<Vec<[f32; 2]>>,
+    /// Replacement `/L` line endpoints (Line only).
+    pub line: Option<[f32; 4]>,
+    /// Replacement `/Vertices` points (Polygon/PolyLine only).
+    pub vertices: Option<Vec<[f32; 2]>>,
+    /// Replacement `/LE` line endings.
+    pub line_endings: Option<[String; 2]>,
+    /// Replacement `/A /URI` link target.
+    pub uri: Option<String>,
+    /// Replacement `/Name` icon (Text/Stamp only).
+    pub icon: Option<String>,
     /// Rebuild `/AP /N` from the (edited) model.
     pub regenerate_appearance: bool,
 }
@@ -319,26 +355,30 @@ fn annotation_from_dict(document: &Document, dict: &Dictionary) -> Result<Annota
         .map(|value| float_array(document, value))
         .and_then(|values| rect_from_values(&values))
         .ok_or(AnnotError::InvalidRect)?;
-    let quad_points = dict
+    let raw_quad_points = dict
         .get_deref(b"QuadPoints", document)
         .ok()
         .map(|value| float_array(document, value))
         .map(|values| {
             values
-                .chunks_exact(8)
-                .filter_map(|quad| {
-                    let xs = [quad[0], quad[2], quad[4], quad[6]];
-                    let ys = [quad[1], quad[3], quad[5], quad[7]];
-                    Some([
-                        xs.iter().copied().fold(f32::INFINITY, f32::min),
-                        ys.iter().copied().fold(f32::INFINITY, f32::min),
-                        xs.iter().copied().fold(f32::NEG_INFINITY, f32::max),
-                        ys.iter().copied().fold(f32::NEG_INFINITY, f32::max),
-                    ])
-                })
-                .collect()
+                .chunks_exact(2)
+                .map(|pair| [pair[0], pair[1]])
+                .collect::<Vec<_>>()
         })
         .unwrap_or_default();
+    let quad_points = raw_quad_points
+        .chunks_exact(4)
+        .map(|quad| {
+            let xs = [quad[0][0], quad[1][0], quad[2][0], quad[3][0]];
+            let ys = [quad[0][1], quad[1][1], quad[2][1], quad[3][1]];
+            [
+                xs.iter().copied().fold(f32::INFINITY, f32::min),
+                ys.iter().copied().fold(f32::INFINITY, f32::min),
+                xs.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+                ys.iter().copied().fold(f32::NEG_INFINITY, f32::max),
+            ]
+        })
+        .collect();
     let flags = dict
         .get_deref(b"F", document)
         .ok()
@@ -416,19 +456,68 @@ fn annotation_from_dict(document: &Document, dict: &Dictionary) -> Result<Annota
         .ok()
         .and_then(|value| value.as_dict().ok())
         .and_then(|mk| colour_of(document, mk, b"BC"));
+    let fill_colour = colour_of(document, dict, b"IC");
+    let line = dict
+        .get_deref(b"L", document)
+        .ok()
+        .map(|value| float_array(document, value))
+        .filter(|values| values.len() >= 4)
+        .map(|values| [values[0], values[1], values[2], values[3]]);
+    let vertices = dict
+        .get_deref(b"Vertices", document)
+        .ok()
+        .map(|value| float_array(document, value))
+        .map(|values| {
+            values
+                .chunks_exact(2)
+                .map(|point| [point[0], point[1]])
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    let line_endings = dict
+        .get_deref(b"LE", document)
+        .ok()
+        .and_then(|value| value.as_array().ok())
+        .and_then(|array| {
+            if array.len() < 2 {
+                return None;
+            }
+            let read = |item: &Object| {
+                document
+                    .dereference(item)
+                    .ok()
+                    .and_then(|(_, value)| value.as_name().ok())
+                    .map(|name| String::from_utf8_lossy(name).into_owned())
+            };
+            read(&array[0]).zip(read(&array[1])).map(|(head, tail)| [head, tail])
+        });
+    let icon = dict
+        .get_deref(b"Name", document)
+        .ok()
+        .and_then(|value| value.as_name().ok())
+        .map(|name| String::from_utf8_lossy(name).into_owned())
+        .filter(|name| !name.is_empty());
     Ok(Annotation {
         subtype,
         rect,
         quad_points,
+        raw_quad_points,
         flags,
         colour,
+        fill_colour,
         opacity,
         border,
         contents: text_of(document, dict, b"Contents"),
+        name: text_of(document, dict, b"NM"),
         author: text_of(document, dict, b"T"),
+        subject: text_of(document, dict, b"Subj"),
+        icon,
         uri,
         appearance,
         strokes,
+        line,
+        vertices,
+        line_endings,
         text_color: appearance_style.colour,
         font_size: (appearance_style.size > 0.0).then_some(appearance_style.size),
         align,
@@ -610,6 +699,61 @@ pub fn update_annotation(
             ];
             dict.set("Rect", rect_object(&rect));
         }
+    }
+    if let Some(quad_points) = &edit.quad_points {
+        if quad_points.is_empty()
+            || quad_points.len() % 2 != 0
+            || !quad_points
+                .iter()
+                .flatten()
+                .all(|value| value.is_finite())
+        {
+            return Err(AnnotError::InvalidGeometry("/QuadPoints"));
+        }
+        let flat: Vec<f32> = quad_points
+            .iter()
+            .flat_map(|point| [point[0], point[1]])
+            .collect();
+        dict.set("QuadPoints", numbers(&flat));
+    }
+    if let Some(line) = edit.line {
+        if !line.iter().all(|value| value.is_finite()) {
+            return Err(AnnotError::InvalidGeometry("/L"));
+        }
+        dict.set("L", numbers(&line));
+    }
+    if let Some(vertices) = &edit.vertices {
+        if vertices.len() < 2
+            || !vertices
+                .iter()
+                .flatten()
+                .all(|value| value.is_finite())
+        {
+            return Err(AnnotError::InvalidGeometry("/Vertices"));
+        }
+        let flat: Vec<f32> = vertices
+            .iter()
+            .flat_map(|point| [point[0], point[1]])
+            .collect();
+        dict.set("Vertices", numbers(&flat));
+    }
+    if let Some(endings) = &edit.line_endings {
+        dict.set("LE", endings_object(endings));
+    }
+    if let Some(uri) = &edit.uri {
+        dict.set(
+            "A",
+            Object::Dictionary(dictionary! {
+                "S" => Object::Name(b"URI".to_vec().into()),
+                "URI" => text_string(uri),
+            }),
+        );
+    }
+    if let Some(icon) = &edit.icon {
+        if icon.is_empty() {
+            return Err(AnnotError::InvalidGeometry("/Name"));
+        }
+        dict.set("Name", Object::Name(icon.as_bytes().to_vec().into()));
     }
     if let Some(rect) = edit.rect {
         validate_rect(&rect)?;
@@ -838,18 +982,26 @@ pub fn create_annotation(
         } else {
             spec.rects.clone()
         },
+        raw_quad_points: Vec::new(),
         flags: spec.flags,
         colour: Some(spec.colour),
+        fill_colour: None,
         opacity: Some(spec.opacity),
         border: Border {
             width: spec.border_width,
             style: spec.border_style.clone(),
         },
         contents: spec.contents.clone(),
+        name: spec.nm.clone(),
         author: spec.author.clone(),
+        subject: spec.subject.clone(),
+        icon: spec.name.clone(),
         uri: spec.uri.clone(),
         appearance: None,
         strokes: spec.strokes.clone(),
+        line: spec.line,
+        vertices: spec.vertices.clone(),
+        line_endings: spec.line_endings.clone(),
         text_color: None,
         font_size: None,
         align: None,
@@ -1116,6 +1268,9 @@ fn build_appearance(
         rect: model.rect,
         rects: model.quad_points.clone(),
         strokes: model.strokes.clone(),
+        line: model.line,
+        vertices: model.vertices.clone(),
+        line_endings: model.line_endings.clone(),
         colour: model.colour.unwrap_or([1.0, 0.0, 0.0]),
         opacity: model.opacity.unwrap_or(1.0),
         border_width: model.border.width,
@@ -1123,6 +1278,9 @@ fn build_appearance(
         flags: model.flags,
         contents: model.contents.clone(),
         author: model.author.clone(),
+        name: model.icon.clone(),
+        subject: model.subject.clone(),
+        nm: model.name.clone(),
         uri: model.uri.clone(),
         ..NewAnnotation::default()
     };

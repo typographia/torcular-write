@@ -842,6 +842,36 @@ pub fn write_with_document_state_and_info(
     flatten: bool,
     incremental: bool,
 ) -> Result<Vec<u8>, WriteError> {
+    write_with_document_state_info_and_annotations(
+        input,
+        assignments,
+        mutations,
+        ocg_states,
+        info_edits,
+        page_box_edits,
+        page_edits,
+        &[],
+        flatten,
+        incremental,
+    )
+}
+
+/// Like [`write_with_document_state_and_info`], but also applies parsed XFDF
+/// annotations in the same transaction (one saved revision).
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "edit")]
+pub fn write_with_document_state_info_and_annotations(
+    input: &PdfFile,
+    assignments: &[FieldValue],
+    mutations: &[FieldMutation],
+    ocg_states: &[OcgStateMutation],
+    info_edits: &crate::metadata::InfoEdits,
+    page_box_edits: &[PageBoxEdit],
+    page_edits: &[PageEdit],
+    annotations: &[crate::xfdf::XfdfAnnotation],
+    flatten: bool,
+    incremental: bool,
+) -> Result<Vec<u8>, WriteError> {
     if input.version.is_none() {
         return Err(WriteError::NotPdf);
     }
@@ -866,6 +896,9 @@ pub fn write_with_document_state_and_info(
         }
         fill_text_field(&mut document, &assignment.name, &assignment.value)
             .map_err(WriteError::Edit)?;
+    }
+    if !annotations.is_empty() {
+        crate::xfdf::apply_annotations(&mut document, annotations).map_err(WriteError::Edit)?;
     }
     bake_form_appearances(&mut document).map_err(WriteError::Edit)?;
     if flatten {
