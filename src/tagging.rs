@@ -159,6 +159,83 @@ fn page_content_entries(document: &Document, page: &Dictionary) -> Vec<Object> {
 struct TextBlockPlan {
     role: &'static [u8],
     mcid: u32,
+    list_item: bool,
+}
+
+fn append_pdf_string(bytes: &[u8], out: &mut String) {
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        for pair in bytes[2..].chunks_exact(2) {
+            let code = u16::from_be_bytes([pair[0], pair[1]]);
+            if let Some(character) = char::from_u32(u32::from(code)) {
+                out.push(character);
+            }
+        }
+    } else {
+        for byte in bytes {
+            out.push(char::from(*byte));
+        }
+    }
+}
+
+fn text_block_content(operations: &[Operation]) -> String {
+    let mut out = String::new();
+    for operation in operations {
+        let operand = match operation.operator.as_ref() {
+            "TJ" => {
+                if let Some(Object::Array(items)) = operation.operands.first() {
+                    for item in items {
+                        if let Object::String(bytes, _) = item {
+                            append_pdf_string(bytes, &mut out);
+                        }
+                    }
+                }
+                None
+            }
+            "Tj" | "'" | "\"" => operation.operands.last(),
+            _ => None,
+        };
+        if let Some(Object::String(bytes, _)) = operand {
+            append_pdf_string(bytes, &mut out);
+        }
+    }
+    out
+}
+
+fn is_list_item_text(text: &str) -> bool {
+    let trimmed = text.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with(|character: char| {
+        matches!(
+            character,
+            '\u{2022}'
+                | '\u{2023}'
+                | '\u{25E6}'
+                | '\u{25AA}'
+                | '\u{25CF}'
+                | '\u{25CB}'
+                | '\u{2013}'
+                | '\u{2014}'
+        )
+    }) {
+        return true;
+    }
+    if let Some(rest) = trimmed
+        .strip_prefix('-')
+        .or_else(|| trimmed.strip_prefix('*'))
+    {
+        return rest.is_empty() || rest.starts_with(char::is_whitespace);
+    }
+    let digits: String = trimmed.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return false;
+    }
+    let rest = &trimmed[digits.len()..];
+    if let Some(after) = rest.strip_prefix('.').or_else(|| rest.strip_prefix(')')) {
+        return after.is_empty() || after.starts_with(char::is_whitespace);
+    }
+    false
 }
 
 fn object_number(value: &Object) -> Option<f32> {
@@ -185,7 +262,7 @@ fn rewrite_text_blocks(
     let mut block_start = 0usize;
     let mut block_has_show = false;
     let mut block_max_size = 0.0f32;
-    let mut blocks: Vec<(usize, usize, f32)> = Vec::new();
+    let mut blocks: Vec<(usize, usize, f32, String)> = Vec::new();
     let mut show_sizes: Vec<(i32, usize)> = Vec::new();
     for (index, operation) in operations.iter().enumerate() {
         match operation.operator.as_ref() {
@@ -197,7 +274,8 @@ fn rewrite_text_blocks(
             }
             "ET" if in_bt => {
                 if block_has_show {
-                    blocks.push((block_start, index + 1, block_max_size));
+                    let text = text_block_content(&operations[block_start..=index]);
+                    blocks.push((block_start, index + 1, block_max_size, text));
                 }
                 in_bt = false;
             }
@@ -233,14 +311,17 @@ fn rewrite_text_blocks(
     let mut plans = Vec::with_capacity(blocks.len());
     let mut rewritten = Vec::with_capacity(operations.len() + blocks.len() * 2);
     let mut cursor = 0usize;
-    for (start, end, size) in blocks {
+    for (start, end, size, text) in blocks {
         rewritten.extend_from_slice(&operations[cursor..start]);
+        let list_item = is_list_item_text(&text);
         let ratio = if body_size > 0.0 {
             size / body_size
         } else {
             1.0
         };
-        let role: &'static [u8] = if ratio >= 1.8 {
+        let role: &'static [u8] = if list_item {
+            b"LBody"
+        } else if ratio >= 1.8 {
             b"H1"
         } else if ratio >= 1.5 {
             b"H2"
@@ -261,7 +342,11 @@ fn rewrite_text_blocks(
         ));
         rewritten.extend_from_slice(&operations[start..end]);
         rewritten.push(Operation::new("EMC", Vec::new()));
-        plans.push(TextBlockPlan { role, mcid });
+        plans.push(TextBlockPlan {
+            role,
+            mcid,
+            list_item,
+        });
         cursor = end;
     }
     rewritten.extend_from_slice(&operations[cursor..]);
@@ -442,15 +527,60 @@ pub fn apply_auto_tag(document: &mut Document) -> Result<AutoTagReport, String> 
         elem.set("Pg", Object::Reference(page_id));
         elem.set("K", Object::Dictionary(mcr.clone()));
         document.objects.insert(p_id, Object::Dictionary(elem));
-        let mut blocks = text_blocks.map(|(_, plans)| plans).unwrap_or_default();
-        blocks_total += blocks.len();
-        let mut block_elements = Vec::with_capacity(blocks.len());
-        for block in &mut blocks {
-            let block_id = document.new_object_id();
+        let blocks = text_blocks.map(|(_, plans)| plans).unwrap_or_default();
+        let mut created_blocks = 0usize;
+        let mut parent_entries: Vec<Object> = Vec::with_capacity(blocks.len());
+        let mut structure_kids: Vec<Object> = Vec::new();
+        let mut index = 0usize;
+        while index < blocks.len() {
+            let block = &blocks[index];
             let mut block_mcr = Dictionary::new();
             block_mcr.set("Type", Object::Name(b"MCR".to_vec().into()));
             block_mcr.set("Pg", Object::Reference(page_id));
             block_mcr.set("MCID", Object::Integer(i64::from(block.mcid)));
+            if block.list_item {
+                let list_id = document.new_object_id();
+                structure_kids.push(Object::Reference(list_id));
+                let mut items = Vec::new();
+                while index < blocks.len() && blocks[index].list_item {
+                    let item = &blocks[index];
+                    let mut item_mcr = Dictionary::new();
+                    item_mcr.set("Type", Object::Name(b"MCR".to_vec().into()));
+                    item_mcr.set("Pg", Object::Reference(page_id));
+                    item_mcr.set("MCID", Object::Integer(i64::from(item.mcid)));
+                    let item_list_id = list_id;
+                    let li_id = document.new_object_id();
+                    let lbody_id = document.new_object_id();
+                    let mut lbody = Dictionary::new();
+                    lbody.set("Type", Object::Name(b"StructElem".to_vec().into()));
+                    lbody.set("S", Object::Name(b"LBody".to_vec().into()));
+                    lbody.set("P", Object::Reference(li_id));
+                    lbody.set("Pg", Object::Reference(page_id));
+                    lbody.set("K", Object::Dictionary(item_mcr));
+                    document.objects.insert(lbody_id, Object::Dictionary(lbody));
+                    let mut li = Dictionary::new();
+                    li.set("Type", Object::Name(b"StructElem".to_vec().into()));
+                    li.set("S", Object::Name(b"LI".to_vec().into()));
+                    li.set("P", Object::Reference(item_list_id));
+                    li.set("Pg", Object::Reference(page_id));
+                    li.set("K", Object::Array(vec![Object::Reference(lbody_id)]));
+                    document.objects.insert(li_id, Object::Dictionary(li));
+                    items.push(Object::Reference(li_id));
+                    parent_entries.push(Object::Reference(lbody_id));
+                    created_blocks += 2;
+                    index += 1;
+                }
+                created_blocks += 1;
+                let mut list = Dictionary::new();
+                list.set("Type", Object::Name(b"StructElem".to_vec().into()));
+                list.set("S", Object::Name(b"L".to_vec().into()));
+                list.set("P", Object::Reference(p_id));
+                list.set("Pg", Object::Reference(page_id));
+                list.set("K", Object::Array(items));
+                document.objects.insert(list_id, Object::Dictionary(list));
+                continue;
+            }
+            let block_id = document.new_object_id();
             let mut block_elem = Dictionary::new();
             block_elem.set("Type", Object::Name(b"StructElem".to_vec().into()));
             block_elem.set("S", Object::Name(block.role.to_vec().into()));
@@ -460,17 +590,18 @@ pub fn apply_auto_tag(document: &mut Document) -> Result<AutoTagReport, String> 
             document
                 .objects
                 .insert(block_id, Object::Dictionary(block_elem));
-            block_elements.push((block_id, block.role));
+            structure_kids.push(Object::Reference(block_id));
+            parent_entries.push(Object::Reference(block_id));
+            created_blocks += 1;
+            index += 1;
         }
+        blocks_total += created_blocks;
         let annotations = page_annotations(document, &page);
-        if !annotations.is_empty() || !block_elements.is_empty() {
-            let mut kids = if blocks.is_empty() {
+        if !annotations.is_empty() || !structure_kids.is_empty() {
+            let mut kids = if structure_kids.is_empty() {
                 vec![Object::Dictionary(mcr)]
             } else {
-                block_elements
-                    .iter()
-                    .map(|(id, _)| Object::Reference(*id))
-                    .collect()
+                structure_kids.clone()
             };
             for (annot_id, role) in annotations {
                 let key = next_key;
@@ -502,31 +633,18 @@ pub fn apply_auto_tag(document: &mut Document) -> Result<AutoTagReport, String> 
                 .get_dictionary_mut(p_id)
                 .map_err(|_| "new page structure element is not a dictionary".to_string())?
                 .set("K", Object::Array(kids));
-        } else if !block_elements.is_empty() {
+        } else if !structure_kids.is_empty() {
             document
                 .get_dictionary_mut(p_id)
                 .map_err(|_| "new page structure element is not a dictionary".to_string())?
-                .set(
-                    "K",
-                    Object::Array(
-                        block_elements
-                            .iter()
-                            .map(|(id, _)| Object::Reference(*id))
-                            .collect(),
-                    ),
-                );
+                .set("K", Object::Array(structure_kids));
         }
         p_elements.push(Object::Reference(p_id));
         parent_nums.push(Object::Integer(key));
         if blocks.is_empty() {
             parent_nums.push(Object::Array(vec![Object::Reference(p_id)]));
         } else {
-            parent_nums.push(Object::Array(
-                block_elements
-                    .iter()
-                    .map(|(id, _)| Object::Reference(*id))
-                    .collect(),
-            ));
+            parent_nums.push(Object::Array(parent_entries));
         }
         pages_tagged += 1;
     }
@@ -1023,6 +1141,105 @@ mod tests {
                 .issues
                 .iter()
                 .any(|issue| issue.code == "a11y.tagged-content"),
+            "{:?}",
+            report.issues
+        );
+    }
+    #[test]
+    fn auto_tag_groups_list_items_under_list_and_lbody() {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"BT /F1 24 Tf 72 700 Td (Title) Tj ET\nBT /F1 10 Tf 72 660 Td (1. First) Tj ET\nBT /F1 10 Tf 72 640 Td (- Second) Tj ET\n".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => Object::Reference(content_id),
+            "Resources" => dictionary! { "Font" => dictionary! { "F1" => dictionary! { "Type" => "Font", "Subtype" => "Type1", "BaseFont" => "Helvetica" } } },
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        document.trailer.set("Root", catalog_id);
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        let input = PdfFile::from_bytes(bytes);
+        let (output, report) = write_with_auto_tag(&input, false).unwrap();
+        assert_eq!(report.elements_created, 8);
+        let parsed = PdfFile::from_bytes(output).document().unwrap();
+        let tree = torcular_content::structure::document_structure(&parsed).expect("tree");
+        let page_entries = tree.parent_tree.get(&0).expect("page parent entry");
+        let mut roles = Vec::new();
+        for entry in page_entries {
+            let Some(torcular_content::structure::StructureRef::Element(id)) = entry else {
+                panic!("expected element");
+            };
+            roles.push(
+                parsed
+                    .get_dictionary(*id)
+                    .unwrap()
+                    .get(b"S")
+                    .unwrap()
+                    .as_name()
+                    .unwrap()
+                    .to_vec(),
+            );
+        }
+        assert_eq!(
+            roles,
+            vec![b"H1".to_vec(), b"LBody".to_vec(), b"LBody".to_vec()]
+        );
+        let torcular_content::structure::StructureKid::Element(document_elem) = &tree.kids[0]
+        else {
+            panic!("document element");
+        };
+        let torcular_content::structure::StructureKid::Element(page_elem) = &document_elem.kids[0]
+        else {
+            panic!("page element");
+        };
+        let list = page_elem
+            .kids
+            .iter()
+            .find_map(|kid| match kid {
+                torcular_content::structure::StructureKid::Element(element)
+                    if element.structure_type == "L" =>
+                {
+                    Some(element)
+                }
+                _ => None,
+            })
+            .expect("list element");
+        assert_eq!(list.kids.len(), 2);
+        for item in &list.kids {
+            let torcular_content::structure::StructureKid::Element(li) = item else {
+                panic!("list item");
+            };
+            assert_eq!(li.structure_type, "LI");
+            let torcular_content::structure::StructureKid::Element(body) = &li.kids[0] else {
+                panic!("lbody");
+            };
+            assert_eq!(body.structure_type, "LBody");
+        }
+        let report = torcular_content::a11y::accessibility_report(&parsed).expect("a11y");
+        assert!(
+            !report.issues.iter().any(|issue| {
+                matches!(
+                    issue.code.as_str(),
+                    "a11y.list-no-items" | "a11y.list-item-body" | "a11y.tagged-content"
+                )
+            }),
             "{:?}",
             report.issues
         );
