@@ -16,7 +16,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use serde::Serialize;
-use torcular_syntax::lopdf::{Dictionary, Object, ObjectId, Stream};
+use torcular_syntax::lopdf::{dictionary, Dictionary, Object, ObjectId, Stream};
 use torcular_syntax::{Document, PdfFile, SaveOptions};
 
 use crate::WriteError;
@@ -43,6 +43,12 @@ pub struct OptimizeOptions {
     pub image_quality: u8,
     /// Longest-side pixel cap for recompressed images (`None` keeps size).
     pub max_image_dimension: Option<u32>,
+    /// Drop page `/Thumb` thumbnail streams (default true).
+    pub remove_thumbnails: bool,
+    /// Drop image XObject `/Alternate` references (default true).
+    pub remove_alternate_images: bool,
+    /// Merge multi-fragment page `/Contents` arrays into one stream (default true).
+    pub merge_content_streams: bool,
 }
 
 impl Default for OptimizeOptions {
@@ -57,8 +63,21 @@ impl Default for OptimizeOptions {
             compress_images: false,
             image_quality: 75,
             max_image_dimension: None,
+            remove_thumbnails: true,
+            remove_alternate_images: true,
+            merge_content_streams: true,
         }
     }
+}
+
+/// Serialized size of one object in the optimized graph.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectSpace {
+    pub object: u32,
+    pub generation: u16,
+    pub kind: String,
+    pub bytes: usize,
 }
 
 /// What one optimization run did.
@@ -81,6 +100,17 @@ pub struct OptimizeReport {
     pub linearized_output: bool,
     /// Image streams re-encoded as smaller JPEGs when `compress_images` ran.
     pub images_recompressed: usize,
+    /// Page `/Thumb` entries removed by the thumbnail-discard step.
+    pub removed_thumbnails: usize,
+    /// Image XObject `/Alternate` entries removed by the alternate-image step.
+    pub removed_alternate_images: usize,
+    /// Page content stream fragments folded into a single merged stream
+    /// (`sum(fragments - 1)` over merged pages).
+    pub merged_content_fragments: usize,
+    /// Per-object serialized space accounting for the output graph, largest
+    /// first.  The size is the object's serialized token/stream byte count as
+    /// written by the PDF writer (including stream data, excluding xref).
+    pub object_spaces: Vec<ObjectSpace>,
 }
 
 /// Rewrites and compacts `file`, returning the chosen bytes and a report.
@@ -96,6 +126,14 @@ pub fn optimize(
     if document.was_encrypted() || document.is_encrypted() || document.get_encrypted().is_ok() {
         return Err(WriteError::EncryptedInput);
     }
+    let mut removed_thumbnails = 0;
+    if options.remove_thumbnails {
+        removed_thumbnails = remove_thumbnails(&mut document);
+    }
+    let mut removed_alternate_images = 0;
+    if options.remove_alternate_images {
+        removed_alternate_images = remove_alternate_images(&mut document);
+    }
     let mut removed_objects = 0;
     if options.garbage_collect {
         removed_objects = document.prune_objects().len();
@@ -107,6 +145,15 @@ pub fn optimize(
         if deduplicated_objects > 0 {
             recalculate_max_id(&mut document);
         }
+    }
+    let merged_content_fragments = if options.merge_content_streams {
+        merge_page_content_streams(&mut document)
+    } else {
+        0
+    };
+    if merged_content_fragments > 0 && options.garbage_collect {
+        removed_objects += document.prune_objects().len();
+        recalculate_max_id(&mut document);
     }
     let compressed_streams = if options.compress_streams {
         compress_unfiltered_streams(&mut document)
@@ -148,6 +195,14 @@ pub fn optimize(
     } else {
         std::mem::take(&mut candidate)
     };
+    let object_spaces = if kept_original {
+        match file.document() {
+            Ok(original) => object_spaces(&original),
+            Err(error) => return Err(WriteError::Parse(error.to_string())),
+        }
+    } else {
+        object_spaces(&document)
+    };
     let report = OptimizeReport {
         input_bytes,
         output_bytes: output.len(),
@@ -159,8 +214,233 @@ pub fn optimize(
         object_streams: options.object_streams && !kept_original && !linearized_output,
         linearized_output,
         images_recompressed,
+        removed_thumbnails,
+        removed_alternate_images,
+        merged_content_fragments,
+        object_spaces,
     };
     Ok((output, report))
+}
+
+fn count_object_references(object: &Object, counts: &mut HashMap<ObjectId, usize>) {
+    match object {
+        Object::Reference(id) => {
+            *counts.entry(*id).or_default() += 1;
+        }
+        Object::Array(items) => {
+            for item in items {
+                count_object_references(item, counts);
+            }
+        }
+        Object::Dictionary(dict) => {
+            for (_, value) in dict.iter() {
+                count_object_references(value, counts);
+            }
+        }
+        Object::Stream(stream) => {
+            for (_, value) in stream.dict.iter() {
+                count_object_references(value, counts);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn merge_page_content_streams(document: &mut Document) -> usize {
+    let mut ref_counts: HashMap<ObjectId, usize> = HashMap::new();
+    for value in document.objects.values() {
+        count_object_references(value, &mut ref_counts);
+    }
+    for (_, value) in document.trailer.iter() {
+        count_object_references(value, &mut ref_counts);
+    }
+    let pages: Vec<ObjectId> = document.get_pages().into_values().collect();
+    let mut merged_fragments = 0usize;
+    for page_id in pages {
+        let Some(contents) = document
+            .get_dictionary(page_id)
+            .ok()
+            .and_then(|page| page.get(b"Contents").ok().cloned())
+        else {
+            continue;
+        };
+        let (array_owner, parts) = match contents {
+            Object::Array(parts) => (None, parts),
+            Object::Reference(id) => {
+                if ref_counts.get(&id).copied().unwrap_or(0) != 1 {
+                    continue;
+                }
+                match document.get_object(id) {
+                    Ok(Object::Array(parts)) => (Some(id), parts.clone()),
+                    _ => continue,
+                }
+            }
+            _ => continue,
+        };
+        if parts.len() < 2 {
+            continue;
+        }
+        let mut fragment_ids = Vec::with_capacity(parts.len());
+        let mut ok = true;
+        for part in &parts {
+            let Ok(id) = part.as_reference() else {
+                ok = false;
+                break;
+            };
+            if ref_counts.get(&id).copied().unwrap_or(0) != 1 {
+                ok = false;
+                break;
+            }
+            if !matches!(document.get_object(id), Ok(Object::Stream(_))) {
+                ok = false;
+                break;
+            }
+            fragment_ids.push(id);
+        }
+        if !ok {
+            continue;
+        }
+        let mut merged = Vec::new();
+        for &id in &fragment_ids {
+            let Ok(Object::Stream(stream)) = document.get_object(id) else {
+                ok = false;
+                break;
+            };
+            let Ok(bytes) = stream.decompressed_content() else {
+                ok = false;
+                break;
+            };
+            if !merged.is_empty() {
+                merged.push(b'\n');
+            }
+            merged.extend_from_slice(&bytes);
+        }
+        if !ok {
+            continue;
+        }
+        let merged_id = document.add_object(Stream::new(dictionary! {}, merged));
+        if let Ok(page) = document.get_dictionary_mut(page_id) {
+            page.set("Contents", Object::Reference(merged_id));
+        } else {
+            continue;
+        }
+        if let Some(owner) = array_owner {
+            if let Ok(object) = document.get_object_mut(owner) {
+                if let Object::Array(items) = object {
+                    items.clear();
+                }
+            }
+        }
+        merged_fragments += fragment_ids.len() - 1;
+    }
+    merged_fragments
+}
+
+fn remove_thumbnails(document: &mut Document) -> usize {
+    let mut removed = 0;
+    let pages: Vec<ObjectId> = document.get_pages().into_values().collect();
+    for page_id in pages {
+        if let Ok(page) = document.get_dictionary_mut(page_id) {
+            if page.remove(b"Thumb").is_some() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+fn remove_alternate_images(document: &mut Document) -> usize {
+    let mut removed = 0;
+    let ids: Vec<ObjectId> = document.objects.keys().copied().collect();
+    for id in ids {
+        let Ok(object) = document.get_object_mut(id) else {
+            continue;
+        };
+        let Object::Stream(stream) = object else {
+            continue;
+        };
+        let is_image = stream
+            .dict
+            .get(b"Subtype")
+            .ok()
+            .and_then(|value| value.as_name().ok())
+            == Some(b"Image".as_slice());
+        if is_image && stream.dict.remove(b"Alternate").is_some() {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+fn object_kind(object: &Object) -> String {
+    match object {
+        Object::Stream(stream) => {
+            let subtype = stream
+                .dict
+                .get(b"Subtype")
+                .ok()
+                .and_then(|value| value.as_name().ok());
+            let kind = stream
+                .dict
+                .get(b"Type")
+                .ok()
+                .and_then(|value| value.as_name().ok());
+            let label = match (kind, subtype) {
+                (_, Some(b"Image")) => "image",
+                (_, Some(b"Form")) => "form",
+                (Some(b"ObjStm"), _) => "objectStream",
+                (Some(b"XRef"), _) => "xrefStream",
+                (Some(b"Metadata"), _) => "metadata",
+                (Some(b"XObject"), _) => "xobject",
+                (Some(b"Font"), _) | (Some(b"FontDescriptor"), _) => "font",
+                (Some(b"XFA"), _) => "xfa",
+                _ => "stream",
+            };
+            label.to_string()
+        }
+        Object::Dictionary(dict) => {
+            let kind = dict
+                .get(b"Type")
+                .ok()
+                .and_then(|value| value.as_name().ok());
+            let label = match kind {
+                Some(b"Page") => "page",
+                Some(b"Pages") => "pages",
+                Some(b"Catalog") => "catalog",
+                Some(b"Annot") => "annotation",
+                Some(b"Font") | Some(b"FontDescriptor") => "font",
+                Some(b"XObject") => "xobject",
+                Some(b"Outlines") => "outline",
+                _ => "dictionary",
+            };
+            label.to_string()
+        }
+        Object::Array(_) => "array".to_string(),
+        _ => "value".to_string(),
+    }
+}
+
+fn object_spaces(document: &Document) -> Vec<ObjectSpace> {
+    let mut spaces: Vec<ObjectSpace> = Vec::with_capacity(document.objects.len());
+    for (&(object, generation), value) in &document.objects {
+        let mut buf = Vec::new();
+        if torcular_syntax::lopdf::Writer::write_object(&mut buf, value).is_err() {
+            continue;
+        }
+        spaces.push(ObjectSpace {
+            object,
+            generation,
+            kind: object_kind(value),
+            bytes: buf.len(),
+        });
+    }
+    spaces.sort_by(|a, b| {
+        b.bytes
+            .cmp(&a.bytes)
+            .then_with(|| a.object.cmp(&b.object))
+            .then_with(|| a.generation.cmp(&b.generation))
+    });
+    spaces
 }
 
 fn recalculate_max_id(document: &mut Document) {
@@ -440,6 +720,9 @@ mod tests {
             compress_images: false,
             image_quality: 75,
             max_image_dimension: None,
+            remove_thumbnails: true,
+            remove_alternate_images: true,
+            merge_content_streams: false,
         };
         let (output, report) = optimize(&file, &options).expect("optimize");
         assert!(output.len() <= original.len(), "{report:?}");
@@ -464,6 +747,9 @@ mod tests {
             compress_images: false,
             image_quality: 75,
             max_image_dimension: None,
+            remove_thumbnails: true,
+            remove_alternate_images: true,
+            merge_content_streams: false,
         };
         let (output, report) = optimize(&file, &options).expect("optimize");
         assert_eq!(report.removed_objects, 0);
@@ -486,6 +772,9 @@ mod tests {
         assert!(!options.compress_images);
         assert_eq!(options.image_quality, 75);
         assert_eq!(options.max_image_dimension, None);
+        assert!(options.remove_thumbnails);
+        assert!(options.remove_alternate_images);
+        assert!(options.merge_content_streams);
     }
 
     fn image_fixture() -> Vec<u8> {
@@ -604,5 +893,203 @@ mod tests {
         assert_eq!(parsed.get_pages().len(), 1);
         let page_id = *parsed.get_pages().get(&1).unwrap();
         assert!(parsed.get_page_content(page_id).starts_with(b"BT 12 Tf"));
+    }
+    fn thumbnail_and_alternate_fixture() -> Vec<u8> {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let thumb_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 8,
+                "Height" => 8,
+                "ColorSpace" => Object::Name(b"DeviceGray".to_vec().into()),
+                "BitsPerComponent" => 8,
+            },
+            vec![0x55; 64],
+        ));
+        let alternate_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 4,
+                "Height" => 4,
+                "ColorSpace" => Object::Name(b"DeviceGray".to_vec().into()),
+                "BitsPerComponent" => 8,
+            },
+            vec![0xAA; 16],
+        ));
+        let image_id = document.add_object(Stream::new(
+            dictionary! {
+                "Type" => "XObject",
+                "Subtype" => "Image",
+                "Width" => 4,
+                "Height" => 4,
+                "ColorSpace" => Object::Name(b"DeviceGray".to_vec().into()),
+                "BitsPerComponent" => 8,
+                "Alternate" => Object::Reference(alternate_id),
+            },
+            vec![0x11; 16],
+        ));
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"q 8 0 0 8 10 10 cm /Im1 Do Q".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => vec![0.into(), 0.into(), 100.into(), 100.into()],
+            "Resources" => dictionary! {
+                "XObject" => dictionary! {
+                    "Im1" => Object::Reference(image_id),
+                    "ThumbIm" => Object::Reference(thumb_id),
+                },
+            },
+            "Contents" => Object::Reference(content_id),
+            "Thumb" => Object::Reference(thumb_id),
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        document.trailer.set("Root", Object::Reference(catalog_id));
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).expect("save fixture");
+        bytes
+    }
+
+    #[test]
+    fn thumbnails_and_alternate_images_are_dropped_by_default() {
+        let file = PdfFile::from_bytes(thumbnail_and_alternate_fixture());
+        let (output, report) = optimize(&file, &OptimizeOptions::default()).expect("optimize");
+        assert_eq!(report.removed_thumbnails, 1, "{report:?}");
+        assert_eq!(report.removed_alternate_images, 1, "{report:?}");
+        let parsed = PdfFile::from_bytes(output).document().expect("output parses");
+        let page = parsed.get_dictionary(*parsed.get_pages().get(&1).unwrap()).unwrap();
+        assert!(page.get(b"Thumb").is_err(), "thumbnail reference survived");
+        let image = parsed
+            .objects
+            .values()
+            .filter_map(|object| object.as_stream().ok())
+            .find(|stream| {
+                stream
+                    .dict
+                    .get(b"Subtype")
+                    .ok()
+                    .and_then(|value| value.as_name().ok())
+                    == Some(b"Image".as_slice())
+                    && stream
+                        .dict
+                        .get(b"Width")
+                        .ok()
+                        .and_then(|value| value.as_i64().ok())
+                        == Some(4)
+            })
+            .expect("image kept");
+        assert!(image.dict.get(b"Alternate").is_err(), "alternate survived");
+        assert!(!report.object_spaces.is_empty());
+        assert!(report.object_spaces.windows(2).all(|pair| pair[0].bytes >= pair[1].bytes));
+        assert!(report.object_spaces.iter().any(|entry| entry.kind == "image"));
+    }
+
+    #[test]
+    fn thumbnail_and_alternate_discard_can_be_disabled() {
+        let file = PdfFile::from_bytes(thumbnail_and_alternate_fixture());
+        let options = OptimizeOptions {
+            remove_thumbnails: false,
+            remove_alternate_images: false,
+            ..OptimizeOptions::default()
+        };
+        let (output, report) = optimize(&file, &options).expect("optimize");
+        assert_eq!(report.removed_thumbnails, 0, "{report:?}");
+        assert_eq!(report.removed_alternate_images, 0, "{report:?}");
+        let parsed = PdfFile::from_bytes(output).document().expect("output parses");
+        let page = parsed.get_dictionary(*parsed.get_pages().get(&1).unwrap()).unwrap();
+        assert!(page.get(b"Thumb").is_ok());
+        assert!(parsed.objects.values().filter_map(|o| o.as_stream().ok()).any(|s| s.dict.get(b"Alternate").is_ok()));
+    }
+    #[test]
+    fn page_content_fragments_are_merged_into_one_stream() {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let f1 = document.add_object(Stream::new(dictionary! {}, b"BT 12 Tf".to_vec()));
+        let f2 = document.add_object(Stream::new(dictionary! {}, b"72 720 Td (Hello) Tj ET".to_vec()));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => Object::Array(vec![Object::Reference(f1), Object::Reference(f2)]),
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        document.trailer.set("Root", Object::Reference(catalog_id));
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        let file = PdfFile::from_bytes(bytes);
+        let (output, report) = optimize(&file, &OptimizeOptions::default()).expect("optimize");
+        assert_eq!(report.merged_content_fragments, 1, "{report:?}");
+        let parsed = PdfFile::from_bytes(output).document().expect("parses");
+        let page_id = *parsed.get_pages().get(&1).unwrap();
+        let contents = parsed.get_dictionary(page_id).unwrap().get(b"Contents").unwrap().as_reference().expect("merged stream reference");
+        let stream = parsed.get_object(contents).unwrap().as_stream().unwrap();
+        let text = stream.decompressed_content().unwrap();
+        assert!(text.starts_with(b"BT 12 Tf"), "{text:?}");
+        assert!(text.windows(13).any(|window| window == b"(Hello) Tj ET"));
+        assert!(parsed.objects.get(&f1).is_none());
+        assert!(parsed.objects.get(&f2).is_none());
+    }
+
+    #[test]
+    fn content_fragment_merge_can_be_disabled() {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let f1 = document.add_object(Stream::new(dictionary! {}, b"BT 12 Tf".to_vec()));
+        let f2 = document.add_object(Stream::new(dictionary! {}, b"72 720 Td (Hello) Tj ET".to_vec()));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Contents" => Object::Array(vec![Object::Reference(f1), Object::Reference(f2)]),
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+        });
+        document.trailer.set("Root", Object::Reference(catalog_id));
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        let file = PdfFile::from_bytes(bytes);
+        let options = OptimizeOptions {
+            merge_content_streams: false,
+            ..OptimizeOptions::default()
+        };
+        let (_output, report) = optimize(&file, &options).expect("optimize");
+        assert_eq!(report.merged_content_fragments, 0, "{report:?}");
     }
 }

@@ -79,6 +79,9 @@ pub struct RedactionReport {
     /// Decoded raster image pixels cleared because a partially covered image
     /// placement intersects a redaction region.
     pub image_pixels_redacted: usize,
+    /// Optional-content layers/OCGs removed from the document configuration
+    /// because no surviving content, resource or annotation referenced them.
+    pub layers_removed: usize,
     /// Objects removed because the edit made them unreachable.
     pub objects_removed: usize,
     /// `true` when the output kept the original bytes as a prefix.  Redaction
@@ -210,6 +213,7 @@ pub fn apply_redactions(
         }
     }
 
+    report.layers_removed = cleanup_optional_content(&mut document);
     let reachable = reachable_objects(&document).ok_or(RedactionError::MissingCatalog)?;
     let all_ids: Vec<ObjectId> = document.objects.keys().copied().collect();
     for id in all_ids {
@@ -1235,6 +1239,255 @@ fn prune_resource_scope(
     }
 }
 
+/// Removes optional-content layers (OCGs) that are no longer referenced by
+/// any surviving page, resource, annotation or form content.  Only the
+/// catalog `/OCProperties` configuration is pruned; `/OCProperties` itself is
+/// dropped when no layers remain, so the unreachable OCG objects (names,
+/// usage dictionaries, membership trees) fall out of the sweep.
+fn cleanup_optional_content(document: &mut Document) -> usize {
+    let Ok(catalog) = document.catalog() else {
+        return 0;
+    };
+    let Some(ocp_value) = catalog.get(b"OCProperties").ok().cloned() else {
+        return 0;
+    };
+    let catalog_id = document
+        .trailer
+        .get(b"Root")
+        .ok()
+        .and_then(|value| value.as_reference().ok());
+    let (ocp_id, mut ocp) = match &ocp_value {
+        Object::Reference(id) => match document.get_dictionary(*id) {
+            Ok(dict) => (Some(*id), dict.clone()),
+            Err(_) => return 0,
+        },
+        _ => match ocp_value.as_dict() {
+            Ok(dict) => (None, dict.clone()),
+            Err(_) => return 0,
+        },
+    };
+    let Some(ocgs_value) = ocp.get(b"OCGs").ok().cloned() else {
+        return 0;
+    };
+    let (ocgs_array_id, ocgs_entries) = match &ocgs_value {
+        Object::Array(items) => (None, items.clone()),
+        Object::Reference(id) => match document.get_object(*id) {
+            Ok(Object::Array(items)) => (Some(*id), items.clone()),
+            _ => return 0,
+        },
+        _ => return 0,
+    };
+    let candidates: BTreeSet<ObjectId> = ocgs_entries
+        .iter()
+        .filter_map(|item| item.as_reference().ok())
+        .collect();
+    if candidates.is_empty() {
+        return 0;
+    }
+
+    // Walk the graph outside the `/OCProperties` subtree and mark any OCG
+    // referenced by a page, resource, XObject, annotation or form.
+    let mut used: BTreeSet<ObjectId> = BTreeSet::new();
+    let mut pending: Vec<Object> = Vec::new();
+    if let Ok(root) = document.trailer.get(b"Root") {
+        pending.push(root.clone());
+    }
+    for key in [b"Info".as_slice(), b"Encrypt".as_slice()] {
+        if let Ok(value) = document.trailer.get(key) {
+            pending.push(value.clone());
+        }
+    }
+    let mut visited: BTreeSet<ObjectId> = BTreeSet::new();
+    while let Some(object) = pending.pop() {
+        match object {
+            Object::Reference(id) => {
+                if Some(id) == ocp_id {
+                    continue;
+                }
+                if candidates.contains(&id) {
+                    used.insert(id);
+                }
+                if !visited.insert(id) {
+                    continue;
+                }
+                let Ok(target) = document.get_object(id) else {
+                    continue;
+                };
+                if Some(id) == catalog_id {
+                    if let Ok(dict) = target.as_dict() {
+                        for (key, value) in dict.iter() {
+                            if key.as_slice() == b"OCProperties" {
+                                continue;
+                            }
+                            pending.push(value.clone());
+                        }
+                    }
+                } else if let Object::Stream(stream) = target {
+                    for (_, value) in stream.dict.iter() {
+                        pending.push(value.clone());
+                    }
+                } else {
+                    pending.push(target.clone());
+                }
+            }
+            Object::Array(items) => {
+                for item in items {
+                    pending.push(item);
+                }
+            }
+            Object::Dictionary(dict) => {
+                for (_, value) in dict.iter() {
+                    pending.push(value.clone());
+                }
+            }
+            Object::Stream(stream) => {
+                for (_, value) in stream.dict.iter() {
+                    pending.push(value.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    // A used parent OCG keeps its member OCGs.
+    loop {
+        let mut changed = false;
+        let ids: Vec<ObjectId> = used.iter().copied().collect();
+        for id in ids {
+            let Ok(Object::Dictionary(dict)) = document.get_object(id) else {
+                continue;
+            };
+            let Some(members) = dict.get(b"Members").ok().and_then(|value| value.as_array().ok())
+            else {
+                continue;
+            };
+            for item in members {
+                if let Ok(member) = item.as_reference() {
+                    if candidates.contains(&member) && used.insert(member) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let unused: BTreeSet<ObjectId> = candidates.difference(&used).copied().collect();
+    if unused.is_empty() {
+        return 0;
+    }
+
+    let mut remaining = 0usize;
+    let keep_ocg = |item: &Object| match item.as_reference() {
+        Ok(id) => !unused.contains(&id),
+        Err(_) => true,
+    };
+    if let Some(array_id) = ocgs_array_id {
+        if let Ok(Object::Array(items)) = document.get_object_mut(array_id) {
+            items.retain(keep_ocg);
+            remaining = items.len();
+        }
+    } else if let Ok(Object::Array(items)) = ocp.get_mut(b"OCGs") {
+        items.retain(keep_ocg);
+        remaining = items.len();
+    }
+    if remaining == 0 {
+        if let Ok(catalog) = document.catalog_mut() {
+            catalog.remove(b"OCProperties");
+        }
+        return unused.len();
+    }
+    for key in [b"D".as_slice(), b"Configs".as_slice()] {
+        if let Ok(value) = ocp.get_mut(key) {
+            prune_ocg_config_value(document, value, &unused);
+        }
+    }
+    match ocp_id {
+        Some(id) => document.set_object(id, Object::Dictionary(ocp)),
+        None => {
+            if let Ok(catalog) = document.catalog_mut() {
+                catalog.set("OCProperties", Object::Dictionary(ocp));
+            }
+        }
+    }
+    unused.len()
+}
+
+fn prune_ocg_config_value(
+    document: &mut Document,
+    value: &mut Object,
+    unused: &BTreeSet<ObjectId>,
+) {
+    match value {
+        Object::Dictionary(dict) => prune_ocg_config_dict(dict, unused),
+        Object::Reference(id) => {
+            if let Ok(dict) = document.get_dictionary_mut(*id) {
+                prune_ocg_config_dict(dict, unused);
+            }
+        }
+        Object::Array(items) => {
+            for item in items.iter_mut() {
+                prune_ocg_config_value(document, item, unused);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn prune_ocg_config_dict(config: &mut Dictionary, unused: &BTreeSet<ObjectId>) {
+    for key in [
+        b"Order".as_slice(),
+        b"ON".as_slice(),
+        b"OFF".as_slice(),
+        b"Locked".as_slice(),
+        b"RBGroups".as_slice(),
+    ] {
+        if let Ok(value) = config.get_mut(key) {
+            prune_ocg_array_tree(value, unused);
+        }
+    }
+    if let Ok(Object::Array(entries)) = config.get_mut(b"AS") {
+        for entry in entries.iter_mut() {
+            if let Object::Dictionary(dict) = entry {
+                if let Ok(value) = dict.get_mut(b"OCGs") {
+                    prune_ocg_array_tree(value, unused);
+                }
+            }
+        }
+        entries.retain(|entry| match entry {
+            Object::Dictionary(dict) => dict
+                .get(b"OCGs")
+                .ok()
+                .and_then(|value| value.as_array().ok())
+                .is_none_or(|items| !items.is_empty()),
+            _ => true,
+        });
+    }
+}
+
+fn prune_ocg_array_tree(value: &mut Object, unused: &BTreeSet<ObjectId>) {
+    let Object::Array(items) = value else {
+        return;
+    };
+    items.retain(|item| match item {
+        Object::Reference(id) => !unused.contains(id),
+        _ => true,
+    });
+    for item in items.iter_mut() {
+        if matches!(item, Object::Array(_)) {
+            prune_ocg_array_tree(item, unused);
+        } else if let Object::Dictionary(dict) = item {
+            if let Ok(value) = dict.get_mut(b"OCGs") {
+                prune_ocg_array_tree(value, unused);
+            }
+        }
+    }
+    items.retain(|item| match item {
+        Object::Array(inner) => !inner.is_empty(),
+        _ => true,
+    });
+}
+
 // ---------------------------------------------------------------------------
 // Reachability sweep.
 // ---------------------------------------------------------------------------
@@ -1713,5 +1966,152 @@ q 100 0 0 100 100 170 cm /Im1 Do Q"
         assert!(report.operations_removed >= 1);
         assert!(!page_text(&output).contains("SECRET"));
         assert!(report.annotations_removed >= 1);
+    }
+    fn ocg_fixture(reference_unused_in_resources: bool, include_used: bool) -> Vec<u8> {
+        let mut document = Document::new();
+        let pages_id = document.new_object_id();
+        let ocg_used = document.add_object(dictionary! {
+            "Type" => "OCG",
+            "Name" => "Visible layer",
+        });
+        let ocg_unused = document.add_object(dictionary! {
+            "Type" => "OCG",
+            "Name" => "Removed layer",
+        });
+        let mut properties = dictionary! {};
+        let mut ocgs = Vec::new();
+        if include_used {
+            properties.set("MC0", Object::Reference(ocg_used));
+            ocgs.push(Object::Reference(ocg_used));
+        }
+        if reference_unused_in_resources {
+            properties.set("MC1", Object::Reference(ocg_unused));
+        }
+        ocgs.push(Object::Reference(ocg_unused));
+        let resources_id = document.add_object(dictionary! {
+            "Properties" => Object::Dictionary(properties),
+        });
+        let content_id = document.add_object(Stream::new(
+            dictionary! {},
+            b"/OC /MC0 BDC BT /F1 12 Tf 10 10 Td (PUBLIC) Tj ET EMC".to_vec(),
+        ));
+        let page_id = document.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => Object::Reference(pages_id),
+            "MediaBox" => vec![0.into(), 0.into(), 612.into(), 792.into()],
+            "Resources" => Object::Reference(resources_id),
+            "Contents" => Object::Reference(content_id),
+        });
+        document.objects.insert(
+            pages_id,
+            Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![Object::Reference(page_id)],
+                "Count" => 1,
+            }),
+        );
+        let mut order = Vec::new();
+        let mut on = Vec::new();
+        if include_used {
+            order.push(Object::Reference(ocg_used));
+            on.push(Object::Reference(ocg_used));
+        }
+        order.push(Object::Reference(ocg_unused));
+        on.push(Object::Reference(ocg_unused));
+        let catalog_id = document.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => Object::Reference(pages_id),
+            "OCProperties" => dictionary! {
+                "OCGs" => Object::Array(ocgs),
+                "D" => dictionary! {
+                    "Order" => Object::Array(order),
+                    "ON" => Object::Array(on.clone()),
+                    "OFF" => Object::Array(vec![Object::Reference(ocg_unused)]),
+                },
+            },
+        });
+        document.trailer.set("Root", Object::Reference(catalog_id));
+        let mut bytes = Vec::new();
+        document.save_to(&mut bytes).unwrap();
+        let mut maybe = bytes;
+        maybe.push(b'\n');
+        maybe
+    }
+
+    fn empty_redaction_plan() -> RedactionPlan {
+        RedactionPlan {
+            regions: vec![RedactionRegion {
+                page: 1,
+                rect: [0.0, 0.0, 5.0, 5.0],
+            }],
+            remove_annotations: false,
+            fill: [1.0, 1.0, 1.0],
+            from_annotations: false,
+        }
+    }
+
+    #[test]
+    fn redaction_removes_unused_optional_content_layers() {
+        let bytes = ocg_fixture(false, true);
+        let (output, report) = apply_redactions(&bytes, &empty_redaction_plan()).expect("redact");
+        assert_eq!(report.layers_removed, 1, "{report:?}");
+        let parsed = Document::load_mem(&output).expect("output parses");
+        let catalog = parsed.catalog().expect("catalog");
+        let ocp = catalog
+            .get(b"OCProperties")
+            .ok()
+            .and_then(|value| value.as_dict().ok())
+            .expect("OCProperties kept while one layer remains");
+        let ocgs = ocp
+            .get(b"OCGs")
+            .ok()
+            .and_then(|value| value.as_array().ok())
+            .expect("OCGs");
+        assert_eq!(ocgs.len(), 1, "unused layer left in OCGs: {ocgs:?}");
+        let names: Vec<String> = parsed
+            .objects
+            .values()
+            .filter_map(|object| object.as_dict().ok())
+            .filter_map(|dict| dict.get(b"Name").ok())
+            .filter_map(|name| name.as_name().ok())
+            .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
+            .collect();
+        assert!(names.iter().any(|name| name == "Visible layer"));
+        assert!(!names.iter().any(|name| name == "Removed layer"));
+        let default = ocp.get(b"D").ok().and_then(|value| value.as_dict().ok()).expect("D");
+        for key in [b"Order".as_slice(), b"ON".as_slice(), b"OFF".as_slice()] {
+            let array = default.get(key).ok().and_then(|value| value.as_array().ok()).expect("array");
+            assert!(
+                array.iter().all(|item| item.as_reference().is_ok_and(|id| parsed.get_object(id).is_ok())),
+                "{key:?} references a pruned object: {array:?}"
+            );
+        }
+        let off = default.get(b"OFF").ok().and_then(|value| value.as_array().ok()).unwrap();
+        assert!(off.is_empty(), "OFF still lists the removed layer: {off:?}");
+    }
+
+    #[test]
+    fn redaction_drops_ocg_configuration_when_no_layers_survive() {
+        let bytes = ocg_fixture(false, false);
+        let (output, report) = apply_redactions(&bytes, &empty_redaction_plan()).expect("redact");
+        assert_eq!(report.layers_removed, 1, "{report:?}");
+        let parsed = Document::load_mem(&output).expect("output parses");
+        let catalog = parsed.catalog().expect("catalog");
+        assert!(
+            catalog.get(b"OCProperties").is_err(),
+            "empty OCProperties survived: {:?}",
+            catalog.get(b"OCProperties")
+        );
+        assert!(report.objects_removed >= 1, "{report:?}");
+    }
+
+    #[test]
+    fn referenced_ocg_in_resources_is_kept() {
+        let bytes = ocg_fixture(true, true);
+        let (output, report) = apply_redactions(&bytes, &empty_redaction_plan()).expect("redact");
+        assert_eq!(report.layers_removed, 0, "{report:?}");
+        let parsed = Document::load_mem(&output).expect("output parses");
+        let ocp = parsed.catalog().unwrap().get(b"OCProperties").ok().and_then(|v| v.as_dict().ok()).unwrap();
+        assert_eq!(ocp.get(b"OCGs").ok().and_then(|v| v.as_array().ok()).unwrap().len(), 2);
     }
 }
