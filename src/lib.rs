@@ -183,6 +183,8 @@ pub struct OverlayText {
     /// joined scripts fall back to `Tj`.  Off (the default) is byte-identical
     /// to the unshaped writer.
     pub shaped: bool,
+    /// Compress closing CJK punctuation by 0.5 em through TJ adjustments.
+    pub punctuation_compression: bool,
     /// Marked-content id of the source line this text replaces.  When set,
     /// the writer wraps the painted text in `/P <</MCID m>> BDC … EMC` so a
     /// structure-order text extractor still finds it through the page's
@@ -1920,6 +1922,29 @@ fn to_unicode_cmap(glyphs: &std::collections::BTreeMap<u16, String>) -> Vec<u8> 
 /// `ligature` is the shaped run the body decided it could subset (see
 /// [`shaping::shape_ligature_run`]): its glyph ids are painted instead of the
 /// characters' own, and `None` keeps the previous bytes exactly.
+pub fn is_compressed_punctuation(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | '。'
+            | '、'
+            | '；'
+            | '：'
+            | '！'
+            | '？'
+            | '）'
+            | '》'
+            | '】'
+            | '」'
+            | '』'
+            | '〕'
+            | '〉'
+            | '”'
+            | '’'
+            | '…'
+            | '‥'
+    )
+}
+
 fn overlay_content_cjk(
     item: &OverlayText,
     font: &FontRef<'_>,
@@ -1928,15 +1953,29 @@ fn overlay_content_cjk(
     ligature: Option<&crate::shaping::ShapedRun>,
 ) -> Result<Vec<u8>, WriteError> {
     let mut bytes = Vec::new();
+    let mut gids = Vec::with_capacity(item.text.chars().count());
+    let mut diffs = Vec::with_capacity(item.text.chars().count());
+    let metrics = font.glyph_metrics(Size::new(1000.0), LocationRef::default());
     for ch in item.text.chars() {
         let old_gid = font.charmap().map(ch).unwrap_or(skrifa::GlyphId::NOTDEF);
         let gid = remapper.get(old_gid.to_u32() as u16).unwrap_or(0);
         bytes.extend_from_slice(&gid.to_be_bytes());
+        gids.push(gid);
+        let diff = if item.punctuation_compression && is_compressed_punctuation(ch) {
+            f64::from(metrics.advance_width(old_gid).unwrap_or(1000.0).round()).min(500.0)
+        } else {
+            0.0
+        };
+        diffs.push(diff);
     }
+    let compressed = diffs.iter().any(|diff| diff.round() != 0.0);
     let show = match (item.shaped, ligature) {
-        (true, Some(run)) => shaped_ligature_show_operations(run, font, remapper, item),
-        (true, None) => shaped_show(font_data, item, font, remapper).map(|op| vec![op]),
-        (false, _) => None,
+        (true, Some(run)) if !compressed => {
+            shaped_ligature_show_operations(run, font, remapper, item)
+        }
+        (true, None) if !compressed => shaped_show(font_data, item, font, remapper).map(|op| vec![op]),
+        _ if compressed => Some(vec![show_gids_adjusted(gids, diffs)]),
+        _ => None,
     }
     .unwrap_or_else(|| {
         vec![Operation::new(
@@ -3048,6 +3087,7 @@ mod tests {
                 text: "Hallo".to_string(),
                 cover: None,
                 shaped: false,
+                punctuation_compression: false,
                 mcid: None,
             }],
             None,
@@ -3641,6 +3681,7 @@ mod tests {
                 text: "Hello".to_string(),
                 cover: None,
                 shaped: false,
+                punctuation_compression: false,
                 mcid: None,
             }],
         )
@@ -3666,6 +3707,7 @@ mod tests {
                 text: "café €".to_string(),
                 cover: None,
                 shaped: false,
+                punctuation_compression: false,
                 mcid: None,
             }],
         )
@@ -3687,6 +3729,7 @@ mod tests {
                 text: "日本語".to_string(),
                 cover: None,
                 shaped: false,
+                punctuation_compression: false,
                 mcid: None,
             }],
         )
@@ -3726,6 +3769,40 @@ mod tests {
         Some((glyphs, adjustment))
     }
 
+    #[test]
+    fn punctuation_compression_emits_a_half_em_tj_adjustment() {
+        let font = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../torcular-content/data/fonts/ARPLUMingCN.ttf"
+        ))
+        .expect("CJK test font");
+        let render = |compress: bool| {
+            let input = PdfFile::from_bytes(sample_pdf());
+            let output = PdfWriter::append_text_overlay_with_options(
+                &input,
+                &[OverlayText {
+                    page: 1,
+                    x: 100.0,
+                    y: 200.0,
+                    size: 12.0,
+                    text: "一，二".to_string(),
+                    cover: None,
+                    shaped: false,
+                    punctuation_compression: compress,
+                    mcid: None,
+                }],
+                Some(&font),
+                WriteMode::Full,
+            )
+            .unwrap();
+            let document = Document::load_mem(&output).unwrap();
+            let page_id = *document.get_pages().get(&1).unwrap();
+            document.get_page_content(page_id)
+        };
+        assert!(overlay_tj_sum(&render(false)).is_none());
+        assert_eq!(overlay_tj_sum(&render(true)), Some((3, 500.0)));
+    }
+
     /// The `/W` advances the writer emits: `hmtx` rounded to thousandths.
     fn rounded_hmtx_sum(font_data: &[u8], text: &str) -> f64 {
         let font = FontRef::new(font_data).unwrap();
@@ -3754,6 +3831,7 @@ mod tests {
                 text: text.to_string(),
                 cover: None,
                 shaped,
+                punctuation_compression: false,
                 mcid: None,
             }],
             Some(font_data),
@@ -4127,6 +4205,7 @@ mod tests {
             text: "hello".to_string(),
             cover: None,
             shaped: false,
+            punctuation_compression: false,
             mcid: None,
         })
         .unwrap();
@@ -4143,6 +4222,7 @@ mod tests {
                 text: "hello".to_string(),
                 cover: None,
                 shaped: false,
+                punctuation_compression: false,
                 mcid: None,
             }
         })
@@ -4197,6 +4277,7 @@ mod tests {
                 text: "translated".to_string(),
                 cover: None,
                 shaped: false,
+                punctuation_compression: false,
                 mcid: Some(0),
             }],
             None,

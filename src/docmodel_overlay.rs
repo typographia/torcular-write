@@ -60,6 +60,7 @@ pub fn overlays_from_transdoc(trans: &TransDoc, placements: &[UnitPlacement]) ->
             text: render_text(target),
             cover: None,
             shaped: false,
+            punctuation_compression: false,
             mcid,
         });
     }
