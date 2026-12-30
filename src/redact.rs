@@ -21,6 +21,7 @@ use torcular_syntax::{Document, Object, PdfFile};
 
 use crate::content_edit::append_content_stream;
 use crate::edit::{EditError, EditTransaction, SaveMode};
+use crate::protect::CryptoOptions;
 use crate::translate::strip_text_spans_in_place;
 use crate::WriteError;
 
@@ -82,6 +83,11 @@ pub struct RedactionReport {
     /// Optional-content layers/OCGs removed from the document configuration
     /// because no surviving content, resource or annotation referenced them.
     pub layers_removed: usize,
+    /// The input carried encryption and was decrypted with the supplied
+    /// password.
+    pub input_encrypted: bool,
+    /// The output was encrypted by the requested Standard AES-256 settings.
+    pub output_encrypted: bool,
     /// Objects removed because the edit made them unreachable.
     pub objects_removed: usize,
     /// `true` when the output kept the original bytes as a prefix.  Redaction
@@ -141,14 +147,38 @@ pub fn apply_redactions(
     document_bytes: &[u8],
     plan: &RedactionPlan,
 ) -> Result<(Vec<u8>, RedactionReport), RedactionError> {
+    apply_redactions_with(document_bytes, plan, &CryptoOptions::default())
+}
+
+/// Applies a redaction plan, decrypting protected input with
+/// [`CryptoOptions::input_password`] and optionally re-encrypting the rewritten
+/// document with [`CryptoOptions::protect`] in one pass.
+pub fn apply_redactions_with(
+    document_bytes: &[u8],
+    plan: &RedactionPlan,
+    crypto: &CryptoOptions,
+) -> Result<(Vec<u8>, RedactionReport), RedactionError> {
     let file = PdfFile::from_bytes(document_bytes.to_vec());
     if file.version.is_none() {
         return Err(RedactionError::NotPdf);
     }
-    if file.was_encrypted().unwrap_or(false) {
+    let input_encrypted = file.was_encrypted().unwrap_or(false);
+    if input_encrypted && crypto.input_password.is_none() {
         return Err(RedactionError::EncryptedInput);
     }
-    let mut document = file.document().map_err(|_| RedactionError::Parse)?;
+    let mut document = if input_encrypted {
+        file.document_with_password(crypto.input_password.as_deref())
+    } else {
+        file.document()
+    }
+    .map_err(|_| RedactionError::Parse)?;
+    if document.is_encrypted() || document.get_encrypted().is_ok() {
+        return if input_encrypted {
+            Err(RedactionError::Parse)
+        } else {
+            Err(RedactionError::EncryptedInput)
+        };
+    }
     let base = document.clone();
     let pages = document.get_pages();
 
@@ -170,6 +200,7 @@ pub fn apply_redactions(
 
     let mut report = RedactionReport {
         pages_touched: by_page.len(),
+        input_encrypted,
         ..RedactionReport::default()
     };
     let search = FontSearch::default();
@@ -231,8 +262,16 @@ pub fn apply_redactions(
         }
     }
 
-    let transaction = EditTransaction::from_file_with_base(&mut document, &file, Some(base));
-    let bytes = transaction.save(SaveMode::Full)?;
+    let bytes = if let Some(protect_options) = &crypto.protect {
+        let (bytes, _) =
+            crate::protect::protect_document(document, document_bytes.len(), protect_options)
+                .map_err(|error| RedactionError::Write(WriteError::Edit(error.to_string())))?;
+        report.output_encrypted = true;
+        bytes
+    } else {
+        let transaction = EditTransaction::from_file_with_base(&mut document, &file, Some(base));
+        transaction.save(SaveMode::Full)?
+    };
     report.saved_incrementally = false;
     Ok((bytes, report))
 }
@@ -2113,5 +2152,39 @@ q 100 0 0 100 100 170 cm /Im1 Do Q"
         let parsed = Document::load_mem(&output).expect("output parses");
         let ocp = parsed.catalog().unwrap().get(b"OCProperties").ok().and_then(|v| v.as_dict().ok()).unwrap();
         assert_eq!(ocp.get(b"OCGs").ok().and_then(|v| v.as_array().ok()).unwrap().len(), 2);
+    }
+    #[test]
+    fn redaction_decrypts_and_reencrypts_in_one_call() {
+        use crate::protect::{protect, ProtectOptions};
+        let protected = protect(
+            &PdfFile::from_bytes(sample_pdf()),
+            &ProtectOptions {
+                user_password: "old".to_string(),
+                ..ProtectOptions::default()
+            },
+        )
+        .expect("protect fixture")
+        .0;
+        let crypto = CryptoOptions {
+            input_password: Some("old".to_string()),
+            protect: Some(ProtectOptions {
+                user_password: "new".to_string(),
+                ..ProtectOptions::default()
+            }),
+        };
+        let (output, report) =
+            apply_redactions_with(&protected, &plan(), &crypto).expect("redact");
+        assert!(report.input_encrypted);
+        assert!(report.output_encrypted);
+        assert!(report.operations_removed > 0);
+        let out_file = PdfFile::from_bytes(output);
+        assert!(out_file.document_with_password(Some("old")).is_err());
+        let opened = out_file
+            .document_with_password(Some("new"))
+            .expect("new password");
+        let content = opened.get_page_content(*opened.get_pages().get(&1).unwrap());
+        assert!(!String::from_utf8_lossy(&content).contains("SECRET"));
+        let error = apply_redactions(&protected, &plan()).unwrap_err();
+        assert!(matches!(error, RedactionError::EncryptedInput), "{error:?}");
     }
 }

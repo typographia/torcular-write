@@ -19,6 +19,7 @@ use serde::Serialize;
 use torcular_syntax::lopdf::{dictionary, Dictionary, Object, ObjectId, Stream};
 use torcular_syntax::{Document, PdfFile, SaveOptions};
 
+use crate::protect::ProtectOptions;
 use crate::WriteError;
 
 /// Options for one [`optimize`] run.
@@ -49,6 +50,13 @@ pub struct OptimizeOptions {
     pub remove_alternate_images: bool,
     /// Merge multi-fragment page `/Contents` arrays into one stream (default true).
     pub merge_content_streams: bool,
+    /// Password or owner password for decrypting an encrypted input before
+    /// optimizing.  Without it encrypted inputs are rejected.
+    pub input_password: Option<String>,
+    /// Re-encrypt the optimized output with these Standard AES-256 settings.
+    /// When set, the output is always written (no keep-original fallback) and
+    /// `linearize`/`object_streams` are not applied.
+    pub protect: Option<ProtectOptions>,
 }
 
 impl Default for OptimizeOptions {
@@ -66,6 +74,8 @@ impl Default for OptimizeOptions {
             remove_thumbnails: true,
             remove_alternate_images: true,
             merge_content_streams: true,
+            input_password: None,
+            protect: None,
         }
     }
 }
@@ -107,6 +117,10 @@ pub struct OptimizeReport {
     /// Page content stream fragments folded into a single merged stream
     /// (`sum(fragments - 1)` over merged pages).
     pub merged_content_fragments: usize,
+    /// The input carried encryption and was decrypted with `input_password`.
+    pub input_encrypted: bool,
+    /// The output was encrypted by `protect` (Standard AES-256).
+    pub output_encrypted: bool,
     /// Per-object serialized space accounting for the output graph, largest
     /// first.  The size is the object's serialized token/stream byte count as
     /// written by the PDF writer (including stream data, excluding xref).
@@ -120,11 +134,28 @@ pub fn optimize(
 ) -> Result<(Vec<u8>, OptimizeReport), WriteError> {
     let input_bytes = file.bytes.len();
     let linearized_input = torcular_syntax::linearization(&file.bytes).is_some();
-    let mut document = file
-        .document()
+    let input_encrypted = file
+        .was_encrypted()
         .map_err(|error| WriteError::Parse(error.to_string()))?;
-    if document.was_encrypted() || document.is_encrypted() || document.get_encrypted().is_ok() {
+    if input_encrypted && options.input_password.is_none() {
         return Err(WriteError::EncryptedInput);
+    }
+    let mut document = match &options.input_password {
+        Some(password) if input_encrypted => file
+            .document_with_password(Some(password))
+            .map_err(|error| WriteError::Parse(error.to_string()))?,
+        _ => file
+            .document()
+            .map_err(|error| WriteError::Parse(error.to_string()))?,
+    };
+    if document.is_encrypted() || document.get_encrypted().is_ok() {
+        return if input_encrypted {
+            Err(WriteError::Parse(
+                "encrypted input could not be unlocked with the supplied password".to_string(),
+            ))
+        } else {
+            Err(WriteError::EncryptedInput)
+        };
     }
     let mut removed_thumbnails = 0;
     if options.remove_thumbnails {
@@ -171,7 +202,34 @@ pub fn optimize(
     };
 
     let mut linearized_output = false;
-    let mut candidate = if options.linearize {
+    let mut kept_original = false;
+    let mut output_encrypted = false;
+    let output = if let Some(protect_options) = &options.protect {
+        let candidate_object_spaces = object_spaces(&document);
+        let (bytes, _protect_report) =
+            crate::protect::protect_document(document, input_bytes, protect_options)
+                .map_err(|error| WriteError::Edit(format!("protect failed: {error}")))?;
+        output_encrypted = true;
+        let report = OptimizeReport {
+            input_bytes,
+            output_bytes: bytes.len(),
+            kept_original: false,
+            removed_objects,
+            deduplicated_objects,
+            compressed_streams,
+            linearized_input,
+            object_streams: false,
+            linearized_output: false,
+            images_recompressed,
+            removed_thumbnails,
+            removed_alternate_images,
+            merged_content_fragments,
+            input_encrypted,
+            output_encrypted,
+            object_spaces: candidate_object_spaces,
+        };
+        return Ok((bytes, report));
+    } else if options.linearize {
         linearized_output = true;
         crate::linearize::linearize_document(&mut document, &file.bytes)?
     } else {
@@ -187,13 +245,12 @@ pub fn optimize(
         candidate
     };
 
-    let mut kept_original = false;
-    let output = if options.keep_original_if_larger && candidate.len() > input_bytes {
+    let output = if options.keep_original_if_larger && output.len() > input_bytes {
         kept_original = true;
         linearized_output = false;
         file.bytes.clone()
     } else {
-        std::mem::take(&mut candidate)
+        output
     };
     let object_spaces = if kept_original {
         match file.document() {
@@ -217,6 +274,8 @@ pub fn optimize(
         removed_thumbnails,
         removed_alternate_images,
         merged_content_fragments,
+        input_encrypted,
+        output_encrypted,
         object_spaces,
     };
     Ok((output, report))
@@ -723,6 +782,8 @@ mod tests {
             remove_thumbnails: true,
             remove_alternate_images: true,
             merge_content_streams: false,
+            input_password: None,
+            protect: None,
         };
         let (output, report) = optimize(&file, &options).expect("optimize");
         assert!(output.len() <= original.len(), "{report:?}");
@@ -750,6 +811,8 @@ mod tests {
             remove_thumbnails: true,
             remove_alternate_images: true,
             merge_content_streams: false,
+            input_password: None,
+            protect: None,
         };
         let (output, report) = optimize(&file, &options).expect("optimize");
         assert_eq!(report.removed_objects, 0);
@@ -775,6 +838,8 @@ mod tests {
         assert!(options.remove_thumbnails);
         assert!(options.remove_alternate_images);
         assert!(options.merge_content_streams);
+        assert!(options.input_password.is_none());
+        assert!(options.protect.is_none());
     }
 
     fn image_fixture() -> Vec<u8> {
@@ -1091,5 +1156,85 @@ mod tests {
         };
         let (_output, report) = optimize(&file, &options).expect("optimize");
         assert_eq!(report.merged_content_fragments, 0, "{report:?}");
+    }
+    #[test]
+    fn optimize_reencrypts_protected_input_with_new_password() {
+        let original = image_fixture();
+        let file = PdfFile::from_bytes(original);
+        let (protected, _) = crate::protect::protect(
+            &file,
+            &ProtectOptions {
+                user_password: "old-secret".to_string(),
+                ..ProtectOptions::default()
+            },
+        )
+        .expect("protect fixture");
+        let protected_file = PdfFile::from_bytes(protected);
+        assert!(protected_file
+            .document()
+            .expect("structure")
+            .get_encrypted()
+            .is_ok());
+        let options = OptimizeOptions {
+            input_password: Some("old-secret".to_string()),
+            protect: Some(ProtectOptions {
+                user_password: "new-secret".to_string(),
+                ..ProtectOptions::default()
+            }),
+            ..OptimizeOptions::default()
+        };
+        let (output, report) = optimize(&protected_file, &options).expect("reoptimize");
+        assert!(report.input_encrypted, "{report:?}");
+        assert!(report.output_encrypted, "{report:?}");
+        assert!(!report.kept_original, "{report:?}");
+        assert!(output.len() < protected_file.bytes.len(), "{report:?}");
+        let out_file = PdfFile::from_bytes(output);
+        let locked = out_file.document().expect("outer parser");
+        assert!(locked.get_encrypted().is_ok(), "output is not encrypted");
+        assert!(out_file.document_with_password(Some("old-secret")).is_err());
+        let opened = out_file
+            .document_with_password(Some("new-secret"))
+            .expect("new password");
+        assert_eq!(opened.get_pages().len(), 1);
+        assert!(opened
+            .get_page_content(*opened.get_pages().get(&1).unwrap())
+            .windows(4)
+            .any(|window| window == b"Im1 "));
+    }
+
+    #[test]
+    fn encrypted_input_without_password_is_still_rejected() {
+        let original = image_fixture();
+        let file = PdfFile::from_bytes(original);
+        let (protected, _) = crate::protect::protect(
+            &file,
+            &ProtectOptions {
+                user_password: "secret".to_string(),
+                ..ProtectOptions::default()
+            },
+        )
+        .expect("protect fixture");
+        let protected_file = PdfFile::from_bytes(protected);
+        let error = optimize(&protected_file, &OptimizeOptions::default())
+            .expect_err("encrypted input must be rejected");
+        assert!(matches!(error, WriteError::EncryptedInput), "{error:?}");
+    }
+
+    #[test]
+    fn plaintext_input_can_be_protected_by_optimize() {
+        let file = PdfFile::from_bytes(image_fixture());
+        let options = OptimizeOptions {
+            protect: Some(ProtectOptions {
+                user_password: "guard".to_string(),
+                ..ProtectOptions::default()
+            }),
+            ..OptimizeOptions::default()
+        };
+        let (output, report) = optimize(&file, &options).expect("protect");
+        assert!(report.output_encrypted, "{report:?}");
+        assert!(!report.input_encrypted, "{report:?}");
+        let out_file = PdfFile::from_bytes(output);
+        assert!(out_file.document().unwrap().get_encrypted().is_ok());
+        assert!(out_file.document_with_password(Some("guard")).is_ok());
     }
 }

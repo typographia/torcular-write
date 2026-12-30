@@ -127,6 +127,18 @@ impl Default for ProtectOptions {
     }
 }
 
+/// Decrypt/re-encrypt settings shared by rewriting operations that can run
+/// on protected input in one call.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CryptoOptions {
+    /// Password or owner password for decrypting an encrypted input.  Without
+    /// it encrypted inputs are rejected.
+    pub input_password: Option<String>,
+    /// Re-encrypt the output with Standard AES-256; `None` writes plaintext
+    /// bytes when the input was decrypted.
+    pub protect: Option<ProtectOptions>,
+}
+
 /// What one [`protect`] call produced.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]

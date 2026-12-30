@@ -12,6 +12,7 @@ use serde::Serialize;
 use torcular_syntax::lopdf::{Dictionary, Object, ObjectId};
 use torcular_syntax::{Document, PdfFile};
 
+use crate::protect::CryptoOptions;
 use crate::WriteError;
 
 /// What [`sanitize`] should strip.
@@ -60,6 +61,11 @@ pub struct SanitizeReport {
     pub removed_annotations: usize,
     pub removed_thumbnails: usize,
     pub removed_objects: usize,
+    /// The input carried encryption and was decrypted with the supplied
+    /// password.
+    pub input_encrypted: bool,
+    /// The output was encrypted by the requested Standard AES-256 settings.
+    pub output_encrypted: bool,
 }
 
 /// Sanitizes `file` and returns the rewritten bytes plus a report.
@@ -68,17 +74,42 @@ pub fn sanitize(
     file: &PdfFile,
     options: &SanitizeOptions,
 ) -> Result<(Vec<u8>, SanitizeReport), WriteError> {
+    sanitize_with(file, options, &CryptoOptions::default())
+}
+
+/// Sanitizes `file`, decrypting protected input with
+/// [`CryptoOptions::input_password`] and optionally re-encrypting the rewritten
+/// document with [`CryptoOptions::protect`] in one pass.
+pub fn sanitize_with(
+    file: &PdfFile,
+    options: &SanitizeOptions,
+    crypto: &CryptoOptions,
+) -> Result<(Vec<u8>, SanitizeReport), WriteError> {
     if file.version.is_none() {
         return Err(WriteError::NotPdf);
     }
-    let mut document = file
-        .document()
-        .map_err(|error| WriteError::Parse(error.to_string()))?;
-    if document.is_encrypted() || document.was_encrypted() {
+    let input_encrypted = file.was_encrypted().unwrap_or(false);
+    if input_encrypted && crypto.input_password.is_none() {
         return Err(WriteError::EncryptedInput);
+    }
+    let mut document = if input_encrypted {
+        file.document_with_password(crypto.input_password.as_deref())
+    } else {
+        file.document()
+    }
+    .map_err(|error| WriteError::Parse(error.to_string()))?;
+    if document.is_encrypted() || document.get_encrypted().is_ok() {
+        return if input_encrypted {
+            Err(WriteError::Parse(
+                "encrypted input could not be unlocked with the supplied password".to_string(),
+            ))
+        } else {
+            Err(WriteError::EncryptedInput)
+        };
     }
     let mut report = SanitizeReport {
         input_bytes: file.bytes.len(),
+        input_encrypted,
         ..SanitizeReport::default()
     };
     if options.metadata {
@@ -120,10 +151,19 @@ pub fn sanitize(
     let removed = document.prune_objects();
     report.removed_objects = removed.iter().filter(|id| !structural.contains(id)).count();
     document.max_id = document.objects.keys().map(|id| id.0).max().unwrap_or(0);
-    let mut output = Vec::new();
-    document
-        .save_to(&mut output)
-        .map_err(|error| WriteError::Serialize(error.to_string()))?;
+    let output = if let Some(protect_options) = &crypto.protect {
+        let (bytes, _) =
+            crate::protect::protect_document(document, file.bytes.len(), protect_options)
+                .map_err(|error| WriteError::Edit(format!("protect failed: {error}")))?;
+        report.output_encrypted = true;
+        bytes
+    } else {
+        let mut output = Vec::new();
+        document
+            .save_to(&mut output)
+            .map_err(|error| WriteError::Serialize(error.to_string()))?;
+        output
+    };
     report.output_bytes = output.len();
     Ok((output, report))
 }
@@ -653,5 +693,40 @@ mod tests {
         assert_eq!(report.removed_annotations, 0);
         assert_eq!(report.removed_objects, 0);
         assert!(PdfFile::from_bytes(output).document().is_ok());
+    }
+    #[test]
+    fn sanitize_with_crypto_decrypts_and_reencrypts_in_one_call() {
+        use crate::protect::{protect, ProtectOptions};
+        let protected = protect(
+            &PdfFile::from_bytes(annotated_fixture()),
+            &ProtectOptions {
+                user_password: "old".to_string(),
+                ..ProtectOptions::default()
+            },
+        )
+        .expect("protect fixture")
+        .0;
+        let file = PdfFile::from_bytes(protected);
+        let error = sanitize(&file, &SanitizeOptions::default()).unwrap_err();
+        assert!(matches!(error, WriteError::EncryptedInput), "{error}");
+        let crypto = CryptoOptions {
+            input_password: Some("old".to_string()),
+            protect: Some(ProtectOptions {
+                user_password: "new".to_string(),
+                ..ProtectOptions::default()
+            }),
+        };
+        let (output, report) =
+            sanitize_with(&file, &SanitizeOptions::default(), &crypto).expect("sanitize");
+        assert!(report.input_encrypted);
+        assert!(report.output_encrypted);
+        assert_eq!(report.output_bytes, output.len());
+        let out_file = PdfFile::from_bytes(output);
+        assert!(out_file.document_with_password(Some("old")).is_err());
+        let opened = out_file
+            .document_with_password(Some("new"))
+            .expect("new password");
+        let info = opened.trailer.get(b"Info");
+        assert!(info.is_err(), "metadata should be stripped");
     }
 }
