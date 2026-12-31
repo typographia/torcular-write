@@ -101,6 +101,8 @@ pub struct SignOptions {
     pub name: Option<String>,
     /// PEM encoded signer certificate.
     pub cert_pem: Option<String>,
+    /// Additional certificate-chain entries (PEM, one or more per string).
+    pub chain_pem: Vec<String>,
 }
 
 /// A typed signing failure.  No variant carries a formatted `String`.
@@ -227,6 +229,7 @@ fn sign_impl(
         return Err(SignError::EncryptedInput);
     }
     let certificate = parse_certificate(options)?;
+    let chain = parse_certificate_chain(options)?;
     let material = KeyMaterial::parse(key)?;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -247,12 +250,13 @@ fn sign_impl(
             Some((timestamp_material, timestamp_certificate)) => build_cms_with_timestamp(
                 &material,
                 &certificate,
+                &chain,
                 &digest,
                 &gen_time,
                 timestamp_material,
                 timestamp_certificate,
             )?,
-            None => build_cms(&material, &certificate, &digest, &gen_time)?,
+            None => build_cms(&material, &certificate, &chain, &digest, &gen_time)?,
         };
 
         if cms.len() > capacity {
@@ -366,6 +370,16 @@ fn write_timestamp_placeholder(
 fn parse_certificate(options: &SignOptions) -> Result<Certificate, SignError> {
     let pem = options.cert_pem.as_deref().ok_or(SignError::MissingCertificate)?;
     Certificate::from_pem(pem.as_bytes()).map_err(|_| SignError::InvalidCertificate)
+}
+
+fn parse_certificate_chain(options: &SignOptions) -> Result<Vec<Certificate>, SignError> {
+    let mut chain = Vec::new();
+    for pem in &options.chain_pem {
+        let mut certificates =
+            Certificate::load_pem_chain(pem.as_bytes()).map_err(|_| SignError::InvalidCertificate)?;
+        chain.append(&mut certificates);
+    }
+    Ok(chain)
 }
 
 fn write_placeholder(
@@ -768,6 +782,7 @@ fn signer_parts(
 
 fn assemble_cms(
     certificate: &Certificate,
+    chain: &[Certificate],
     content_type: ObjectIdentifier,
     econtent_der: Option<&[u8]>,
     parts: SignedParts,
@@ -782,6 +797,14 @@ fn assemble_cms(
     certificate_set
         .insert(CertificateChoices::Certificate(certificate.clone()))
         .map_err(|_| SignError::Cms)?;
+    for link in chain {
+        if link == certificate {
+            continue;
+        }
+        certificate_set
+            .insert(CertificateChoices::Certificate(link.clone()))
+            .map_err(|_| SignError::Cms)?;
+    }
 
     let signer = SignerInfo {
         version: CmsVersion::V1,
@@ -827,16 +850,18 @@ fn assemble_cms(
 fn build_cms(
     material: &KeyMaterial,
     certificate: &Certificate,
+    chain: &[Certificate],
     digest: &[u8],
     gen_time: &GeneralizedTime,
 ) -> Result<Vec<u8>, SignError> {
     let parts = signer_parts(material, ID_DATA, digest, gen_time)?;
-    assemble_cms(certificate, ID_DATA, None, parts, None)
+    assemble_cms(certificate, chain, ID_DATA, None, parts, None)
 }
 
 fn build_cms_with_timestamp(
     material: &KeyMaterial,
     certificate: &Certificate,
+    chain: &[Certificate],
     digest: &[u8],
     gen_time: &GeneralizedTime,
     timestamp_material: &KeyMaterial,
@@ -856,7 +881,7 @@ fn build_cms_with_timestamp(
             values: single_value(Any::from_der(&token).map_err(|_| SignError::Cms)?)?,
         })
         .map_err(|_| SignError::Cms)?;
-    assemble_cms(certificate, ID_DATA, None, parts, Some(unsigned))
+    assemble_cms(certificate, chain, ID_DATA, None, parts, Some(unsigned))
 }
 
 fn build_timestamp_token(
@@ -882,7 +907,7 @@ fn build_timestamp_token(
     let tst_der = tst_info.to_der().map_err(|_| SignError::Cms)?;
     let digest = material.digest(&tst_der);
     let parts = signer_parts(material, ID_CT_TST_INFO, &digest, gen_time)?;
-    assemble_cms(certificate, ID_CT_TST_INFO, Some(&tst_der), parts, None)
+    assemble_cms(certificate, &[], ID_CT_TST_INFO, Some(&tst_der), parts, None)
 }
 
 /// Validation data embedded in a PDF `/DSS` store for PAdES B-LT.
@@ -1185,6 +1210,7 @@ mod tests {
             rect: None,
             name: Some("Approval".to_string()),
             cert_pem: Some(cert.to_string()),
+            chain_pem: Vec::new(),
         }
     }
 
@@ -1241,6 +1267,48 @@ mod tests {
         tampered[gap] = if tampered[gap] == b'0' { b'1' } else { b'0' };
         let result = signature.verify(&tampered);
         assert!(!result.verified);
+    }
+
+    struct ChainCounter(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+    impl torcular_content::SignatureTrustProvider for ChainCounter {
+        fn evaluate(
+            &self,
+            _signer: &Certificate,
+            chain: &[Certificate],
+        ) -> torcular_content::TrustDecision {
+            self.0
+                .store(chain.len(), std::sync::atomic::Ordering::SeqCst);
+            torcular_content::TrustDecision::trusted()
+        }
+    }
+
+    #[test]
+    fn pkcs12_identity_and_chain_sign_a_document() {
+        const PFX: &[u8] =
+            include_bytes!("../../torcular-content/tests/fixtures/pubsec/recipient-modern.pfx");
+        let recipient =
+            torcular_content::pubsec::PubSecRecipient::from_bundle_with_password(
+                PFX,
+                Some("testpass"),
+            )
+            .expect("PKCS#12 fixture");
+        let identity = recipient.signing_identity_pem().expect("signing identity");
+        let key = SigningKey::from_pkcs8_pem(&identity.key_pkcs8_pem).expect("PKCS#8 PEM key");
+        let mut sign_options = options(&identity.cert_pem, "pkcs12");
+        sign_options.chain_pem = identity.chain_pem.clone();
+        sign_options.chain_pem.push(EC256_CERT.to_string());
+        let output = sign(&sample_pdf(), &key, &sign_options).expect("sign from PKCS#12");
+        let document = PdfFile::from_bytes(output.clone()).document().unwrap();
+        let signatures = document_signatures(&document);
+        assert_eq!(signatures.len(), 1);
+        let count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let result = signatures[0].verify_with_trust(&output, &ChainCounter(count.clone()));
+        assert!(result.verified, "{:?}", result.error);
+        assert_eq!(
+            count.load(std::sync::atomic::Ordering::SeqCst),
+            identity.chain_pem.len() + 2
+        );
     }
 
     #[test]
